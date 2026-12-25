@@ -179,7 +179,14 @@ impl App {
             "ime" if !st.ime.is_empty() => vec![Piece { w: g.width(&st.ime, if c.mac_icons { (f - 3.0).clamp(9.0, 10.5) } else { f - 1.0 }, true).max(10.0) + if c.mac_icons { 14.0 } else { 16.0 }, hit: Hit::Ime, d: D::Text(st.ime.clone(), true, Al::C) }],
             "status" => {
                 let n = c.st_net as u8 as f32 + self.show_volume() as u8 as f32 + c.st_control as u8 as f32;
-                let bat = st.battery.filter(|_| c.st_battery).map(|p| 40.0 + if c.st_percent { g.width(&format!("{}%", p.0), f - 1.0, false) + 6.0 } else { 0.0 }).unwrap_or(0.0);
+                let bat = st.battery.filter(|_| c.st_battery).map(|p| {
+                    let bw = if c.mac_icons { 34.0 } else { 40.0 };
+                    let pw = if c.st_percent {
+                        let pf = if c.mac_icons { (f - 1.8).max(10.5) } else { f - 1.0 };
+                        g.width(&format!("{}%", p.0), pf, false) + if c.mac_icons { 3.5 } else { 6.0 }
+                    } else { 0.0 };
+                    bw + pw
+                }).unwrap_or(0.0);
                 if n + bat == 0.0 { vec![] } else { vec![Piece { w: n * (c.bar_icon + 11.0) + bat + 6.0, hit: Hit::Control, d: D::Status }] }
             }
             "notif" => vec![Piece { w: c.bar_icon + 13.0, hit: Hit::Bell, d: D::Bell(notify::LIST.lock().unwrap().len()) }],
@@ -286,7 +293,7 @@ impl App {
             let mut m = self.bar.tray.borrow_mut();
             m.retain(|r, _| tray.iter().any(|i| i.rev == *r));
             let mut mm = self.bar.tray_mono.borrow_mut();
-            mm.retain(|(r, fk), _| *fk == fg_key && tray.iter().any(|i| i.rev == *r));
+            mm.retain(|(r, _), _| tray.iter().any(|i| i.rev == *r));
             for i in tray.iter() {
                 if let Some((n, px)) = &i.px {
                     m.entry(i.rev).or_insert_with(|| self.g.bitmap(*n, px));
@@ -487,12 +494,19 @@ impl App {
                             if let Some((p, ac)) = st.battery.filter(|_| c.st_battery) {
                                 if c.st_percent {
                                     let t = format!("{p}%");
-                                    let w = g.width(&t, f - 1.0, false);
-                                    g.text(&t, R::new(k + 4.0, y, w + 1.0, bh), f - 1.0, false, Al::L, fg);
-                                    k += w + 6.0;
+                                    let pf = if c.mac_icons { (f - 1.8).max(10.5) } else { f - 1.0 };
+                                    let w = g.width(&t, pf, false);
+                                    let pad = if c.mac_icons { 3.0 } else { 4.0 };
+                                    g.text(&t, R::new(k + pad, y, w + 1.0, bh), pf, false, Al::L, fg);
+                                    k += w + if c.mac_icons { 3.5 } else { 6.0 };
                                 }
-                                if c.mac_icons { crate::mac_icons::battery(g, k + 6.0, mid, p, ac); } else { battery(g, k + 6.0, mid, p, ac); }
-                                k += 40.0;
+                                if c.mac_icons {
+                                    crate::mac_icons::battery(g, k + 3.0, mid, p, ac);
+                                    k += 34.0;
+                                } else {
+                                    battery(g, k + 6.0, mid, p, ac);
+                                    k += 40.0;
+                                }
                             }
                             let slot_w = c.bar_icon + 11.0;
                             if c.st_net {

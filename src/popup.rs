@@ -616,7 +616,17 @@ impl App {
             Kind::Settings => self.settings(g, p, hits),
             Kind::Tray => {
                 // 平时只放收起来的图标；编辑时列出全部，点一下切换是否常驻
-                let ic = tray::snap(|_| true);
+                let pop_fg = g.fg();
+                let pop_fg_key = (((pop_fg.a * 255.0) as u32) << 24) | (((pop_fg.r * 255.0) as u32) << 16) | (((pop_fg.g * 255.0) as u32) << 8) | ((pop_fg.b * 255.0) as u32);
+                let ic = tray::snap(|rev| !self.cfg.tray_mono || self.bar.tray_mono.borrow().contains_key(&(rev, pop_fg_key)));
+                if self.cfg.tray_mono {
+                    let mut mm = self.bar.tray_mono.borrow_mut();
+                    for i in &ic {
+                        if let Some((sz, px)) = &i.px {
+                            mm.entry((i.rev, pop_fg_key)).or_insert_with(|| g.bitmap(*sz, &crate::tile::mono_tray(px, pop_fg)));
+                        }
+                    }
+                }
                 let (show, rest) = self.cfg.tray_view(&ic);
                 let edit = p.tab == 1;
                 let v: Vec<usize> = if edit { let mut v = [show.clone(), rest].concat(); v.sort(); v } else { rest };
@@ -643,9 +653,14 @@ impl App {
                     let on = show.contains(&n);
                     let dim = drag.is_some_and(|d| (d.hwnd, d.uid) == (i.hwnd, i.uid));
                     if drag.is_none() && r.has(mx, my) { g.fill(r, 9.0, g.hover()); tip = tray::label(i, &ic); }
-                    if let Some(Some(b)) = self.bar.tray.borrow().get(&i.rev) {
+                    let bm = if self.cfg.tray_mono {
+                        self.bar.tray_mono.borrow().get(&(i.rev, pop_fg_key)).and_then(|o| o.clone()).or_else(|| self.bar.tray.borrow().get(&i.rev).and_then(|o| o.clone()))
+                    } else {
+                        self.bar.tray.borrow().get(&i.rev).and_then(|o| o.clone())
+                    };
+                    if let Some(b) = bm {
                         let n = (self.cfg.bar_icon + 1.0).clamp(16.0, 20.0);
-                        g.image(b, R::new(r.x + (r.w - n) / 2.0, r.y + (r.h - n) / 2.0, n, n), if dim { 0.35 } else if edit && !on { 0.45 } else { 1.0 });
+                        g.image(&b, R::new(r.x + (r.w - n) / 2.0, r.y + (r.h - n) / 2.0, n, n), if dim { 0.35 } else if edit && !on { 0.45 } else { 1.0 });
                     }
                     if edit && on { let q = R::new(r.x + 25.0, r.y + 25.0, 13.0, 13.0); g.fill(q, 6.5, g.accent); g.glyph(0xE73E, q, 8.0, rgba(0xFFFFFF, 1.0)); }
                     hits.push((r, if edit { Act::TrayKeep(self.cfg.tray_key(i, &ic), !on) } else { Act::Tray(i.hwnd, i.uid) }));

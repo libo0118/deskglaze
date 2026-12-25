@@ -123,9 +123,8 @@ pub fn mono_tray(px: &[u8], c: crate::gfx::C) -> Vec<u8> {
         for (dst, src) in o.chunks_exact_mut(4).zip(px.chunks_exact(4)) {
             if src[3] == 0 { continue; }
             let k = if max_d > 0.16 {
-                let u = ((dist(src) - 0.10) / (max_d - 0.10).max(0.20)).clamp(0.0, 1.0);
-                let s = u * u * (3.0 - 2.0 * u);
-                0.22 + 0.78 * s
+                let u = ((dist(src) - 0.14) / (max_d - 0.14).max(0.22)).clamp(0.0, 1.0);
+                u * u * (3.0 - 2.0 * u)
             } else {
                 0.85
             };
@@ -310,7 +309,7 @@ mod tests {
             let mono = mono_tray(&badge, fg);
             let outer_a = mono[(1 * 16 + 1) * 4 + 3];
             let inner_a = mono[(8 * 16 + 8) * 4 + 3];
-            assert!(outer_a < 90, "outer_a={outer_a}");
+            assert!(outer_a < 15, "outer_a={outer_a}");
             assert!(inner_a > 210, "inner_a={inner_a}");
             assert!(mono.chunks_exact(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));
         }
