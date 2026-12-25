@@ -454,7 +454,7 @@ impl App {
                         },
                         D::Tray(i) => {
                             let ic = &mut tray[*i];
-                            let n = c.bar_icon + 1.0;
+                            let n = if c.tray_mono { c.bar_icon + 2.0 } else { c.bar_icon + 1.0 };
                             let op = if drag.is_some_and(|d| (d.hwnd, d.uid) == (ic.hwnd, ic.uid)) { 0.35 } else { 1.0 };
                             let ir = R::new(x + (p.w - n) / 2.0, mid - n / 2.0, n, n);
                             if c.tray_mono {

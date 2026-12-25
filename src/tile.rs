@@ -100,31 +100,51 @@ pub fn mono_tray(px: &[u8], c: crate::gfx::C) -> Vec<u8> {
 
     if opaque * 100 > n * 58 && side >= 4 && max_x >= min_x && max_y >= min_y {
         // Case A：实心底板/徽章类图标（微信、Argus、rustyfiles、飞书等）
-        // 采样外圈底色，按感知色差把内部符号提亮为实心、底板淡化为半透明轮廓
-        let (mut er, mut eg, mut eb, mut ec) = (0.0f32, 0.0f32, 0.0f32, 0usize);
+        // 用外圈 2px 带宽的颜色众数桶识别真实底色，避免飞书等圆形阴影边偏色
+        let mut buckets = std::collections::HashMap::<(u8, u8, u8), (usize, f32, f32, f32)>::new();
         for (idx, p) in px.chunks_exact(4).enumerate() {
             if p[3] < 128 { continue; }
             let (x, y) = (idx % side, idx / side);
-            if x <= min_x + 1 || x + 1 >= max_x || y <= min_y + 1 || y + 1 >= max_y {
+            if x <= min_x + 2 || x + 2 >= max_x || y <= min_y + 2 || y + 2 >= max_y {
                 let (r, g, b) = unpre(p);
-                er += r; eg += g; eb += b; ec += 1;
+                let key = ((r as u8) >> 3, (g as u8) >> 3, (b as u8) >> 3);
+                let e = buckets.entry(key).or_insert((0, 0.0, 0.0, 0.0));
+                e.0 += 1; e.1 += r; e.2 += g; e.3 += b;
             }
         }
-        let (er, eg, eb) = if ec > 0 { (er / ec as f32, eg / ec as f32, eb / ec as f32) } else { (128.0, 128.0, 128.0) };
+        let (er, eg, eb) = buckets.into_values()
+            .max_by_key(|v| v.0)
+            .map(|(cnt, r, g, b)| (r / cnt as f32, g / cnt as f32, b / cnt as f32))
+            .unwrap_or((128.0, 128.0, 128.0));
         let dist = |p: &[u8]| -> f32 {
             let (r, g, b) = unpre(p);
             let (dr, dg, db) = ((r - er) / 255.0, (g - eg) / 255.0, (b - eb) / 255.0);
             (0.299 * dr * dr + 0.587 * dg * dg + 0.114 * db * db).sqrt()
         };
+        let is_opaque = |x: isize, y: isize| -> bool {
+            if x < 0 || y < 0 || x >= side as isize || y >= side as isize { return false; }
+            px[(y as usize * side + x as usize) * 4 + 3] >= 128
+        };
         let mut max_d = 0.0f32;
         for p in px.chunks_exact(4) {
             if p[3] >= 128 { max_d = max_d.max(dist(p)); }
         }
-        for (dst, src) in o.chunks_exact_mut(4).zip(px.chunks_exact(4)) {
+        for (idx, (dst, src)) in o.chunks_exact_mut(4).zip(px.chunks_exact(4)).enumerate() {
             if src[3] == 0 { continue; }
+            let (x, y) = (idx % side, idx / side);
+            let d = dist(src);
+            let rim = x == min_x || x == max_x || y == min_y || y == max_y
+                || !is_opaque(x as isize - 1, y as isize)
+                || !is_opaque(x as isize + 1, y as isize)
+                || !is_opaque(x as isize, y as isize - 1)
+                || !is_opaque(x as isize, y as isize + 1);
             let k = if max_d > 0.16 {
-                let u = ((dist(src) - 0.14) / (max_d - 0.14).max(0.22)).clamp(0.0, 1.0);
-                u * u * (3.0 - 2.0 * u)
+                if rim && d < 0.34 {
+                    0.0
+                } else {
+                    let u = ((d - 0.14) / (max_d - 0.14).max(0.22)).clamp(0.0, 1.0);
+                    u * u * (3.0 - 2.0 * u)
+                }
             } else {
                 0.85
             };
@@ -156,6 +176,66 @@ pub fn mono_tray(px: &[u8], c: crate::gfx::C) -> Vec<u8> {
                 0.94
             };
             write(dst, (src[3] as f32 / 255.0) * k * ca);
+        }
+    }
+    // 剥离底板后自动裁边并等比放大至画布 88%，与 macOS Wi-Fi/控制中心视觉等大
+    if side >= 8 {
+        let (mut gl, mut gt, mut gr, mut gb) = (side, side, 0usize, 0usize);
+        let mut any = false;
+        for (idx, p) in o.chunks_exact(4).enumerate() {
+            if p[3] >= 48 {
+                let (x, y) = (idx % side, idx / side);
+                if x < gl { gl = x; }
+                if y < gt { gt = y; }
+                if x > gr { gr = x; }
+                if y > gb { gb = y; }
+                any = true;
+            }
+        }
+        if any && gr >= gl && gb >= gt {
+            let gw = (gr - gl + 1) as f32;
+            let gh = (gb - gt + 1) as f32;
+            let gmax = gw.max(gh);
+            if gmax >= 4.0 && gmax < (side as f32) * 0.82 {
+                let target = (side as f32) * 0.88;
+                let scale = target / gmax;
+                let scx = gl as f32 + gw / 2.0;
+                let scy = gt as f32 + gh / 2.0;
+                let dcx = side as f32 / 2.0;
+                let mut scaled = vec![0u8; o.len()];
+                let sample = |x: isize, y: isize| -> [f32; 4] {
+                    if x < 0 || y < 0 || x >= side as isize || y >= side as isize { return [0.0; 4]; }
+                    let i = (y as usize * side + x as usize) * 4;
+                    [o[i] as f32, o[i + 1] as f32, o[i + 2] as f32, o[i + 3] as f32]
+                };
+                for y in 0..side {
+                    for x in 0..side {
+                        let sx = scx + (x as f32 + 0.5 - dcx) / scale - 0.5;
+                        let sy = scy + (y as f32 + 0.5 - dcx) / scale - 0.5;
+                        let ix = sx.floor() as isize;
+                        let iy = sy.floor() as isize;
+                        let fx = sx - ix as f32;
+                        let fy = sy - iy as f32;
+                        let p00 = sample(ix, iy);
+                        let p10 = sample(ix + 1, iy);
+                        let p01 = sample(ix, iy + 1);
+                        let p11 = sample(ix + 1, iy + 1);
+                        let mut ch = [0u8; 4];
+                        for c_idx in 0..4 {
+                            let top = p00[c_idx] * (1.0 - fx) + p10[c_idx] * fx;
+                            let bot = p01[c_idx] * (1.0 - fx) + p11[c_idx] * fx;
+                            ch[c_idx] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
+                        }
+                        let a = ch[3];
+                        let i = (y * side + x) * 4;
+                        scaled[i] = ch[0].min(a);
+                        scaled[i + 1] = ch[1].min(a);
+                        scaled[i + 2] = ch[2].min(a);
+                        scaled[i + 3] = a;
+                    }
+                }
+                return scaled;
+            }
         }
     }
     o
@@ -307,10 +387,12 @@ mod tests {
             crate::gfx::C { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
         ] {
             let mono = mono_tray(&badge, fg);
-            let outer_a = mono[(1 * 16 + 1) * 4 + 3];
+            let outer_a = mono[3];
             let inner_a = mono[(8 * 16 + 8) * 4 + 3];
-            assert!(outer_a < 15, "outer_a={outer_a}");
+            let scaled_a = mono[(8 * 16 + 3) * 4 + 3];
+            assert!(outer_a < 32, "outer_a={outer_a}");
             assert!(inner_a > 210, "inner_a={inner_a}");
+            assert!(scaled_a > 180, "scaled_a={scaled_a}");
             assert!(mono.chunks_exact(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));
         }
     }
