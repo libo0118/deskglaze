@@ -412,14 +412,21 @@ fn record(d: &TrayData) -> bool {
     let mut l = ICONS.lock().unwrap();
     match d.msg {
         0 | 1 => {
-            let k = l.iter().position(same).unwrap_or_else(|| {
-                // 没打招呼就退出的先清掉，座位才空得出来
-                l.retain(live);
-                SEATED.store(true, Ordering::Relaxed);
-                sit(&mut l, new, &mut KEPT.lock().unwrap(), Instant::now())
-            });
+            let k = match l.iter().position(same) {
+                Some(k) => k,
+                None => {
+                    // 按 NIF_GUID 更新但未带有效窗口句柄且此前未登记：不要插入无效空句柄项
+                    if hwnd == 0 { return false; }
+                    // 没打招呼就退出的先清掉，座位才空得出来
+                    l.retain(live);
+                    SEATED.store(true, Ordering::Relaxed);
+                    sit(&mut l, new, &mut KEPT.lock().unwrap(), Instant::now())
+                }
+            };
             let i = &mut l[k];
-            i.hwnd = hwnd;
+            // H.NotifyIcon / WinUI 3 等基于 NIF_GUID 的应用在 NIM_MODIFY 时常传 hWnd = 0，不能覆盖已登记的有效句柄
+            if hwnd != 0 { i.hwnd = hwnd; }
+            if let Some(g) = guid { i.guid = Some(g); }
             let lit = !i.hidden && !i.blank;
             if n.flags & 1 != 0 { i.cbmsg = n.cbmsg; }
             if n.flags & 2 != 0 {
@@ -445,10 +452,11 @@ fn record(d: &TrayData) -> bool {
     l.retain(live);
     drop(l);
     // 没登记过却来「更新」：它登记时我们没收到，图标画得出来，点击却不知道发给谁
-    if fresh && d.msg == 1 { ask(hwnd); }
+    if fresh && d.msg == 1 && hwnd != 0 { ask(hwnd); }
     // 重新登记时 Explorer 里已经有这个图标，会回答「失败」；照搬的话应用就不再声明协议版本，
-    // 我们会按旧协议发消息，微信、飞书这类只认新协议的应用便收不到右键
-    matches!(d.msg, 0 | 4)
+    // 我们会按旧协议发消息，微信、飞书这类只认新协议的应用便收不到右键；
+    // 已登记图标的 NIM_MODIFY（如 H.NotifyIcon 在创建后按 GUID 取消 NIS_HIDDEN）同样应报告成功
+    matches!(d.msg, 0 | 4) || (d.msg == 1 && !fresh)
 }
 
 /// 自检用：替某个窗口登记图标，和真的收到它的消息一样处理
@@ -678,6 +686,49 @@ mod tests {
         let (t, mut s) = (Instant::now(), None);
         assert!(!blink(&mut s, t) && !blink(&mut s, t + Duration::from_secs(9)) && blink(&mut s, t + Duration::from_secs(10)));
         ICONS.lock().unwrap().retain(|i| i.uid != 77);
+    }
+    #[test]
+    fn guid_modify_with_zero_hwnd_preserves_icon() {
+        let _one = ONE.lock().unwrap();
+        let hw = unsafe { GetDesktopWindow() }.0 as isize;
+        let on = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap().0 as isize as u32;
+        let g = GUID::from_u128(0xD503A734_5245_C6B1_00F6_849B08A6CC23);
+        ICONS.lock().unwrap().retain(|i| i.guid != Some(g));
+
+        // 1. NIM_ADD with NIF_GUID + NIS_HIDDEN (H.NotifyIcon TryCreate)
+        let mut add: TrayData = unsafe { std::mem::zeroed() };
+        add.msg = 0;
+        add.nid.hwnd = hw as u32;
+        add.nid.flags = 1 | 2 | 8 | 0x20;
+        add.nid.cbmsg = 0x400;
+        add.nid.hicon = on;
+        add.nid.state = 1;
+        add.nid.state_mask = 1;
+        add.nid.guid = g;
+        assert!(record(&add));
+
+        // 2. NIM_SETVERSION with NIF_GUID + hWnd=0
+        let mut ver: TrayData = unsafe { std::mem::zeroed() };
+        ver.msg = 4;
+        ver.nid.hwnd = 0;
+        ver.nid.flags = 0x20;
+        ver.nid.version = 4;
+        ver.nid.guid = g;
+        assert!(record(&ver));
+
+        // 3. NIM_MODIFY with NIF_GUID + hWnd=0 + state=0 (unhide)
+        let mut show: TrayData = unsafe { std::mem::zeroed() };
+        show.msg = 1;
+        show.nid.hwnd = 0;
+        show.nid.flags = 8 | 0x20;
+        show.nid.state = 0;
+        show.nid.state_mask = 1;
+        show.nid.guid = g;
+        assert!(record(&show));
+
+        let got = ICONS.lock().unwrap().iter().find(|i| i.guid == Some(g)).map(|i| (i.hwnd, i.version, i.hidden, i.rev > 0));
+        assert_eq!(got, Some((hw, 4, false, true)));
+        ICONS.lock().unwrap().retain(|i| i.guid != Some(g));
     }
     #[test]
     fn missed_add() {

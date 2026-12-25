@@ -401,7 +401,7 @@ impl App {
         }
         if let Some(p) = &self.pop { for (r, a) in &p.hits { o += &format!("pop {} {} {a:?}\n", p.surf.x + ((r.x + r.w / 2.0) * s) as i32, p.surf.y + ((r.y + r.h / 2.0) * s) as i32); } }
         o += &format!("tasks {:?}\n", tray::TASKS.lock().unwrap());
-        for i in tray::ICONS.lock().unwrap().iter() { o += &format!("tray {} seat={} pid={} hwnd={} uid={} cb={:#x} v={} hidden={} px={}\n", i.exe, i.seat.n, i.seat.pid, i.hwnd, i.uid, i.cbmsg, i.version, i.hidden, i.px.is_some()); }
+        for i in tray::ICONS.lock().unwrap().iter() { o += &format!("tray {} seat={} pid={} hwnd={} uid={} cb={:#x} v={} hidden={} blank={} px={}\n", i.exe, i.seat.n, i.seat.pid, i.hwnd, i.uid, i.cbmsg, i.version, i.hidden, i.blank, i.px.is_some()); }
         self.each(|a| {
             let live: Vec<_> = a.dock.items.iter().filter(|i| !i.wins.is_empty()).map(|i| (i.name.clone(), i.wins.len())).collect();
             o += &format!("screen {} {:?} x{} bar={} dock={} full={} work={:?} wins={live:?}\n", a.id, a.screen, a.scale, a.cfg.bar_on(), a.cfg.dock_on(), a.full, crate::view::work_of(a.mon));
