@@ -13,12 +13,158 @@ use std::time::Instant;
 pub enum K { Apps, App, Sep, Bin, Plug, Prefs }
 
 #[derive(Clone, Debug)]
-pub struct Item { pub k: K, pub key: String, pub name: String, pub target: String, pub args: String, pub icon: String, pub pinned: bool, pub wins: Vec<isize>, pub exe: String, pub aumid: String }
+pub struct Item { pub k: K, pub key: String, pub name: String, pub target: String, pub args: String, pub icon: String, pub pinned: bool, pub wins: Vec<isize>, pub exe: String, pub aumid: String, pub tray: bool }
 impl Item {
     /// 固定的本地文件夹（网络路径不查，免得卡住）
-    pub fn folder(&self) -> bool { self.pinned && !self.target.starts_with("\\\\") && !self.target.is_empty() && std::path::Path::new(&self.target).is_dir() }
+    pub fn folder(&self) -> bool { self.pinned && !self.target.starts_with("\\\\") && !self.target.is_empty() && is_dir(&self.target) }
     /// 图标缓存键：自定义图标换了文件就换键
     pub fn icon_key(&self) -> std::borrow::Cow<'_, str> { if self.icon.is_empty() { (&self.key).into() } else { format!("{}#{}", self.key, self.icon).into() } }
+}
+
+/// 是不是文件夹。Dock 动画的每一帧都会对每个图标问一遍，两秒内不重复询问磁盘
+fn is_dir(p: &str) -> bool {
+    thread_local! { static SEEN: std::cell::RefCell<std::collections::HashMap<String, (std::time::Instant, bool)>> = Default::default(); }
+    SEEN.with(|s| {
+        let mut s = s.borrow_mut();
+        if let Some(v) = s.get(p).filter(|v| v.0.elapsed().as_millis() < 2000) { return v.1; }
+        let d = std::path::Path::new(p).is_dir();
+        if s.len() > 256 { s.clear(); }
+        s.insert(p.into(), (std::time::Instant::now(), d));
+        d
+    })
+}
+
+pub const LAUNCH_GUARD_MS: u128 = 800;
+pub const WAKE_GUARD_MS: u128 = 500;
+pub const LAUNCH_FOCUS_MS: u128 = 6000;
+/// 点击图标后，鼠标至少移动该物理像素并落到别处才解除悬停静默
+pub const MUTE_MOVE_PX: i32 = 8;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum HoverAct { None, Arm, Switch, Leave, Cancel }
+
+pub fn cursor_pt() -> (i32, i32) {
+    let mut p = POINT::default();
+    unsafe { let _ = GetCursorPos(&mut p); }
+    (p.x, p.y)
+}
+
+fn live_cursor() -> bool {
+    #[cfg(feature = "shot")]
+    { crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) }
+    #[cfg(not(feature = "shot"))]
+    { true }
+}
+
+/// 点击图标后禁止原地自动重弹预览；只有真正离开区域，或实际移动足够距离并离开原图标才解除
+pub fn should_clear_mute(
+    mute: Option<(&str, (i32, i32))>,
+    cur_key: Option<&str>,
+    cur_pt: (i32, i32),
+    on_surface: bool,
+) -> bool {
+    let Some((mkey, mpt)) = mute else { return false };
+    if !on_surface { return true; }
+    let dist = (cur_pt.0 - mpt.0).abs() + (cur_pt.1 - mpt.1).abs();
+    dist >= MUTE_MOVE_PX && cur_key != Some(mkey)
+}
+
+/// 鼠标在 Dock 上移动时决定窗口预览的悬停动作
+#[allow(clippy::too_many_arguments)]
+pub fn hover_move_act(
+    was: Option<usize>,
+    now: Option<usize>,
+    has_win: bool,
+    previews: bool,
+    preview_open: bool,
+    preview_same: bool,
+    other_pop: bool,
+    armed: bool,
+    muted: bool,
+    just_unmuted: bool,
+) -> HoverAct {
+    if !previews || other_pop { return HoverAct::Cancel; }
+    if muted {
+        return if preview_open { HoverAct::Leave } else { HoverAct::Cancel };
+    }
+    if preview_open {
+        if now.is_some() && has_win {
+            return if preview_same { HoverAct::None } else { HoverAct::Switch };
+        }
+        return if now != was || just_unmuted { HoverAct::Leave } else { HoverAct::None };
+    }
+    if now.is_some() && has_win {
+        if now != was || just_unmuted || !armed { HoverAct::Arm } else { HoverAct::None }
+    } else {
+        HoverAct::Cancel
+    }
+}
+
+/// 按各图标放大后的实际单元格宽度与上沿命中测试，消除放大间距死区和未放大图标上方的透明误命中
+fn hit_at(rects: &[R], is_sep: impl Fn(usize) -> bool, plate_y: f32, icon: f32, gap: f32, x: f32, y: f32) -> Option<usize> {
+    rects.iter().enumerate().position(|(i, r)| {
+        if is_sep(i) || y < r.y.min(plate_y) { return false; }
+        let pad = (gap / 2.0) * if icon > 0.0 { (r.w / icon).max(1.0) } else { 1.0 };
+        x >= r.x - pad && x < r.x + r.w + pad
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ClickKind { Launch, Wake, Min }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ClickAct { Launch, TrayWake, Show, Cycle, Min, Ignore }
+
+/// 决定点击 Dock 应用图标的动作：优先唤醒缩进托盘的实例，并吸收误双击引起的双开、刚唤起即最小化或刚最小化又弹开
+pub fn decide_click(
+    win_count: usize,
+    active: bool,
+    has_tray: bool,
+    shift: bool,
+    click_min: bool,
+    prev: Option<(ClickKind, u128)>,
+) -> ClickAct {
+    if shift { return ClickAct::Launch; }
+    let recent = |kind: ClickKind, limit: u128| prev.is_some_and(|(k, ms)| k == kind && ms < limit);
+    if win_count == 0 {
+        return if has_tray {
+            if recent(ClickKind::Wake, WAKE_GUARD_MS) { ClickAct::Ignore } else { ClickAct::TrayWake }
+        } else if recent(ClickKind::Launch, LAUNCH_GUARD_MS) {
+            ClickAct::Ignore
+        } else {
+            ClickAct::Launch
+        };
+    }
+    if active {
+        if recent(ClickKind::Wake, WAKE_GUARD_MS) || recent(ClickKind::Launch, WAKE_GUARD_MS) {
+            return ClickAct::Ignore;
+        }
+        if win_count == 1 {
+            if click_min && !recent(ClickKind::Min, WAKE_GUARD_MS) { ClickAct::Min } else { ClickAct::Ignore }
+        } else {
+            ClickAct::Cycle
+        }
+    } else if recent(ClickKind::Wake, WAKE_GUARD_MS) || recent(ClickKind::Min, WAKE_GUARD_MS) {
+        ClickAct::Ignore
+    } else {
+        ClickAct::Show
+    }
+}
+
+/// 从 Dock 冷启动的应用冒出首个新窗口时，若仍压在后台且用户期间未切去别的应用，则主动拉到前台
+pub fn should_focus_launched(
+    pending_key: &str,
+    launched_ms: u128,
+    fg_at_launch: isize,
+    cur_fg: isize,
+    win_key: &str,
+    win_hwnd: isize,
+) -> bool {
+    launched_ms < LAUNCH_FOCUS_MS
+        && !pending_key.is_empty()
+        && pending_key == win_key
+        && win_hwnd != cur_fg
+        && cur_fg == fg_at_launch
 }
 
 pub struct Drag { pub key: String, start: (f32, f32), pos: (f32, f32), on: bool }
@@ -48,8 +194,11 @@ pub struct Dock {
     gap: f32,
     /// 悬停计时器是否在走
     pub armed: bool,
+    /// 点击图标后的悬停静默：(应用键, 点击时的屏幕物理坐标)
+    pub hover_mute: Option<(String, (i32, i32))>,
     cover: Option<(u64, Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>)>,
     wheel: Instant,
+    last_click: Option<(String, ClickKind, Instant)>,
     /// 有窗口挡在 Dock 的位置上
     pub blocked: bool,
     /// 0 底边 1 左 2 右。内部一律按「底边」计算，落笔和取鼠标坐标时再转
@@ -69,7 +218,7 @@ impl Dock {
         }
         Ok(Dock {
             surf, sensor: Surface::bare(SURF_CLASS, false, scale)?, desk_l: Surface::bare(SURF_CLASS, false, scale)?, desk_r: Surface::bare(SURF_CLASS, false, scale)?, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
-            bounce: HashMap::new(), drag: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, cover: None, wheel: Instant::now(), blocked: false, pos: 0,
+            bounce: HashMap::new(), drag: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, hover_mute: None, cover: None, wheel: Instant::now(), last_click: None, blocked: false, pos: 0,
         })
     }
     pub fn hide_desk(&self) { for s in [&self.desk_l, &self.desk_r] { if s.shown.get() { s.show(false); } } }
@@ -81,6 +230,8 @@ impl Dock {
     /// 静止时底板宽度：内容宽度与「最小宽度」设置取大者
     fn rest(base: f32, c: &Opts, sw: f32) -> f32 { (base + 2.0 * PAD).max(sw * c.dock_w / 100.0).min(sw) }
 
+    /// 自动隐藏，已经完全收起
+    pub fn hidden(&self) -> bool { self.hide > 0.98 }
     pub fn moving(&self, c: &Opts) -> bool {
         self.amp != self.amp_to(c) || self.hide != self.hide_to(c) || !self.bounce.is_empty()
     }
@@ -99,18 +250,23 @@ impl Dock {
     pub fn bounce(&mut self, k: &str) { self.bounce.insert(k.into(), Instant::now()); self.dirty = true; }
 
     pub fn at(&self, x: f32, y: f32) -> Option<usize> {
-        let top = self.rects.iter().map(|r| r.y).fold(f32::MAX, f32::min).min(self.plate.y);
-        if y < top { return None; }
-        self.rects.iter().position(|r| x >= r.x - self.gap / 2.0 && x < r.x + r.w + self.gap / 2.0).filter(|&i| self.items.get(i).is_some_and(|i| i.k != K::Sep))
+        hit_at(&self.rects, |i| self.items.get(i).is_none_or(|it| it.k == K::Sep), self.plate.y, self.icon, self.gap, x, y)
     }
     pub fn center(&self, i: usize) -> f32 { self.rects.get(i).map(|r| r.x + r.w / 2.0).unwrap_or(0.0) }
     pub fn top(&self) -> f32 { self.plate.y }
     pub fn cursor_over(&self) -> bool {
-        let mut p = POINT::default();
-        unsafe { let _ = GetCursorPos(&mut p); }
+        let p = cursor_pt();
         let (w, h) = self.dim();
-        let (x, y) = self.pt(p.x - self.surf.x, p.y - self.surf.y);
-        x >= 0.0 && x < w && y >= self.plate.y.min(h - 8.0) && y <= h + 0.5
+        let (x, y) = self.pt(p.0 - self.surf.x, p.1 - self.surf.y);
+        let (lo, hi) = if self.plate.w > 0.0 { (self.plate.x, self.plate.x + self.plate.w) } else { (0.0, w) };
+        x >= lo && x < hi && y >= self.plate.y.min(h - 8.0) && y <= h + 0.5
+    }
+    /// 光标当前实际落在哪个 Dock 图标上（兼容放大凸出底板顶部的图标）
+    pub fn cursor_at(&self) -> Option<usize> {
+        let p = cursor_pt();
+        let (w, h) = self.dim();
+        let (x, y) = self.pt(p.0 - self.surf.x, p.1 - self.surf.y);
+        (x >= 0.0 && x < w && y >= 0.0 && y <= h + 0.5).then(|| self.at(x, y)).flatten()
     }
     /// (沿边长度, 厚度)，逻辑像素
     fn dim(&self) -> (f32, f32) { let (w, h) = (self.surf.w as f32 / self.surf.scale, self.surf.h as f32 / self.surf.scale); if self.pos == 0 { (w, h) } else { (h, w) } }
@@ -152,9 +308,9 @@ fn folder_menu(dir: &str) -> Vec<crate::popup::Mi> {
         let short: String = if name.chars().count() > 34 { name.chars().take(33).chain(['…']).collect() } else { name };
         popup::mi(&short, Act::Launch(p.to_string_lossy().into(), String::new())).hint(if file { "" } else { "›" })
     }).collect();
-    if n == 0 { o.push(popup::mi("文件夹是空的", Act::None)); }
+    if n == 0 { o.push(popup::mi(t!("dock.folder.empty"), Act::None)); }
     o.push(popup::sep());
-    o.push(popup::mi(&if n > 16 { format!("打开文件夹（还有 {} 项）", n - 16) } else { "打开文件夹".into() }, Act::Launch(dir.into(), String::new())));
+    o.push(popup::mi(&if n > 16 { t!("dock.folder.more", n - 16) } else { t!("dock.folder.open").into() }, Act::Launch(dir.into(), String::new())));
     o
 }
 
@@ -172,18 +328,45 @@ impl App {
     /// 固定项 + 运行中的窗口 → Dock 条目
     pub fn sync_dock(&mut self) {
         self.home(|a| a.listers = a.find_listers());
-        self.each(|a| a.sync_one());
+        if self.cfg.show_bin { tasks::bin_async(self.ctl); }
+        let tray_live = tray::live_entries();
+        self.each(|a| a.sync_one(&tray_live));
         // 释放已关闭应用的图标；各屏的 Dock 共用一份缓存，都用不到的才释放
         let live: Vec<String> = self.rest.iter().map(|v| &v.dock).chain([&self.dock]).flat_map(|d| d.items.iter().map(|i| i.icon_key().into_owned())).collect();
         let store = self.on_pop(|a| a.panel_id().is_some()) || self.home(|a| a.prefs_mut().is_some_and(|p| p.page.as_deref() == Some(crate::store::PAGE)));
         self.icons.retain(|k| k.starts_with("bin:") || store && k.starts_with(crate::app::PIC) || live.iter().any(|l| l == k));
     }
-    fn sync_one(&mut self) {
+    /// 托盘图标增减时只同步固定项的后台托盘态，避免闪烁/提示更新引起整栏重排
+    pub fn sync_tray_dock(&mut self) {
+        let tray_live = tray::live_entries();
+        self.each(|a| {
+            let mut hit = false;
+            for i in a.dock.items.iter_mut().filter(|i| i.k == K::App && i.pinned && i.wins.is_empty() && !i.folder()) {
+                let matched = (!a.wins.iter().any(|w| w.key == i.key))
+                    .then(|| tray_live.iter().find(|(e, am)| tray::matches_key(&i.key, e, am)))
+                    .flatten();
+                let on = matched.is_some();
+                let exe = matched.map(|(e, _)| e.as_str()).unwrap_or("");
+                if i.tray != on || i.exe != exe {
+                    i.tray = on;
+                    i.exe = exe.into();
+                    i.aumid = matched.map(|(_, am)| am.clone()).unwrap_or_default();
+                    if on { a.dock.bounce.remove(&i.key); }
+                    hit = true;
+                }
+            }
+            if hit {
+                a.dock.dirty = true;
+                if a.cfg.has("tasks") { a.draw_bar(); }
+            }
+        });
+    }
+    fn sync_one(&mut self, tray_live: &[(String, String)]) {
         let mut old = std::mem::take(&mut self.dock.items);
         old.append(&mut self.dock.others);
-        let mk = |k, name: &str, key: &str| Item { k, key: key.into(), name: name.into(), target: String::new(), args: String::new(), icon: String::new(), pinned: true, wins: vec![], exe: String::new(), aumid: String::new() };
+        let mk = |k, name: &str, key: &str| Item { k, key: key.into(), name: name.into(), target: String::new(), args: String::new(), icon: String::new(), pinned: true, wins: vec![], exe: String::new(), aumid: String::new(), tray: false };
         let mut v = vec![];
-        if self.cfg.apps_button { v.push(mk(K::Apps, "应用程序", "#apps")); }
+        if self.cfg.apps_button { v.push(mk(K::Apps, t!("dock.apps"), "#apps")); }
         for p in &self.cfg.pins {
             let key = old.iter().find(|i| i.k == K::App && i.target == p.target).map(|i| i.key.clone()).unwrap_or_else(|| tasks::target_key(&p.target));
             v.push(Item { target: p.target.clone(), args: p.args.clone(), icon: p.icon.clone(), ..mk(K::App, &p.name, &key) });
@@ -198,24 +381,34 @@ impl App {
                     let name = old.iter().find(|i| i.key == w.key).map(|i| i.name.clone())
                         .or_else(|| if w.key.contains('|') { Some(w.title.clone()) } else { tasks::display_name(&target) })
                         .filter(|s| !s.is_empty()).unwrap_or_else(|| w.title.clone());
-                    running.push(Item { k: K::App, key: w.key.clone(), name, target, args: String::new(), icon: String::new(), pinned: false, wins: vec![w.hwnd], exe: w.exe.clone(), aumid: w.aumid.clone() });
+                    running.push(Item { k: K::App, key: w.key.clone(), name, target, args: String::new(), icon: String::new(), pinned: false, wins: vec![w.hwnd], exe: w.exe.clone(), aumid: w.aumid.clone(), tray: false });
+                }
+            }
+        }
+        // 固定项没有可见窗口、但缩在系统托盘里运行：保持运行态并回填 exe，以便唤醒与亮起未读红点
+        for i in v.iter_mut().filter(|i| i.k == K::App && i.pinned && i.wins.is_empty() && !i.folder()) {
+            if !self.wins.iter().any(|w| w.key == i.key) {
+                if let Some((exe, aumid)) = tray_live.iter().find(|(e, a)| tray::matches_key(&i.key, e, a)) {
+                    i.tray = true;
+                    i.exe = exe.clone();
+                    if i.aumid.is_empty() { i.aumid = aumid.clone(); }
                 }
             }
         }
         // 新出现的应用排在后面，已有的保持顺序
         running.sort_by_key(|r| old.iter().position(|o| o.key == r.key).unwrap_or(usize::MAX));
-        for r in v.iter().chain(running.iter()) { if !r.wins.is_empty() && old.iter().any(|o| o.key == r.key && o.wins.is_empty()) { self.dock.bounce.remove(&r.key); } }
+        for r in v.iter().chain(running.iter()) { if (!r.wins.is_empty() || r.tray) && old.iter().any(|o| o.key == r.key && o.wins.is_empty() && !o.tray) { self.dock.bounce.remove(&r.key); } }
         // 任务栏按窗口列出时，每个窗口都要有归属
         if !self.cfg.show_running && !(self.cfg.listing() && self.cfg.has("tasks")) { self.dock.others = std::mem::take(&mut running); }
         if !running.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep1")); } v.extend(running); }
         // 设置窗口打开或最小化时占一个位置，点它还原
-        if !self.away() && self.prefs_mut().is_some() { v.push(mk(K::Prefs, "DeskGlaze 设置", "#prefs")); }
+        if !self.away() && self.prefs_mut().is_some() { v.push(mk(K::Prefs, t!("dock.settings"), "#prefs")); }
         let plugs: Vec<Item> = self.plugins.at(plugin::Place::Dock).map(|p| Item { target: p.id.clone(), ..mk(K::Plug, &p.name, &format!("#plug:{}", p.id)) }).collect();
         if !plugs.is_empty() { if !v.is_empty() { v.push(mk(K::Sep, "", "#sep3")); } v.extend(plugs); }
         if self.cfg.show_bin {
             if !v.is_empty() { v.push(mk(K::Sep, "", "#sep2")); }
-            self.dock.bin_full = tasks::bin_full();
-            v.push(mk(K::Bin, "回收站", "#bin"));
+            self.dock.bin_full = tasks::bin_cached();
+            v.push(mk(K::Bin, t!("dock.bin"), "#bin"));
         }
         // 单独设过图标的；其次是图标文件夹里同名的图片
         for i in v.iter_mut().filter(|i| i.k == K::App && i.icon.is_empty()) {
@@ -330,6 +523,22 @@ impl App {
         self.dock.surf.liquid.set(c.style == crate::config::LIQUID);
         self.dock.surf.glass((self.dock.hide < 0.98 && c.style < CLEAR).then_some(out(plate)), rad, c.blur);
         let hover = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1));
+        // 鼠标先落进底板上方阴影区并停住时，放大动画会把图标顶到光标下面；此时补挂悬停计时
+        if self.cfg.previews && !self.full && !self.dock.armed
+            && self.dock.drag.is_none() && self.dock.hover_mute.is_none()
+            && hover.is_some_and(|i| self.dock.items[i].k == K::App && !self.dock.items[i].wins.is_empty())
+            && (!live_cursor() || (self.dock.cursor_at() == hover && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0 && GetAsyncKeyState(VK_RBUTTON.0 as i32) >= 0 }))
+        {
+            let cur_key = hover.map(|i| self.dock.items[i].key.as_str());
+            let preview_open = matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. }));
+            let preview_same = matches!(&self.pop, Some(Popup { kind: Kind::Preview(k), .. }) if cur_key == Some(k.as_str()));
+            let other_pop = self.pop.is_some() && !preview_open;
+            if !other_pop && !preview_same {
+                self.dock.armed = true;
+                self.untimer(T_LEAVE);
+                self.timer(T_HOVER, if preview_open { 60 } else { 420 });
+            }
+        }
         let menu_open = self.pop.is_some();
         let tk = tray::TASKS.lock().unwrap().clone();
         let icon_px = ((c.icon * if c.magnify { c.mag_scale } else { 1.0 }) * self.max_scale()).ceil().max(64.0) as i32;
@@ -364,7 +573,7 @@ impl App {
                     let t = t.elapsed().as_secs_f32();
                     r.y -= (t * std::f32::consts::PI / 0.6).sin().abs() * c.icon * 0.38 * (1.0 - t / 2.2);
                 }
-                let mut op = if c.dim && it.k == K::App && it.wins.is_empty() && !it.folder() { 0.5 } else { 1.0 };
+                let mut op = if c.dim && it.k == K::App && it.wins.is_empty() && !it.tray && !it.folder() { 0.5 } else { 1.0 };
                 if c.hover_box && !c.magnify && hover == Some(i) { g.fill(out(r.inset(-3.0)), c.icon * 0.26, g.hover()); }
                 if let Some(d) = drag.as_ref().filter(|d| d.on && d.key == it.key) {
                     r.x = d.pos.0 - r.w / 2.0;
@@ -385,7 +594,7 @@ impl App {
                     g.text(&ch, r, r.h * 0.45, true, Al::C, rgba(0xFFFFFF, 1.0));
                 }
                 // 运行指示点；前台应用更醒目；托盘驻留（如关闭主窗口后的微信/飞书）也保留小圆点
-                let tray_alive = it.k == K::App && it.wins.is_empty() && { let e = item_exe(it); !e.is_empty() && crate::tray::has_for_app(&e) };
+                let tray_alive = it.k == K::App && it.wins.is_empty() && (it.tray || { let e = item_exe(it); !e.is_empty() && crate::tray::has_for_app(&e) });
                 if !it.wins.is_empty() || it.k == K::Prefs || tray_alive {
                     let on = it.wins.contains(&fg_win);
                     let q = out(R::new(cx, py + ph - c.dock_h / 2.0 - 4.6, 0.0, 0.0));
@@ -415,7 +624,7 @@ impl App {
             }
             // 名称气泡
             let tip = match drag.as_ref().filter(|d| d.on) {
-                Some(d) if d.pos.1 < py - 24.0 => items.iter().position(|i| i.key == d.key && i.pinned).map(|i| (i, "移除".to_string())),
+                Some(d) if d.pos.1 < py - 24.0 => items.iter().position(|i| i.key == d.key && i.pinned).map(|i| (i, t!("dock.remove").to_string())),
                 Some(_) => None,
                 None => hover.filter(|_| !menu_open && c.labels).map(|i| (i, items[i].name.clone())),
             };
@@ -499,24 +708,55 @@ impl App {
             if self.dock.drag.as_ref().is_some_and(|d| d.on) { self.reorder(); return; }
         }
         let now = self.dock.at(p.0, p.1);
-        if now != was {
-            if matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })) { self.hover_preview(); } else { self.dock.armed = true; self.timer(T_HOVER, 420); }
-        } else if self.pop.is_none() && !self.dock.armed && self.cfg.previews && now.is_some_and(|i| !self.dock.items[i].wins.is_empty()) {
-            // 点击会取消计时；鼠标没离开图标也要能再次弹出
-            self.dock.armed = true;
-            self.timer(T_HOVER, 700);
+        let cur_pt = if live_cursor() { cursor_pt() } else { (self.dock.surf.x + x, self.dock.surf.y + y) };
+        let cur_key = now.map(|i| self.dock.items[i].key.as_str());
+        let unmuted = should_clear_mute(self.dock.hover_mute.as_ref().map(|(k, pt)| (k.as_str(), *pt)), cur_key, cur_pt, true);
+        if unmuted { self.dock.hover_mute = None; }
+        let has_win = now.is_some_and(|i| self.dock.items[i].k == K::App && !self.dock.items[i].wins.is_empty());
+        let preview_open = matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. }));
+        let preview_same = matches!(&self.pop, Some(Popup { kind: Kind::Preview(k), .. }) if cur_key == Some(k.as_str()));
+        let other_pop = self.pop.is_some() && !preview_open;
+        let muted = self.dock.hover_mute.is_some();
+        match hover_move_act(was, now, has_win, self.cfg.previews, preview_open, preview_same, other_pop, self.dock.armed, muted, unmuted) {
+            HoverAct::Arm => { self.dock.armed = true; self.untimer(T_LEAVE); self.timer(T_HOVER, 420); }
+            HoverAct::Switch => { self.untimer(T_LEAVE); self.hover_preview(); }
+            HoverAct::Leave => { self.dock.armed = false; self.untimer(T_HOVER); self.timer(T_LEAVE, 220); }
+            HoverAct::Cancel => { self.dock.armed = false; self.untimer(T_HOVER); }
+            HoverAct::None => {}
         }
     }
 
     pub fn hover_preview(&mut self) {
-        if !self.cfg.previews { return; }
+        if !self.cfg.previews || self.full || self.dock.drag.is_some() || self.bar.hold.is_some() || self.tray_drag.is_some() { return; }
+        let live = live_cursor();
+        if live && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 } { return; }
+        if self.pop.as_ref().is_some_and(|p| !matches!(p.kind, Kind::Preview(_))) { return; }
+        if live && matches!(self.bar.hover, Some(Hit::Task(_) | Hit::Win(_))) && !self.bar.cursor_over() {
+            self.bar.hover = None;
+            self.draw_bar();
+        }
         let i = match &self.bar.hover {
             Some(h @ (Hit::Task(_) | Hit::Win(_))) => self.bar_item(h),
-            _ => self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1)),
+            _ => if live {
+                let at = self.dock.cursor_at();
+                if at.is_none() {
+                    if !self.dock.cursor_over() {
+                        self.dock.hover_mute = None;
+                        if self.dock.mouse.is_some() { self.dock.mouse = None; self.dock.dirty = true; }
+                    }
+                    return;
+                }
+                at
+            } else {
+                self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1))
+            },
         };
-        if self.pop.as_ref().is_some_and(|p| !matches!(p.kind, Kind::Preview(_))) { return; }
         let Some(i) = i else { return };
         let it = &self.dock.items[i];
+        if let Some((mkey, mpt)) = &self.dock.hover_mute {
+            let dist = if live { let pt = cursor_pt(); (pt.0 - mpt.0).abs() + (pt.1 - mpt.1).abs() } else { MUTE_MOVE_PX };
+            if it.key == *mkey || dist < MUTE_MOVE_PX { return; }
+        }
         if it.k != K::App || it.wins.is_empty() { if self.pop.is_some() { self.close_pop(); } return; }
         if matches!(&self.pop, Some(Popup { kind: Kind::Preview(k), .. }) if *k == it.key) { return; }
         let at = self.above(i);
@@ -569,6 +809,11 @@ impl App {
     pub fn dock_down(&mut self, b: u8, x: i32, y: i32) {
         let p = self.dock.pt(x, y);
         let i = self.dock.at(p.0, p.1);
+        self.untimer(T_HOVER);
+        self.dock.armed = false;
+        if let Some(i) = i {
+            self.dock.hover_mute = Some((self.dock.items[i].key.clone(), cursor_pt()));
+        }
         // 按下时面板就会收起；记住它属于谁，松开时不要又打开
         self.pressed = match &self.pop { Some(Popup { kind: Kind::Apps, .. }) => "#apps".into(), Some(Popup { kind: Kind::Menu(_) | Kind::Monitor | Kind::Panel(_), .. }) => self.pop_from.clone(), _ => String::new() };
         if !matches!(self.pop, Some(Popup { kind: Kind::Preview(_), .. })) || b == 1 { self.close_pop(); }
@@ -585,6 +830,9 @@ impl App {
         let p = self.dock.pt(x, y);
         if let Some(d) = self.dock.drag.take() {
             if d.on {
+                self.untimer(T_HOVER);
+                self.dock.armed = false;
+                self.dock.hover_mute = Some((d.key.clone(), cursor_pt()));
                 if p.1 < self.dock.top() - 24.0 { self.cfg.pins.retain(|q| self.dock.items.iter().any(|i| i.key != d.key && i.target == q.target)); } else { self.save_pins(); }
                 self.cfg.save();
                 self.sync_dock();
@@ -602,6 +850,7 @@ impl App {
         };
         self.untimer(T_HOVER);
         self.dock.armed = false;
+        self.dock.hover_mute = Some((self.dock.items[i].key.clone(), cursor_pt()));
         match b {
             1 => { let m = self.dock_menu(i); let at = self.above(i); self.open(Kind::Menu(m), at); }
             2 => self.dock_middle(i),
@@ -708,6 +957,8 @@ impl App {
 
     pub fn start_app(&mut self, it: &Item) {
         if self.cfg.bounce { self.dock.bounce(&it.key); }
+        let k = it.key.clone();
+        self.home(|a| a.pending_launch = Some((k, a.fg, Instant::now())));
         tasks::launch(&it.target, &it.args);
     }
 
@@ -731,26 +982,43 @@ impl App {
             K::App => {
                 self.close_pop();
                 let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-                if shift { return self.start_app(&it); }
-                if it.wins.is_empty() {
-                    let exe = item_exe(&it);
-                    if !exe.is_empty() {
-                        if let Some((hw, uid, _)) = crate::tray::find_all_for_app(&exe).into_iter().next() {
-                            self.tray_click(hw, uid, 0);
-                            return;
+                let tray_hit = (it.wins.is_empty() && !self.wins.iter().any(|w| w.key == it.key))
+                    .then(|| {
+                        tray::target_for(&it.key).or_else(|| {
+                            let exe = item_exe(&it);
+                            (!exe.is_empty()).then(|| crate::tray::find_all_for_app(&exe).into_iter().next().map(|(h, u, _)| (h, u))).flatten()
+                        })
+                    })
+                    .flatten();
+                let act = !it.wins.is_empty() && it.wins.contains(&self.fg) && !unsafe { IsIconic(tasks::hw(self.fg)) }.as_bool();
+                let prev = self.dock.last_click.as_ref().filter(|(k, _, _)| *k == it.key).map(|(_, kind, t)| (*kind, t.elapsed().as_millis()));
+                match decide_click(it.wins.len(), act, tray_hit.is_some(), shift, self.cfg.click_min, prev) {
+                    ClickAct::Launch => {
+                        if !shift { self.dock.last_click = Some((it.key.clone(), ClickKind::Launch, Instant::now())); }
+                        self.start_app(&it);
+                    }
+                    ClickAct::TrayWake => if let Some((h, u)) = tray_hit {
+                        self.dock.last_click = Some((it.key.clone(), ClickKind::Wake, Instant::now()));
+                        self.tray_click(h, u, 0);
+                    },
+                    ClickAct::Min => {
+                        self.dock.last_click = Some((it.key.clone(), ClickKind::Min, Instant::now()));
+                        self.win_min(self.fg);
+                    }
+                    ClickAct::Cycle => {
+                        // 已激活的多窗口应用连续点击直接轮切，不加延迟
+                        self.dock.last_click = None;
+                        let k = it.wins.iter().position(|h| *h == self.fg).unwrap_or(0);
+                        self.win_show(it.wins[(k + 1) % it.wins.len()]);
+                    }
+                    ClickAct::Show => {
+                        let h = self.mru.iter().find(|h| it.wins.contains(h)).or(it.wins.first()).copied();
+                        if let Some(h) = h {
+                            self.dock.last_click = Some((it.key.clone(), ClickKind::Wake, Instant::now()));
+                            self.win_show(h);
                         }
                     }
-                    return self.start_app(&it);
-                }
-                let act = it.wins.contains(&self.fg) && !unsafe { IsIconic(tasks::hw(self.fg)) }.as_bool();
-                if act && it.wins.len() == 1 { if self.cfg.click_min { self.win_min(self.fg); } }
-                else if act {
-                    // 多窗口：依次切换
-                    let k = it.wins.iter().position(|h| *h == self.fg).unwrap_or(0);
-                    self.win_show(it.wins[(k + 1) % it.wins.len()]);
-                } else {
-                    let h = self.mru.iter().find(|h| it.wins.contains(h)).or(it.wins.first()).copied();
-                    if let Some(h) = h { self.win_show(h); }
+                    ClickAct::Ignore => {}
                 }
             }
         }
@@ -796,7 +1064,7 @@ impl App {
         self.dock.dirty = true;
         let it = i.map(|i| self.dock.items[i].clone());
         match it {
-            Some(it) if it.k == K::Bin => tasks::recycle(&files),
+            Some(it) if it.k == K::Bin => tasks::recycle(&files, self.ctl),
             Some(it) if it.k == K::App && !files.iter().all(|f| is_app(f)) && !it.target.starts_with("shell:") => {
                 for f in &files { tasks::launch(&it.target, &format!("\"{f}\"")); }
             }
@@ -816,7 +1084,7 @@ impl App {
 
 fn is_app(f: &str) -> bool { let l = f.to_lowercase(); l.ends_with(".lnk") || l.ends_with(".exe") }
 /// 除应用外，文件夹和网址快捷方式也能固定
-fn can_pin(f: &str) -> bool { is_app(f) || f.to_lowercase().ends_with(".url") || std::path::Path::new(f).is_dir() }
+pub fn can_pin(f: &str) -> bool { is_app(f) || f.to_lowercase().ends_with(".url") || std::path::Path::new(f).is_dir() }
 
 /// Dock 小组件：封面 / 环形进度 / 图标加文字 / 大字加小字
 fn widget(g: &Gfx, r: R, p: &plugin::Plugin, cover: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap>) {
@@ -968,5 +1236,102 @@ mod tests {
         assert_eq!(unread("(99+) Chat").as_deref(), Some("99+"));
         assert_eq!(unread("(草稿) a"), None);
         assert_eq!(unread("报告 (2)"), None);
+    }
+    #[test]
+    fn dock_click_tray_and_double_click_guard() {
+        // 缩进托盘的后台应用：优先唤醒托盘，Shift 仍可强制新开
+        assert_eq!(decide_click(0, false, true, false, true, None), ClickAct::TrayWake);
+        assert_eq!(decide_click(0, false, true, true, true, Some((ClickKind::Wake, 100))), ClickAct::Launch);
+        // 双击托盘应用：窗口还没出来前忽略第 2 下，防止反复切换显示/隐藏；窗口已秒开则不立刻最小化
+        assert_eq!(decide_click(0, false, true, false, true, Some((ClickKind::Wake, 200))), ClickAct::Ignore);
+        assert_eq!(decide_click(1, true, true, false, true, Some((ClickKind::Wake, 200))), ClickAct::Ignore);
+        assert_eq!(decide_click(0, false, true, false, true, Some((ClickKind::Wake, WAKE_GUARD_MS))), ClickAct::TrayWake);
+
+        // 未运行应用：双击防重入，超时后允许再次启动
+        assert_eq!(decide_click(0, false, false, false, true, None), ClickAct::Launch);
+        assert_eq!(decide_click(0, false, false, false, true, Some((ClickKind::Launch, 250))), ClickAct::Ignore);
+        assert_eq!(decide_click(0, false, false, false, true, Some((ClickKind::Launch, LAUNCH_GUARD_MS))), ClickAct::Launch);
+        // 启动极快的应用双击第 2 下时已成前台：不立刻最小化
+        assert_eq!(decide_click(1, true, false, false, true, Some((ClickKind::Launch, 250))), ClickAct::Ignore);
+
+        // 后台单窗口：第 1 下唤起，第 2 下在双击间隔内不最小化；超过间隔再点正常最小化
+        assert_eq!(decide_click(1, false, false, false, true, None), ClickAct::Show);
+        assert_eq!(decide_click(1, true, false, false, true, Some((ClickKind::Wake, 180))), ClickAct::Ignore);
+        assert_eq!(decide_click(1, false, false, false, true, Some((ClickKind::Wake, 180))), ClickAct::Ignore);
+        assert_eq!(decide_click(1, true, false, false, true, Some((ClickKind::Wake, WAKE_GUARD_MS))), ClickAct::Min);
+
+        // 前台单窗口双击：第 1 下最小化后，500ms 内无论动画中还是已最小化都吸收第 2 下，超过间隔再点正常还原
+        assert_eq!(decide_click(1, true, false, false, true, Some((ClickKind::Min, 150))), ClickAct::Ignore);
+        assert_eq!(decide_click(1, false, false, false, true, Some((ClickKind::Min, 250))), ClickAct::Ignore);
+        assert_eq!(decide_click(1, false, false, false, true, Some((ClickKind::Min, WAKE_GUARD_MS))), ClickAct::Show);
+        assert_eq!(decide_click(1, true, false, false, false, None), ClickAct::Ignore);
+
+        // 多窗口应用：刚从后台双击唤起时留在最近窗口；已激活时连续点击畅通轮切
+        assert_eq!(decide_click(3, true, false, false, true, Some((ClickKind::Wake, 180))), ClickAct::Ignore);
+        assert_eq!(decide_click(3, true, false, false, true, None), ClickAct::Cycle);
+
+        // 冷启动补拉前台：超时前、窗口压在后台且用户未切换别的应用时拉起
+        assert!(should_focus_launched("weixin.exe", 1200, 10, 10, "weixin.exe", 20));
+        assert!(!should_focus_launched("weixin.exe", 1200, 10, 20, "weixin.exe", 20));
+        assert!(!should_focus_launched("weixin.exe", 1200, 10, 30, "weixin.exe", 20));
+        assert!(!should_focus_launched("weixin.exe", LAUNCH_FOCUS_MS, 10, 10, "weixin.exe", 20));
+        assert!(!should_focus_launched("weixin.exe", 1200, 10, 10, "qq.exe", 20));
+    }
+    #[test]
+    fn hover_preview_blocks_repop_after_click_until_moved() {
+        let mute = Some(("chrome.exe", (1200, 1410)));
+        assert!(!should_clear_mute(mute, Some("chrome.exe"), (1200, 1410), true));
+        assert!(!should_clear_mute(mute, Some("chrome.exe"), (1225, 1408), true));
+        assert!(!should_clear_mute(mute, Some("explorer.exe"), (1203, 1412), true));
+        assert!(should_clear_mute(mute, Some("explorer.exe"), (1240, 1410), true));
+        assert!(should_clear_mute(mute, None, (1200, 1390), true));
+        assert!(should_clear_mute(mute, None, (1200, 1300), false));
+
+        // 点击静默中：即使未武装也不允许重弹
+        assert_eq!(hover_move_act(None, Some(1), true, true, false, false, false, false, true, false), HoverAct::Cancel);
+        assert_eq!(hover_move_act(Some(1), Some(1), true, true, false, false, false, false, true, false), HoverAct::Cancel);
+        assert_eq!(hover_move_act(Some(1), Some(1), true, true, true, true, false, false, true, false), HoverAct::Leave);
+        // 离开被点击图标解除静默后立即重新计时
+        assert_eq!(hover_move_act(Some(2), Some(2), true, true, false, false, false, false, false, true), HoverAct::Arm);
+        // 关键回归：鼠标先落阴影区被放大图标包住导致 was==now 但尚未 armed 时，必须启动计时；已 armed 时微动不重置
+        assert_eq!(hover_move_act(Some(1), Some(1), true, true, false, false, false, false, false, false), HoverAct::Arm);
+        assert_eq!(hover_move_act(Some(1), Some(1), true, true, false, false, false, true, false, false), HoverAct::None);
+        assert_eq!(hover_move_act(None, Some(1), true, true, false, false, false, false, false, false), HoverAct::Arm);
+        assert_eq!(hover_move_act(Some(1), Some(2), true, true, false, false, false, true, false, false), HoverAct::Arm);
+        assert_eq!(hover_move_act(None, Some(1), false, true, false, false, false, false, false, false), HoverAct::Cancel);
+        assert_eq!(hover_move_act(Some(1), None, false, true, false, false, false, true, false, false), HoverAct::Cancel);
+        // 预览已打开时：仍在同一应用不动作，换到别的运行中应用（哪怕 was==now）立刻切换，划到无窗口项只触发一次 Leave
+        assert_eq!(hover_move_act(Some(1), Some(1), true, true, true, true, false, false, false, false), HoverAct::None);
+        assert_eq!(hover_move_act(Some(2), Some(2), true, true, true, false, false, false, false, false), HoverAct::Switch);
+        assert_eq!(hover_move_act(Some(1), Some(2), true, true, true, false, false, false, false, false), HoverAct::Switch);
+        assert_eq!(hover_move_act(Some(1), None, false, true, true, false, false, false, false, false), HoverAct::Leave);
+        assert_eq!(hover_move_act(Some(3), Some(3), false, true, true, false, false, false, false, false), HoverAct::None);
+        assert_eq!(hover_move_act(None, Some(1), true, true, false, false, true, false, false, false), HoverAct::Cancel);
+        assert_eq!(hover_move_act(None, Some(1), true, false, false, false, false, false, false, false), HoverAct::Cancel);
+
+        // 放大后图标间缩放缝隙无死区，且未放大图标上方透明区不误命中
+        let icon = 48.0;
+        let gap = 6.0;
+        let k = 1.6;
+        let cw = (icon + gap) * k; // 86.4
+        let sz = icon * k;         // 76.8
+        let pad = (cw - sz) / 2.0; // 4.8
+        let rects = [
+            R::new(100.0 + pad, 51.0, sz, sz),               // 放大图标 0
+            R::new(100.0 + cw + pad, 51.0, sz, sz),          // 放大图标 1
+            R::new(100.0 + 2.0 * cw, 73.0, 13.0, 64.0),      // 分隔线 2
+            R::new(100.0 + 2.0 * cw + 16.0, 80.0, 48.0, 48.0), // 未放大图标 3
+        ];
+        let sep = [false, false, true, false];
+        let is_sep = |i: usize| sep.get(i).copied().unwrap_or(true);
+        // 落在图标 0 与图标 1 正中间的放大缝隙（旧版按 3.0 算这里返回 None）
+        assert_eq!(hit_at(&rects, is_sep, 73.0, icon, gap, 100.0 + cw - 0.5, 90.0), Some(0));
+        assert_eq!(hit_at(&rects, is_sep, 73.0, icon, gap, 100.0 + cw + 0.5, 90.0), Some(1));
+        // 分隔线不命中
+        assert_eq!(hit_at(&rects, is_sep, 73.0, icon, gap, 100.0 + 2.0 * cw + 6.0, 90.0), None);
+        // 放大图标顶部凸出底板的部分可命中，但未放大图标上方透明区（y=60 < plate_y=73）不误命中
+        assert_eq!(hit_at(&rects, is_sep, 73.0, icon, gap, 140.0, 60.0), Some(0));
+        assert_eq!(hit_at(&rects, is_sep, 73.0, icon, gap, 100.0 + 2.0 * cw + 30.0, 60.0), None);
+        assert_eq!(hit_at(&rects, is_sep, 73.0, icon, gap, 100.0 + 2.0 * cw + 30.0, 85.0), Some(3));
     }
 }

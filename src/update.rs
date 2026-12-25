@@ -106,7 +106,7 @@ fn latest(src: usize, own: &str) -> Result<(Rel, bool), String> {
     if let Some(r) = get(api.clone(), "application/vnd.github+json", true) { return Ok((r, false)); }
     // 接口按 IP 限流（每小时 60 次），共用出口的网络常常用完；网页只能得知版本号
     if let Some(r) = get(format!("https://github.com/{REPO}/releases/latest"), "application/json", false) { return Ok((r, false)); }
-    store::mirrors(src, own).into_iter().find_map(|m| get(format!("{m}{api}"), "application/vnd.github+json", false)).map(|r| (r, true)).ok_or("连不上 GitHub，稍后再试或换一个下载源".into())
+    store::mirrors(src, own).into_iter().find_map(|m| get(format!("{m}{api}"), "application/vnd.github+json", false)).map(|r| (r, true)).ok_or(t!("update.err.net").into())
 }
 
 // ---------- 状态 ----------
@@ -174,12 +174,12 @@ fn load(ui: isize, src: usize, own: String) {
     if !enter(Stage::Idle, Stage::Load) { return; }
     go(ui, Stage::Idle, move || {
         let d = tmp_dir();
-        let r = std::fs::create_dir_all(&d).map_err(|e| format!("写入失败（{e}）"))
+        let r = std::fs::create_dir_all(&d).map_err(|e| t!("store.err.write", e))
             .and_then(|_| store::grab(&urls(&tag, src, &own), &d, size, 180, "application/octet-stream", |b| b.len() == size && store::sha(b) == sha))
-            .and_then(|(b, _)| { unpack(&b)?; std::fs::write(zip_file(), b).map_err(|e| format!("写入失败（{e}）")) });
+            .and_then(|(b, _)| { unpack(&b)?; std::fs::write(zip_file(), b).map_err(|e| t!("store.err.write", e)) });
         let mut u = UP.lock().unwrap();
         u.stage = if r.is_ok() { Stage::Ready } else { Stage::Idle };
-        u.say = Some(if r.is_ok() { (format!("{} 已下载好", show(ver)), "点击去安装".into()) } else { ("更新没有下载成功".into(), "点击查看原因".into()) });
+        u.say = Some(if r.is_ok() { (t!("update.ready", show(ver)), t!("update.ready.go").into()) } else { (t!("update.failed").into(), t!("update.failed.go").into()) });
         if let Err(e) = r { log(&format!("下载更新失败: {e}")); u.err = e; }
     });
 }
@@ -189,13 +189,13 @@ fn install(ui: isize) {
     if !enter(Stage::Ready, Stage::Swap) { return; }
     go(ui, Stage::Ready, move || {
         let r = (|| {
-            let b = std::fs::read(zip_file()).ok().filter(|b| store::sha(b) == sha).ok_or("下载好的文件不见了或被改动过，请重新下载")?;
-            if ver <= mine() { return Err("这不是更新的版本".into()); }
+            let b = std::fs::read(zip_file()).ok().filter(|b| store::sha(b) == sha).ok_or(t!("update.err.lost"))?;
+            if ver <= mine() { return Err(t!("update.err.older").into()); }
             let files = unpack(&b)?;
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            swap(&exe, &files.iter().find(|f| f.0 == EXE).ok_or("压缩包里没有主程序")?.1)?;
+            swap(&exe, &files.iter().find(|f| f.0 == EXE).ok_or(t!("update.err.exe"))?.1)?;
             if let Err(e) = guard(&exe) {
-                return Err(match undo(&exe) { Ok(()) => format!("无法重新启动（{e}），已换回原来的版本"), Err(_) => format!("无法重新启动（{e}），请手动退出再打开") });
+                return Err(match undo(&exe) { Ok(()) => t!("update.err.back", e), Err(_) => t!("update.err.manual", e) });
             }
             extras(exe.parent().unwrap_or(Path::new(".")), &files);
             Ok::<_, String>(())
@@ -207,7 +207,7 @@ fn install(ui: isize) {
                 log(&format!("安装更新失败: {e}"));
                 let mut u = UP.lock().unwrap();
                 // 文件坏了就重新下载，其他情况可以直接再试
-                (u.stage, u.err) = (if e.starts_with("下载好的") { Stage::Idle } else { Stage::Ready }, e);
+                (u.stage, u.err) = (if e == t!("update.err.lost") { Stage::Idle } else { Stage::Ready }, e);
             }
         }
     });
@@ -229,18 +229,18 @@ fn mv(a: &Path, b: &Path) -> std::io::Result<()> {
 fn swap(exe: &Path, data: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let (new, old) = (side(exe, "new"), side(exe, "old"));
-    if old.exists() { std::fs::remove_file(&old).map_err(|_| "上次更新留下的文件还在使用，请退出重开后再试")?; }
+    if old.exists() { std::fs::remove_file(&old).map_err(|_| t!("update.err.busy"))?; }
     let put = || { let mut f = std::fs::File::create(&new)?; f.write_all(data)?; f.sync_all() };
     if let Err(e) = put() {
         let _ = std::fs::remove_file(&new);
-        return Err(if e.kind() == std::io::ErrorKind::PermissionDenied { "程序所在的文件夹不允许写入，请手动解压覆盖，或把程序移到别的文件夹".into() } else { format!("写入失败（{e}）") });
+        return Err(if e.kind() == std::io::ErrorKind::PermissionDenied { t!("update.err.denied").into() } else { t!("store.err.write", e) });
     }
-    let r = if std::fs::read(&new).is_ok_and(|b| b == data) { mv(exe, &old).map_err(|e| format!("无法替换程序（{e}）")) } else { Err("写入的文件被改动，可能被安全软件拦截".into()) };
+    let r = if std::fs::read(&new).is_ok_and(|b| b == data) { mv(exe, &old).map_err(|e| t!("update.err.swap", e)) } else { Err(t!("update.err.guard").into()) };
     if r.is_err() { let _ = std::fs::remove_file(&new); return r; }
     if let Err(e) = mv(&new, exe) {
         let back = mv(&old, exe);
         let _ = std::fs::remove_file(&new);
-        return Err(match back { Ok(()) => format!("无法替换程序（{e}），没有改动"), Err(_) => format!("替换中断，请把 {} 改名为 {}", old.display(), exe.file_name().unwrap_or_default().to_string_lossy()) });
+        return Err(match back { Ok(()) => t!("update.err.kept", e), Err(_) => t!("update.err.half", old.display(), exe.file_name().unwrap_or_default().to_string_lossy()) });
     }
     Ok(())
 }
@@ -313,7 +313,7 @@ fn image(pid: u32) -> Option<PathBuf> {
 }
 /// 启动新版本，稳定运行 8 秒才算成功
 fn trial(exe: &Path) -> Result<(), String> {
-    let mut c = Command::new(exe).current_dir(exe.parent().unwrap_or(Path::new("."))).spawn().map_err(|e| format!("无法启动（{e}）"))?;
+    let mut c = Command::new(exe).current_dir(exe.parent().unwrap_or(Path::new("."))).spawn().map_err(|e| t!("update.err.start", e))?;
     let (t, mut up) = (Instant::now(), None::<Instant>);
     while t.elapsed() < Duration::from_secs(45) {
         std::thread::sleep(Duration::from_millis(250));
@@ -321,13 +321,13 @@ fn trial(exe: &Path) -> Result<(), String> {
         if let Ok(Some(s)) = c.try_wait() {
             // 正在关机，或者主人抢先自己打开了一个，都不是新版本的问题
             let other = now.iter().filter_map(|p| image(*p)).any(|p| p.to_string_lossy().eq_ignore_ascii_case(&exe.to_string_lossy()));
-            return if other || unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } != 0 { Ok(()) } else { Err(format!("启动后退出（{s}）")) };
+            return if other || unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } != 0 { Ok(()) } else { Err(t!("update.err.quit", s)) };
         }
         match up { _ if !now.contains(&c.id()) => up = None, None => up = Some(Instant::now()), Some(u) if u.elapsed() > Duration::from_secs(8) => return Ok(()), _ => {} }
     }
     let _ = c.kill();
     let _ = c.wait();
-    Err("启动后没有响应".into())
+    Err(t!("update.err.hang").into())
 }
 /// --after-update 主进程 守护进程
 pub fn finish(args: &[String]) {
@@ -363,8 +363,8 @@ fn is_exe(b: &[u8]) -> bool {
 
 /// 解出 DeskGlaze 文件夹里的文件，全部在内存里进行。有一处不对就整个不要
 fn unpack(z: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let v = entries(z).ok_or("压缩包已损坏或格式不对")?;
-    if v.iter().filter(|f| f.0 == EXE).count() != 1 || !v.iter().any(|f| f.0 == EXE && is_exe(&f.1)) { return Err("压缩包里没有可用的主程序".into()); }
+    let v = entries(z).ok_or(t!("update.err.zip"))?;
+    if v.iter().filter(|f| f.0 == EXE).count() != 1 || !v.iter().any(|f| f.0 == EXE && is_exe(&f.1)) { return Err(t!("update.err.noexe").into()); }
     Ok(v)
 }
 fn entries(z: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
@@ -491,34 +491,34 @@ impl Up {
     pub fn view(&self) -> (Vec<String>, Vec<(String, bool, Act)>, &[String]) {
         let b = |t: &str, hot: bool, a: Act| (t.to_string(), hot, a);
         let web = |t: &str, hot: bool| b(t, hot, Act::Launch(page(self.rel.as_ref().map(|r| r.tag.as_str())), String::new()));
-        let src = b("更换下载源", false, Act::PlugPage(store::PAGE.into()));
-        let me = format!("当前版本 {}", show(mine()));
+        let src = b(t!("update.source"), false, Act::PlugPage(store::PAGE.into()));
+        let me = t!("update.mine", show(mine()));
         let mut s = vec![];
         let v = match (&self.rel, self.stage) {
-            (_, Stage::Check) => { s.push(me); vec![b("正在检查…", false, Act::None), web("打开发布页", false)] }
+            (_, Stage::Check) => { s.push(me); vec![b(t!("update.checking"), false, Act::None), web(t!("update.page"), false)] }
             (Some(r), k) => {
-                s.push(format!("{me}，可以更新到 {}", show(r.ver)));
+                s.push(t!("update.can", me, show(r.ver)));
                 match (&r.file, k) {
                     (None, _) => {
-                        s.push("没能直接从 GitHub 取得校验值，不能自动安装。可稍后重查，或到发布页下载".into());
-                        vec![web("打开发布页", true), b("重新检查", false, Act::Update(0))]
+                        s.push(t!("update.nosha").into());
+                        vec![web(t!("update.page"), true), b(t!("update.again"), false, Act::Update(0))]
                     }
-                    (_, Stage::Load) => vec![b("正在下载…", false, Act::None), web("更新内容", false)],
+                    (_, Stage::Load) => vec![b(t!("update.loading"), false, Act::None), web(t!("update.news"), false)],
                     (_, Stage::Ready) => {
-                        s.push("已下载并核对无误。安装时会退出几秒再自动打开，打不开会换回现在的版本".into());
-                        let mut v = vec![b("安装并重启", true, Act::Update(2)), web("更新内容", false)];
-                        if !self.err.is_empty() { v.push(b("打开压缩包位置", false, Act::Launch("explorer.exe".into(), format!("/select,\"{}\"", zip_file().display())))); }
+                        s.push(t!("update.checked").into());
+                        let mut v = vec![b(t!("update.install"), true, Act::Update(2)), web(t!("update.news"), false)];
+                        if !self.err.is_empty() { v.push(b(t!("update.reveal"), false, Act::Launch("explorer.exe".into(), format!("/select,\"{}\"", zip_file().display())))); }
                         v
                     }
-                    (_, Stage::Swap) => vec![b("正在安装…", false, Act::None)],
-                    (Some(f), _) => vec![b(&format!("下载更新（{} KB）", f.0.div_ceil(1024)), true, Act::Update(1)), web("更新内容", false), src],
+                    (_, Stage::Swap) => vec![b(t!("update.installing"), false, Act::None)],
+                    (Some(f), _) => vec![b(&t!("update.get", f.0.div_ceil(1024)), true, Act::Update(1)), web(t!("update.news"), false), src],
                 }
             }
             _ => {
                 let t = last();
-                s.push(if t == 0 { me } else { format!("{me}，已是最新 · {}检查", crate::popup::ago((t as i64 + 11_644_473_600) * 10_000_000)) });
-                if self.far && self.err.is_empty() { s.push("连不上 GitHub，刚才的结果来自加速站，可能不是最新".into()); }
-                vec![b("立即检查", true, Act::Update(0)), web("打开发布页", false), src]
+                s.push(if t == 0 { me } else { t!("update.latest", me, crate::popup::ago((t as i64 + 11_644_473_600) * 10_000_000)) });
+                if self.far && self.err.is_empty() { s.push(t!("update.far").into()); }
+                vec![b(t!("update.check"), true, Act::Update(0)), web(t!("update.page"), false), src]
             }
         };
         if !self.err.is_empty() { s.push(self.err.clone()); }
@@ -534,8 +534,8 @@ impl App {
         if recall("failed").is_some() {
             keep("failed", "");
             let mut u = UP.lock().unwrap();
-            u.err = format!("上次更新没有成功，已换回 {}", show(mine()));
-            u.say = Some((u.err.clone(), "点击查看".into()));
+            u.err = t!("update.back", show(mine()));
+            u.say = Some((u.err.clone(), t!("update.view").into()));
         } else if self.cfg.update && due(last(), unix()) { self.update_do(0, false); }
         self.update_note();
     }
@@ -560,7 +560,7 @@ impl App {
                 // 同一个版本只提醒一次
                 keep("seen", &r.tag);
                 let ok = r.file.is_some();
-                (if ok { NOTE_GET } else { NOTE_SEE }, format!("发现新版本 {}", show(r.ver)), if ok { "点击下载更新" } else { "点击查看" }.into())
+                (if ok { NOTE_GET } else { NOTE_SEE }, t!("update.found", show(r.ver)), if ok { t!("update.found.go") } else { t!("update.view") }.into())
             }
         };
         crate::notify::FRESH.lock().unwrap().push(crate::notify::Note { id: n.0, app: "DeskGlaze".into(), aumid: String::new(), title: n.1, body: n.2, time: 0 });
@@ -570,7 +570,7 @@ impl App {
     pub fn update_open(&mut self, id: u32) {
         self.close_pop();
         self.open_prefs();
-        self.in_prefs(|a| a.setting(Act::Tab(crate::settings::SYS)));
+        self.in_prefs(|a| a.setting(Act::Tab(crate::settings::UPDATE)));
         if id == NOTE_GET { self.update_do(1, true); }
     }
     /// 自检：返回 (是否还在忙, 状态)；fake 换成一个假的新版本，值是有没有校验值

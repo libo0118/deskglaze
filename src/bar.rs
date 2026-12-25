@@ -82,9 +82,15 @@ impl Bar {
         std::mem::replace(&mut self.minute, m) != m
     }
     pub fn rect(&self, h: &Hit) -> R { self.hits.iter().find(|x| x.1 == *h).map(|x| x.0).unwrap_or_default() }
+    pub fn cursor_over(&self) -> bool {
+        if !self.surf.shown.get() { return false; }
+        let p = crate::dock::cursor_pt();
+        let s = &self.surf;
+        p.0 >= s.x && p.0 < s.x + s.w && p.1 >= s.y && p.1 < s.y + s.h
+    }
 }
 
-pub const WEEK: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+pub const WEEK: [&str; 7] = ["week.0", "week.1", "week.2", "week.3", "week.4", "week.5", "week.6"];
 
 /// 传统 Win32 程序的菜单栏：(序号, 文字)
 pub fn native_menu(h: isize) -> Vec<(usize, String)> {
@@ -125,12 +131,44 @@ pub fn vol_glyph(v: Option<(f32, bool)>) -> u32 {
 struct Piece { w: f32, hit: Hit, d: D }
 enum D { Logo, User, Start, Task(usize), Win(usize, isize), Line, Clock(String, String), Text(String, bool, Al), Status, Desks, Tray(usize), More, Plug(usize), Bell(usize), Gap }
 
+/// 岛的两侧各有 half 宽：一侧放不下时，先把插件挪到另一侧，再收起应用菜单的末几项，最后压短插件的文字。
+/// 托盘、时钟等留在原位，不拆散
+fn balance(l: &mut Vec<Piece>, r: &mut Vec<Piece>, half: f32) {
+    let sum = |v: &[Piece]| v.iter().map(|p| p.w).sum::<f32>();
+    let plug = |p: &Piece| matches!(p.hit, Hit::Plug(_));
+    let menu = |p: &Piece| matches!(p.hit, Hit::Native(_) | Hit::Edit | Hit::Window);
+    if sum(r) > half {
+        // 菜单可以让位，算空间时不计
+        let mut room = half - l.iter().filter(|p| !menu(p)).map(|p| p.w).sum::<f32>();
+        let mut i = 0;
+        while i < r.len() && sum(r) > half {
+            if plug(&r[i]) && r[i].w <= room { room -= r[i].w; l.push(r.remove(i)); } else { i += 1; }
+        }
+    } else {
+        for i in (0..l.len()).rev() {
+            if sum(l) <= half { break; }
+            if plug(&l[i]) && sum(r) + l[i].w <= half { r.insert(0, l.remove(i)); }
+        }
+    }
+    while sum(l) > half { let Some(i) = l.iter().rposition(menu) else { break }; l.remove(i); }
+    for v in [l, r] {
+        const MIN: f32 = 72.0;
+        let (over, slack) = (sum(v) - half, v.iter().filter(|p| plug(p)).map(|p| (p.w - MIN).max(0.0)).sum::<f32>());
+        if over <= 0.0 || slack <= 0.0 { continue; }
+        // 多压半个像素，免得舍入后仍差一点
+        let k = ((over + 0.5) / slack).min(1.0);
+        for p in v.iter_mut().filter(|p| plug(p)) { p.w -= (p.w - MIN).max(0.0) * k; }
+    }
+}
+
 /// 三个区域各自的起点与放得下的块。右侧优先，中间其次，左侧用剩余空间；返回 [(起点, 起始下标, 结束下标); 3]
-fn arrange(w: [&[f32]; 3], x0: f32, x1: f32) -> [(f32, usize, usize); 3] {
+/// isle：中间是给灵动岛留的空位，岛不会动，所以空位必须在正中，右侧不能越过它
+fn arrange(w: [&[f32]; 3], x0: f32, x1: f32, isle: bool) -> [(f32, usize, usize); 3] {
     let total = x1 - x0;
     // 右侧放不下时从最左边的块开始舍弃
+    let most = if isle { (total - w[1].iter().sum::<f32>()).max(0.0) / 2.0 } else { total * 0.75 };
     let (mut rs, mut rw) = (w[2].len(), 0.0);
-    while rs > 0 && rw + w[2][rs - 1] <= total * 0.75 { rs -= 1; rw += w[2][rs]; }
+    while rs > 0 && rw + w[2][rs - 1] <= most { rs -= 1; rw += w[2][rs]; }
     let r0 = x1 - rw;
     let (mut ce, mut cw) = (0, 0.0);
     while ce < w[1].len() && cw + w[1][ce] <= r0 - x0 { cw += w[1][ce]; ce += 1; }
@@ -154,14 +192,14 @@ impl App {
                 let p = if c.bar_user == 2 { 0.0 } else { (c.bar_h - 10.0).min(24.0) };
                 vec![Piece { w: n + p + if n > 0.0 && p > 0.0 { 22.0 } else { 14.0 }, hit: Hit::User, d: D::User }]
             }
-            "app" => vec![text(self.active().map(|a| self.name_of(a)).unwrap_or("桌面".into()), true, 260.0, Hit::App)],
+            "app" => vec![text(self.active().map(|a| self.name_of(a)).unwrap_or(t!("bar.desktop").into()), true, 260.0, Hit::App)],
             "menu" => {
                 let Some(a) = self.active() else { return vec![] };
                 let v = native_menu(a.hwnd);
-                if v.is_empty() { return vec![text("编辑".into(), false, 260.0, Hit::Edit), text("窗口".into(), false, 260.0, Hit::Window)]; }
+                if v.is_empty() { return vec![text(t!("bar.edit").into(), false, 260.0, Hit::Edit), text(t!("bar.window").into(), false, 260.0, Hit::Window)]; }
                 v.into_iter().map(|(i, s)| text(s, false, 260.0, Hit::Native(i))).collect()
             }
-            "plugins" => self.plugins.list.iter().enumerate().filter(|p| p.1.visible() && p.1.place == plugin::Place::Bar).map(|(i, p)| {
+            "plugins" => self.plugins.lineup(&c.plugins).into_iter().map(|i| (i, &self.plugins.list[i])).filter(|p| p.1.visible()).map(|(i, p)| {
                 let ic = if p.bar.icon != 0 || !p.bar.mac_icon.is_empty() { c.bar_icon + 5.0 } else { 0.0 };
                 // 宽度取整到 8，数字跳动时相邻内容不跟着抖
                 let tw = if p.bar.text.is_empty() { 0.0 } else { (g.width(&p.bar.text, f, false) / 8.0).ceil() * 8.0 };
@@ -176,7 +214,11 @@ impl App {
                 v
             }
             "desks" if st.desks.0 > 1 => vec![Piece { w: st.desks.0.min(9) as f32 * 11.0 + 12.0, hit: Hit::Desk, d: D::Desks }],
-            "ime" if !st.ime.is_empty() => vec![Piece { w: g.width(&st.ime, if c.mac_icons { (f - 3.0).clamp(9.0, 10.5) } else { f - 1.0 }, true).max(10.0) + if c.mac_icons { 14.0 } else { 16.0 }, hit: Hit::Ime, d: D::Text(st.ime.clone(), true, Al::C) }],
+            "ime" if !st.ime.is_empty() => vec![if c.mac_icons {
+                Piece { w: g.width(&st.ime, (f - 3.0).clamp(9.0, 10.5), true).max(10.0) + 14.0, hit: Hit::Ime, d: D::Text(st.ime.clone(), true, Al::C) }
+            } else {
+                Piece { w: g.width(&st.ime, f, c.bar_bold).max(14.0) + 16.0, hit: Hit::Ime, d: D::Text(st.ime.clone(), c.bar_bold, Al::C) }
+            }],
             "status" => {
                 let n = c.st_net as u8 as f32 + self.show_volume() as u8 as f32 + c.st_control as u8 as f32;
                 let bat = st.battery.filter(|_| c.st_battery).map(|p| {
@@ -304,11 +346,14 @@ impl App {
             }
         }
         let mut zones: [Vec<Piece>; 3] = std::array::from_fn(|z| self.cfg.zones[z].iter().flat_map(|m| self.pieces(crate::config::MODS[*m as usize].0, &tray)).collect());
+        let pad = 8.0 + rad * 0.3;
         // 灵动岛占据正中，原本居中的模块移到右侧最前面
         let gap = self.island_gap();
         if gap > 0.0 {
             let mid = std::mem::replace(&mut zones[1], vec![Piece { w: gap, hit: Hit::Gap, d: D::Gap }]);
             zones[2].splice(0..0, mid);
+            let [l, _, r] = &mut zones;
+            balance(l, r, (plate.w - 2.0 * pad - gap) / 2.0);
         }
         let net_slot = match self.st.net { sys::Net::Off => "#wifi_off", sys::Net::Wifi => "#wifi", sys::Net::Wired => "#wired" };
         let vol_slot = match self.st.vol {
@@ -329,8 +374,7 @@ impl App {
         let away = self.away();
         let show_vol = self.show_volume();
         let ws: [Vec<f32>; 3] = std::array::from_fn(|z| zones[z].iter().map(|p| p.w).collect());
-        let pad = 8.0 + rad * 0.3;
-        let pos = arrange([&ws[0], &ws[1], &ws[2]], plate.x + pad, plate.x + plate.w - pad);
+        let pos = arrange([&ws[0], &ws[1], &ws[2]], plate.x + pad, plate.x + plate.w - pad, gap > 0.0);
         for i in &mut tray { i.rect = RECT::default(); }
 
         let mut hits: Vec<(R, Hit)> = vec![];
@@ -431,7 +475,7 @@ impl App {
                             if let Some(t) = tk.get(hw).filter(|t| t.state != 0) { gauge(g, q, t); }
                             else if on { mark(g, &c, if c.dot_style == 0 { 3 } else { c.dot_style }, (x + p.w / 2.0, y + bh - 3.4), p.w - 14.0, true, false, true); }
                         }
-                        D::Text(s, bold, Al::C) => if p.hit == Hit::Ime && c.mac_icons { crate::mac_icons::ime_badge(g, s, r, f - 1.5, fg) } else { g.text(s, r, f - 1.0, *bold, Al::C, fg) },
+                        D::Text(s, bold, Al::C) => if p.hit == Hit::Ime && c.mac_icons { crate::mac_icons::ime_badge(g, s, r, f - 1.5, fg) } else { g.text(s, r, f, *bold, Al::C, fg) },
                         D::Text(s, bold, _) => g.text(s, R::new(x + 10.0, y, p.w - 19.0, bh), f, *bold, Al::L, fg),
                         D::More => {
                             if drag.is_some_and(|d| d.drop == TrayDrop::Collapse || d.over_more) {
@@ -586,6 +630,11 @@ impl App {
             }
         }
         if let Some(h @ (Hit::Task(_) | Hit::Win(_) | Hit::Tray(..))) = hit {
+            if matches!(h, Hit::Task(_) | Hit::Win(_)) {
+                self.untimer(crate::app::T_HOVER);
+                self.dock.armed = false;
+                self.dock.hover_mute = self.bar_item(&h).map(|i| (self.dock.items[i].key.clone(), crate::dock::cursor_pt()));
+            }
             self.bar.hold = Some(Hold { hit: h.clone(), b, x: self.bar.surf.to_logical(x, y).0, on: false });
             unsafe { SetCapture(self.bar.surf.hwnd); }
             if let Hit::Tray(hw, u) = h {
@@ -653,6 +702,8 @@ impl App {
         if let Hit::Task(_) | Hit::Win(_) = &h {
             let Some(i) = self.bar_item(&h) else { return };
             self.untimer(crate::app::T_HOVER);
+            self.dock.armed = false;
+            self.dock.hover_mute = Some((self.dock.items[i].key.clone(), crate::dock::cursor_pt()));
             if let (Hit::Win(w), 0 | 3) = (&h, btn) {
                 let w = *w;
                 self.close_pop();
@@ -688,15 +739,15 @@ impl App {
             if btn == 1 { return self.open_notes(); }
         }
         if btn == 1 && h == Hit::More {
-            let mut m = vec![mi("允许拖动托盘图标", Act::Toggle("tray_drag")).check(self.cfg.tray_drag)];
-            if !self.cfg.trays.is_empty() || !self.cfg.tray_order.is_empty() { m.push(mi("恢复默认排列", Act::TrayAuto)); }
-            m.push(mi("托盘图标设置…", Act::Goto(3)));
+            let mut m = vec![mi(t!("bar.tray.drag"), Act::Toggle("tray_drag")).check(self.cfg.tray_drag)];
+            if !self.cfg.trays.is_empty() || !self.cfg.tray_order.is_empty() { m.push(mi(t!("bar.tray.reset"), Act::TrayAuto)); }
+            m.push(mi(t!("bar.tray.settings"), Act::Goto(crate::settings::TRAY)));
             return self.toggle(Kind::Menu(m), At::BelowRight(r.x + r.w + 60.0));
         }
         if btn == 1 && h == Hit::Control {
             let f = |t: &str, k: &'static str, on: bool| mi(t, Act::Toggle(k)).check(on);
             let c = &self.cfg;
-            let m = vec![f("显示电池", "st_battery", c.st_battery), f("显示电量百分比", "st_percent", c.st_percent), f("显示网络", "st_net", c.st_net), f("显示音量", "st_volume", c.st_volume), f("静音时隐藏音量", "hide_mute", c.hide_mute), mi("控制中心显示什么…", Act::Goto(6)), mi("DeskGlaze 设置…", Act::Settings)];
+            let m = vec![f(t!("bar.show.battery"), "st_battery", c.st_battery), f(t!("bar.show.percent"), "st_percent", c.st_percent), f(t!("bar.show.net"), "st_net", c.st_net), f(t!("bar.show.volume"), "st_volume", c.st_volume), f(t!("bar.show.hide_mute"), "hide_mute", c.hide_mute), mi(t!("bar.show.control"), Act::Goto(crate::settings::CONTROL)), mi(t!("menu.settings"), Act::Settings)];
             return self.toggle(Kind::Menu(m), At::Below(r.x));
         }
         match h {
@@ -841,7 +892,7 @@ impl App {
             if let Some(Some(bm)) = self.bar.tray.borrow().get(&rev) {
                 g.image(bm, R::new(52.0 - ic_size / 2.0, 20.0 - ic_size / 2.0, ic_size, ic_size), 1.0);
             }
-            let tag = match badge { 2 => Some("收进更多"), 3 => Some("常驻顶栏"), _ => None };
+            let tag = match badge { 2 => Some(t!("bar.tray.stow")), 3 => Some(t!("bar.tray.keep")), _ => None };
             if let Some(t) = tag {
                 let tw = g.width(t, 10.5, false) + 14.0;
                 let pill = R::new(52.0 - tw / 2.0, 40.0, tw, 18.0);
@@ -1100,17 +1151,41 @@ pub fn battery(g: &Gfx, x: f32, cy: f32, p: u8, ac: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{arrange, tray_drop_bar, tray_drop_pop, TrayDrop, TrayFrom};
+    use super::{arrange, balance, Hit, Piece, D, tray_drop_bar, tray_drop_pop, TrayDrop, TrayFrom};
     use crate::gfx::R;
     #[test]
     fn zones() {
         // 正常：左贴左、中居中、右贴右
-        let p = arrange([&[50.0, 50.0], &[100.0], &[30.0, 70.0]], 0.0, 1000.0);
+        let p = arrange([&[50.0, 50.0], &[100.0], &[30.0, 70.0]], 0.0, 1000.0, false);
         assert_eq!(p, [(0.0, 0, 2), (450.0, 0, 1), (900.0, 0, 2)]);
         // 左侧太长：截断，不与中间重叠
-        assert_eq!(arrange([&[200.0; 9], &[100.0], &[]], 0.0, 1000.0)[0].2, 2);
+        assert_eq!(arrange([&[200.0; 9], &[100.0], &[]], 0.0, 1000.0, false)[0].2, 2);
         // 右侧太长：舍弃最左边的块
-        assert_eq!(arrange([&[], &[], &[400.0, 400.0, 300.0]], 0.0, 1000.0)[2], (300.0, 1, 3));
+        assert_eq!(arrange([&[], &[], &[400.0, 400.0, 300.0]], 0.0, 1000.0, false)[2], (300.0, 1, 3));
+        // 有灵动岛：空位始终在正中，右侧放不下的舍弃，左侧也不越过
+        assert_eq!(arrange([&[200.0; 9], &[200.0], &[100.0; 6]], 0.0, 1000.0, true), [(0.0, 0, 2), (400.0, 0, 1), (600.0, 2, 6)]);
+    }
+    #[test]
+    fn beside_island() {
+        let p = |w: f32, hit: Hit| Piece { w, hit, d: D::Gap };
+        let run = |mut l: Vec<Piece>, mut r: Vec<Piece>| {
+            balance(&mut l, &mut r, 400.0);
+            [l, r].map(|v| v.into_iter().map(|p| (p.w.round() as i32, p.hit)).collect::<Vec<_>>())
+        };
+        // 放得下：原样
+        assert!(run(vec![p(50.0, Hit::Logo)], vec![p(100.0, Hit::Plug(0)), p(80.0, Hit::Clock)]) == [vec![(50, Hit::Logo)], vec![(100, Hit::Plug(0)), (80, Hit::Clock)]]);
+        // 右侧放不下：只挪插件，够了就停；托盘和时钟不动
+        assert!(run(vec![p(50.0, Hit::Logo)], vec![p(200.0, Hit::More), p(80.0, Hit::Clock), p(100.0, Hit::Plug(0)), p(100.0, Hit::Plug(1))])
+            == [vec![(50, Hit::Logo), (100, Hit::Plug(0))], vec![(200, Hit::More), (80, Hit::Clock), (100, Hit::Plug(1))]]);
+        // 左侧菜单太长：给挪过来的插件让位
+        assert!(run(vec![p(50.0, Hit::Logo), p(150.0, Hit::Native(0)), p(150.0, Hit::Native(1))], vec![p(100.0, Hit::Plug(0)), p(350.0, Hit::Clock)])
+            == [vec![(50, Hit::Logo), (150, Hit::Native(0)), (100, Hit::Plug(0))], vec![(350, Hit::Clock)]]);
+        // 插件放在左侧时反过来挪
+        assert!(run(vec![p(350.0, Hit::App), p(100.0, Hit::Plug(0))], vec![p(100.0, Hit::Clock)]) == [vec![(350, Hit::App)], vec![(100, Hit::Plug(0)), (100, Hit::Clock)]]);
+        // 两边都满：压短文字，一个也不少
+        let v = run(vec![p(350.0, Hit::App)], vec![p(200.0, Hit::Clock), p(200.0, Hit::Plug(0)), p(100.0, Hit::Plug(1))]);
+        assert_eq!((v[0].len(), v[1].len()), (1, 3));
+        assert!(v[1].iter().map(|p| p.0).sum::<i32>() <= 400);
     }
     #[test]
     fn menu_text() {

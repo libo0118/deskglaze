@@ -11,11 +11,13 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 /// 设置窗口里这一页的标识；下载源的选择也以它为名存在配置里
 pub const PAGE: &str = ":store";
 /// 下载源：自动、GitHub、jsDelivr、加速 1、加速 2、自定义
-pub const SOURCES: [&str; 6] = ["自动", "GitHub", "jsDelivr", "加速 1", "加速 2", "自定义"];
+pub const SOURCES: [&str; 6] = ["source.auto", "GitHub", "jsDelivr", "source.mirror1", "source.mirror2", "source.custom"];
 const REPO: &str = "perfree/deskglaze-plugins";
 pub const HOME: &str = "https://github.com/perfree/deskglaze-plugins";
 const FAST: [&str; 2] = ["https://gh-proxy.com/", "https://ghproxy.net/"];
 /// 分类；清单里写的不在其中时归入最后一个
+/// 各分类显示的名称，与 KINDS 一一对应；清单里写的始终是中文
+pub const NAMES: [&str; 6] = ["store.kind.system", "store.kind.music", "store.kind.time", "store.kind.work", "store.kind.life", "store.kind.other"];
 pub const KINDS: [&str; 6] = ["系统", "音乐", "时间", "效率", "生活", "其他"];
 const BIG: usize = 1 << 20;
 
@@ -40,13 +42,14 @@ fn plain(s: &str) -> bool { !s.is_empty() && s.len() <= 64 && !s.starts_with('.'
 impl Entry {
     /// 名称、说明、作者、分类里包含每一个搜索词；pick：0 全部，1 已安装，之后是各分类
     pub fn fits(&self, pick: usize, find: &str) -> bool {
-        let all = format!("{} {} {} {} {}", self.name, self.desc, self.by, self.id, KINDS[self.kind]).to_lowercase();
+        let all = format!("{} {} {} {} {} {}", self.name, self.desc, self.by, self.id, KINDS[self.kind], crate::lang::tr(NAMES[self.kind])).to_lowercase();
         (match pick { 0 => true, 1 => self.have != Have::No, n => self.kind == n - 2 }) && find.to_lowercase().split_whitespace().all(|w| all.contains(w))
     }
 }
 
 struct Index { tag: String, time: u64, list: Vec<Entry> }
-fn parse(s: &str) -> Option<Index> {
+fn parse(s: &str) -> Option<Index> { parse_in(crate::lang::code(), s) }
+fn parse_in(code: &str, s: &str) -> Option<Index> {
     let (mut tag, mut time, mut v) = (String::new(), 0, Vec::<Entry>::new());
     for l in s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         if let Some(id) = l.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
@@ -55,6 +58,8 @@ fn parse(s: &str) -> Option<Index> {
             continue;
         }
         let (k, x) = l.split_once('=')?;
+        // name.en= 这样的行只在对应语言下使用；清单里排在原文后面，直接盖掉
+        let k = match k.split_once('.') { Some((k, c)) if c == code => k, Some(_) => continue, None => k };
         match (k, v.last_mut()) {
             ("ref", None) => tag = x.into(),
             ("time", None) => time = x.parse().ok()?,
@@ -145,7 +150,7 @@ pub fn grab(v: &[String], dir: &Path, max: usize, secs: u32, kind: &str, good: i
         if r.is_err() { continue; }
         match std::fs::read(dir.join("download")) { Ok(b) if good(&b) => { let _ = std::fs::remove_file(dir.join("download")); return Ok((b, i)); } _ => bad = true }
     }
-    Err(if bad { "下载到的内容与清单不符，已丢弃" } else { "连不上下载源，可以换一个再试" }.into())
+    Err(if bad { t!("store.err.sha") } else { t!("store.err.net") }.into())
 }
 
 fn tell(ui: isize, what: usize) { unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(what), LPARAM(0)); } }
@@ -262,7 +267,7 @@ pub fn refresh(ui: isize, force: bool) {
         {
             let mut s = SHOP.lock().unwrap();
             (s.loading, s.late) = (false, late);
-            if net { s.when = Some(Instant::now()); } else { s.err = if best.is_some() { "暂时连不上网络，显示的是上次的列表" } else { "取不到插件清单，请检查网络后重试" }.into(); }
+            if net { s.when = Some(Instant::now()); } else { s.err = if best.is_some() { t!("store.err.old") } else { t!("store.err.list") }.into(); }
         }
         if let Some(x) = best.filter(|_| net) { tidy(&x.list); }
     });
@@ -283,7 +288,7 @@ pub fn install(ui: isize, id: &str, src: usize, own: &str) {
         let r = put(&e, |f| fetch(&urls(src, &own, &tag, &format!("plugins/{}/{}", e.id, f.name)), &tmp_dir(), |b| b.len() == f.size && sha(b) == f.sha).map(|x| x.0));
         let mut s = SHOP.lock().unwrap();
         s.busy = None;
-        if let Err(x) = r { s.err = format!("「{}」没有装上：{x}", e.name); }
+        if let Err(x) = r { s.err = t!("store.err.install", e.name, x); }
         let h = check(&e);
         if let Some(x) = s.list.iter_mut().find(|x| x.id == e.id) { x.have = h; }
     });
@@ -292,7 +297,7 @@ pub fn install(ui: isize, id: &str, src: usize, own: &str) {
 /// 全部文件齐了才换上；原来的移到 plugins-old
 fn put(e: &Entry, get: impl Fn(&File) -> Result<Vec<u8>, String>) -> Result<(), String> {
     let new = tmp_dir().join(&e.id);
-    let io = |x: std::io::Error| format!("写入失败（{x}）");
+    let io = |x: std::io::Error| t!("store.err.write", x);
     let _ = std::fs::remove_dir_all(&new);
     std::fs::create_dir_all(&new).map_err(io)?;
     for f in &e.files { std::fs::write(new.join(&f.name), get(f)?).map_err(io)?; }
@@ -343,5 +348,12 @@ mod tests {
         for i in 0..SOURCES.len() { let v = urls(i, "", "v1", "a/plugin.ini"); assert!(v.len() >= 2 && v.iter().all(|u| u.starts_with("https://") && u.ends_with("a/plugin.ini")), "{i}"); }
         assert_eq!(urls(3, "", "v1", "p")[0], format!("https://gh-proxy.com/https://raw.githubusercontent.com/{REPO}/v1/p"));
         assert_eq!(urls(5, "https://x.example.org", "v1", "p")[0], format!("https://x.example.org/https://raw.githubusercontent.com/{REPO}/v1/p"));
+    }
+
+    #[test]
+    fn languages() {
+        let s = &format!("ref=v\n[a]\nname=待办\nname.en=To-do\nname.fr=x\ndesc=记事\ntag=效率\nfile=plugin.ini|{}|5\n", "0".repeat(64));
+        let p = |c: &str| { let x = parse_in(c, s).unwrap().list.remove(0); (x.name, x.desc, x.kind) };
+        assert_eq!((p("zh"), p("en")), (("待办".into(), "记事".into(), 3), ("To-do".into(), "记事".into(), 3)));
     }
 }

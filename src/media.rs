@@ -149,9 +149,18 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>) {
         }
         if stop { break; }
         if again { watch = m.GetCurrentSession().ok().map(|s| Watch::new(s, &tx)); song.clear(); }
+        // 看得见的状态：很多播放器每秒上报一次进度，进度本来就按时间推算，没有别的变化就不必叫界面重画
+        let face = || NOW.lock().unwrap().as_ref().map(|n| (n.title.clone(), n.artist.clone(), n.playing, n.seek, n.app.clone(), n.dur, n.rev, n.position()));
+        let was = face();
         update(watch.as_ref().map(|w| &w.s), props, &mut song, &tx);
+        let now = face();
+        let same = !props && !again && found.is_none() && match (&was, &now) {
+            (Some(a), Some(b)) => (&a.0, &a.1, a.2, a.3, &a.4, a.5, a.6) == (&b.0, &b.1, b.2, b.3, &b.4, b.5, b.6) && (a.7 - b.7).abs() < 0.5,
+            (None, None) => true,
+            _ => false,
+        };
         if let (Some((k, v)), Some(n)) = (found, NOW.lock().unwrap().as_mut()) { if k == song { n.lyrics = v; } }
-        tell();
+        if !same { tell(); }
         msg = match rx.recv() { Ok(Msg::Stop) | Err(_) => break, Ok(n) => n };
     }
     drop(watch);
@@ -163,8 +172,9 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, tx: &Sender<Msg>)
     if FAKE.load(Relaxed) { return; }
     let Some(s) = s else { *NOW.lock().unwrap() = None; return };
     let mut n = NOW.lock().unwrap().take().unwrap_or_default();
-    n.playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).ok() == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
-    n.seek = s.GetPlaybackInfo().and_then(|i| i.Controls()).and_then(|c| c.IsPlaybackPositionEnabled()).unwrap_or(false);
+    let info = s.GetPlaybackInfo();
+    n.playing = info.as_ref().ok().and_then(|i| i.PlaybackStatus().ok()) == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+    n.seek = info.and_then(|i| i.Controls()).and_then(|c| c.IsPlaybackPositionEnabled()).unwrap_or(false);
     n.app = s.SourceAppUserModelId().map(|s| s.to_string()).unwrap_or_default();
     if let Ok(t) = s.GetTimelineProperties() {
         let sec = |d: windows::core::Result<windows::Foundation::TimeSpan>| d.map(|d| d.Duration as f64 / 1e7).unwrap_or(0.0);

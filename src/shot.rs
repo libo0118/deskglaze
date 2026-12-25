@@ -7,8 +7,14 @@ use std::time::{Duration, Instant};
 /// 真正显示窗口（只在验证系统合成效果时短暂打开）
 pub static SHOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// 插件定时器、面板定时器各响了几次
+static TICKS: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+/// 假装每块屏都有全屏程序
+pub static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// 记录悬停相关事件的先后
 pub fn trace(e: &Ev) {
+    if let Ev::Timer(t @ (app::T_PLUG | app::T_PANEL)) = e { TICKS[(*t == app::T_PANEL) as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
     if !SHOW.load(std::sync::atomic::Ordering::Relaxed) { return; }
     if matches!(e, Ev::Move(..) | Ev::Leave(_) | Ev::Timer(app::T_HOVER | app::T_LEAVE) | Ev::FullScreen) { config::log(&format!("{:?} {e:?}", START.elapsed())); }
 }
@@ -65,7 +71,8 @@ pub fn run() {
         if let Some(i) = &a.island { i.surf.save(&out.join(format!("{n}-island.bmp"))); }
         if let Some(p) = &a.prefs { p.surf.save(&out.join(format!("{n}-set.bmp"))); }
         if let Some(p) = &a.pop { p.surf.save(&out.join(format!("{n}-pop.bmp"))); }
-        if let Some(p) = &a.sub { p.surf.save(&out.join(format!("{n}-sub.bmp"))); }
+        // 横幅和右键菜单不会同时出现，存在同一层
+        if let Some(p) = a.sub.as_ref().or(a.toast.as_ref()) { p.surf.save(&out.join(format!("{n}-sub.bmp"))); }
     });
     for s in std::env::args().skip(2) {
         let (k, v) = s.split_once(':').unwrap_or((&s, ""));
@@ -242,6 +249,42 @@ pub fn run() {
             "uiact" => { with(|a| a.run(popup::Act::Ui(v.into()))); uiwait(); }
             "uitype" => { with(|a| for c in v.encode_utf16() { a.pop_char(c); }); pump(60); }
             "uienter" => { with(|a| a.pop_key(13)); uiwait(); }
+            // 插件的倒计时、唤醒、提醒：盯着 v 毫秒，记下变化和定时器次数
+            "plugrun" => {
+                use std::sync::atomic::Ordering::Relaxed;
+                let t = Instant::now();
+                for k in &TICKS { k.store(0, Relaxed); }
+                let (mut was, c0) = (String::new(), cpu());
+                while t.elapsed() < Duration::from_millis(v.parse().unwrap_or(3000)) {
+                    pump(40);
+                    let mut s = String::new();
+                    with(|a| {
+                        for p in a.plugins.list.iter().filter(|p| p.on) { s += &format!("{}=「{}」{} ", p.id, p.bar.text, p.err); }
+                        if let Some(popup::Popup { kind: popup::Kind::Toast(n), .. }) = &a.toast { s += &format!("横幅[{} | {} | {}]", n.app, n.title, n.body); }
+                        if let Some(island::Flash::Msg(_, _, t, b, _)) = a.island.as_ref().and_then(|i| i.flash.as_ref()).map(|f| &f.0) { s += &format!("岛[{t} | {b}]"); }
+                    });
+                    if s != was { say(format!("  {:>5} ms {s}", t.elapsed().as_millis())); was = s; }
+                }
+                say(format!("盯了 {} ms：插件定时器 {} 次，面板定时器 {} 次，处理器 {:?}", t.elapsed().as_millis(), TICKS[0].load(Relaxed), TICKS[1].load(Relaxed), cpu() - c0));
+            }
+            "plugfull" => { FULL.store(v == "1", std::sync::atomic::Ordering::Relaxed); pump(1200); with(|a| say(format!("全屏={}", a.all_full()))); }
+            "plugon" => { let (id, on) = v.split_once('/').unwrap_or((v, "1")); with(|a| { let on: Vec<String> = if on == "1" { vec![id.into()] } else { vec![] }; a.plugins.sync(&on, false); a.plug_sync(); }); pump(100); }
+            "tuck" => { with(|a| { a.bar.tucked = v == "1"; a.draw_bar(); a.plug_tick(); }); pump(50); }
+            "sleep" => { std::thread::sleep(Duration::from_millis(v.parse().unwrap_or(3000))); emit(Ev::Power); }
+            "opt" => with(|a| match v { "dnd" => a.cfg.dnd ^= true, "own" => a.cfg.own_toasts ^= true, _ => {} }),
+            // 应用通知排队，再看插件的提醒会不会影响它们
+            "fresh" => with(|a| { let mut f = notify::FRESH.lock().unwrap(); for i in 0..v.parse().unwrap_or(1) { f.push(notify::Note { id: update::NOTE_SEE, app: "DeskGlaze".into(), aumid: String::new(), title: format!("应用通知 {i}"), body: "t".into(), time: 0 }); } drop(f); a.next_toast(); }),
+            // 真实点击横幅：0 正文 1 关闭
+            "toastclick" => {
+                let mut p = None;
+                with(|a| if let Some(w) = &mut a.toast { w.mouse = (popup::M + 50.0, popup::M + 30.0); });
+                with(|a| { a.draw_toast(); if let Some(w) = &a.toast { let (x, y) = if v == "1" { (322.0, 16.0) } else { (100.0, 40.0) }; p = Some((w.surf.hwnd.0 as isize, ((popup::M + x) * a.scale) as i32, ((popup::M + y) * a.scale) as i32)); } });
+                let Some((h, x, y)) = p else { say("没有横幅".into()); continue };
+                emit(Ev::Move(h, x, y)); emit(Ev::Down(h, 0, x, y)); emit(Ev::Up(h, 0, x, y));
+                pump(100);
+                with(|a| say(format!("点横幅后: 横幅={} 面板={:?}", a.toast.is_some(), a.panel_id())));
+            }
+            "isleclick" => { with(|a| a.isle_do(island::Do::Go)); pump(100); with(|a| say(format!("点岛后: 面板={:?}", a.panel_id()))); }
             // 音乐条停在好看的高度
             "level" => { with(|a| { a.level = std::array::from_fn(|i| [0.5, 0.9, 0.65, 1.0, 0.45, 0.7, 0.35][i % 7]); a.island_draw(); a.draw_bar(); }); }
             // 在线更新：0 检查 1 下载，等到结束；假的新版本（1 有校验值）和它的横幅；点横幅
@@ -342,7 +385,7 @@ pub fn run() {
                 }
             }),
             // 上次 cut 以来被裁掉的文字
-            "cut" => { let v: Vec<String> = std::mem::take(&mut *gfx::CUT.lock().unwrap()).into_iter().collect(); say(format!("被裁 {}: {v:?}", v.len()).chars().take(900).collect()); }
+            "cut" => { let v: Vec<String> = std::mem::take(&mut *gfx::CUT.lock().unwrap()).into_iter().collect(); say(format!("被裁 {}: {v:?}", v.len()).chars().take(6000).collect()); }
             // 面板里每个应用的图标状态
             "icons" => with(|a| {
                 let all = app::APPS.lock().unwrap();
@@ -523,6 +566,35 @@ pub fn run() {
                     say(format!("无线线程 开着时 {was} 关闭 1 秒后 {}", n()));
                 } else { save(&format!("wifi-{k}")); }
             }
+            // 新建分组（名字在冒号后）：起名、建好、分组菜单各存一张图
+            "group" => {
+                use launcher::Do;
+                with(|a| { if a.pop.is_none() { a.open_by_code(3); } a.run(popup::Act::Group(Do::New(String::new()))); for c in v.encode_utf16() { a.pop_char(c); } });
+                pump(1500);
+                save("group-name");
+                with(|a| a.pop_key(VK_RETURN.0));
+                pump(300);
+                save("group-done");
+                with(|a| a.run(popup::Act::Group(Do::Menu(v.into()))));
+                pump(300);
+                save("group-menu");
+                // 勾选应用：点第二个，再搜 chrome 按回车
+                with(|a| { a.sub = None; a.run(popup::Act::Group(Do::Apps(v.into()))); });
+                pump(1200);
+                with(|a| { let t = a.pop.as_ref().and_then(|p| p.find(&|x| matches!(x, popup::Act::Group(Do::Put(..))))); say(format!("第一个可选的格子 {}", t.is_some())); });
+                with(|a| { for c in "chrome".encode_utf16() { a.pop_char(c); } });
+                pump(200);
+                save("group-find");
+                with(|a| a.pop_key(VK_RETURN.0));
+                pump(200);
+                with(|a| if let Some(popup::Act::Group(d @ Do::Put(..))) = a.pick_first("").map(|t| popup::Act::Group(Do::Put(v.into(), t))) { a.run(popup::Act::Group(d)); });
+                pump(200);
+                save("group-pick");
+                with(|a| a.pop_key(VK_RETURN.0));
+                pump(300);
+                save("group-end");
+                with(|a| { say(format!("分组 {:?}", a.cfg.groups)); a.sub = None; a.close_pop(); });
+            }
             "sub" => { with(|a| a.run(popup::Act::AppsViews)); pump(200); }
             "act" => { with(|a| island::stage_for(a, v)); pump(700); }
             "layout" => { with(|a| a.in_prefs(|a| a.setting(popup::Act::Layout(v.parse().unwrap_or(0))))); pump(400); }
@@ -539,6 +611,13 @@ pub fn run() {
             "vol" => { with(|a| a.island_flash(island::Flash::Volume(0.62, false))); pump(500); }
             "fake" => { media::fake(v == "1"); pump(700); }
             "media" => { pump(1500); say(format!("正在播放: {:?}", media::get(|n| (n.name(), n.playing, n.position(), n.dur, n.cover.is_some(), n.lyric().0.map(String::from))))); }
+            // 点设置窗口的某处（逻辑坐标）：tap:580,165
+            "tap" => {
+                let (x, y) = v.split_once(',').and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?))).unwrap_or_default();
+                let mut p = None;
+                with(|a| if let Some(q) = &a.prefs { p = Some((q.surf.hwnd.0 as isize, (x * a.scale) as i32, (y * a.scale) as i32)); });
+                if let Some((h, x, y)) = p { emit(Ev::Move(h, x, y)); emit(Ev::Down(h, 0, x, y)); emit(Ev::Up(h, 0, x, y)); pump(300); }
+            }
             "page" => { with(|a| a.run(popup::Act::PlugPage(v.into()))); pump(200); }
             "zoom" => { with(|a| a.in_prefs(|a| a.run(popup::Act::Win(2)))); pump(200); }
             // 真实上屏约 1.5 秒，截取设置窗口与 Dock 所在区域，核对系统合成效果
@@ -583,7 +662,7 @@ pub fn run() {
                 with(|a| a.prefs_click());
                 say(format!("还原: {}", state()));
                 click(&|a| matches!(a, popup::Act::Win(2)));
-                say(format!("拉高: {}", state()));
+                say(format!("最大化: {}", state()));
                 emit(Ev::Blur(h));
                 say(format!("点别处: {}", state()));
                 click(&|a| matches!(a, popup::Act::Win(0)));
@@ -678,7 +757,33 @@ pub fn run() {
             "wait" => { pump(v.parse().unwrap_or(1000)); }
             "save" => save(v),
             "open" => { with(|a| a.open_by_code(v.parse().unwrap_or(4))); pump(400); }
-            "tab" => { with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(v.parse().unwrap_or(0))))); pump(200); }
+            "tab" => { with(|a| if a.prefs.is_none() { a.open_prefs(); }); with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(v.parse().unwrap_or(0))))); pump(200); }
+            "find" => { with(|a| a.in_prefs(|a| { a.setting(popup::Act::PlugFocus(settings::FIND.into())); a.edit(|s| *s = v.into()); })); pump(200); with(|a| say(format!("搜索 {v} → {:?}", a.prefs.as_ref().map(|p| p.found.iter().map(|f| f.name.clone()).collect::<Vec<_>>())))); }
+            // 拖设置窗口：pull:边,横,竖（边 0 是标题栏）。鼠标不动，改起点来模拟
+            "pull" => {
+                let n: Vec<i32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+                let mut q = None;
+                with(|a| if let Some(w) = &a.prefs { if let Some(r) = w.find(&|a| match a { popup::Act::WinMove => n[0] == 0, popup::Act::WinSize(e) => *e as i32 == n[0], _ => false }) { q = Some((w.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * a.scale) as i32, ((r.y + r.h.min(6.0) / 2.0) * a.scale) as i32)); } });
+                let state = || { let mut s = String::new(); with(|a| if let Some(p) = &a.prefs { s = format!("位置 {},{} 大小 {}x{} 存 {:?} 最大化 {}", p.surf.x, p.surf.y, p.surf.w, p.surf.h, a.cfg.win, p.zoom); }); s };
+                let Some((h, x, y)) = q else { return say("没有这条边".into()) };
+                let was = state();
+                emit(Ev::Down(h, 0, x, y));
+                with(|a| if let Some(p) = &mut a.prefs { p.grab.0 -= n[1]; p.grab.1 -= n[2]; });
+                emit(Ev::Move(h, x, y)); emit(Ev::Up(h, 0, x, y)); pump(100);
+                say(format!("拖 {v}: {was} → {}", state()));
+            }
+            // 按键送到设置窗口：keys:^F abc 等。↓↑⏎⎋⌫ 是方向键、回车、Esc、退格，^ 是 Ctrl+F
+            "keys" => {
+                let mut h = 0;
+                with(|a| h = a.prefs.as_ref().map_or(0, |p| p.surf.hwnd.0 as isize));
+                for c in v.chars() {
+                    match c { '↓' => emit(Ev::Key(h, 40)), '↑' => emit(Ev::Key(h, 38)), '⏎' => emit(Ev::Key(h, 13)), '⎋' => emit(Ev::Key(h, 27)), '⌫' => emit(Ev::Key(h, 8)), '^' => emit(Ev::Char(h, 6)), c => emit(Ev::Char(h, c as u32 as u16)) }
+                }
+                pump(150);
+                with(|a| if let Some(p) = &a.prefs { say(format!("按 {v}: 词 {:?} 焦点 {:?} 结果 {} 选中 {} 在看结果 {} 页 {}/{} 滚动 {:.0}", p.find, p.focus, p.found.len(), p.sel, p.finding, p.tab, p.sec, p.scroll)); });
+            }
+            "jump" => { with(|a| a.in_prefs(|a| a.setting(popup::Act::Jump(v.parse().unwrap_or(0))))); pump(300); }
+            "size" => { let (w, h) = v.split_once('x').unwrap_or(("960", "720")); with(|a| { a.cfg.win = (w.parse().unwrap_or(960.0), h.parse().unwrap_or(720.0)); a.draw_prefs(); }); pump(100); }
             "scroll" => { with(|a| if a.prefs.is_some() { a.in_prefs(|a| a.pop_wheel(-v.parse::<i32>().unwrap_or(0))) } else { a.pop_wheel(-v.parse::<i32>().unwrap_or(0)) }); }
             "preset" => { with(|a| a.setting(popup::Act::Preset(v.parse().unwrap_or(0)))); pump(300); }
             "flip" => { with(|a| a.flip(v)); pump(300); }

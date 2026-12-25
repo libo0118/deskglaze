@@ -226,7 +226,7 @@ impl Sampler {
 pub fn size(b: u64) -> String { let g = b as f64 / (1u64 << 30) as f64; if g >= 100.0 { format!("{g:.0} GB") } else if g >= 1.0 { format!("{g:.1} GB") } else { format!("{:.0} MB", b as f64 / (1u64 << 20) as f64) } }
 pub fn rate(b: f64) -> String { if b >= 1e6 { format!("{:.1} MB/s", b / 1e6) } else { format!("{:.0} KB/s", b / 1e3) } }
 /// 秒 → 「3 小时 20 分」
-pub fn span(s: u64) -> String { let m = s / 60; if m >= 1440 { format!("{} 天 {} 小时", m / 1440, m / 60 % 24) } else if m >= 60 { format!("{} 小时 {} 分", m / 60, m % 60) } else { format!("{} 分钟", m.max(1)) } }
+pub fn span(s: u64) -> String { let m = s / 60; if m >= 1440 { t!("span.days", m / 1440, m / 60 % 24) } else if m >= 60 { t!("span.hours", m / 60, m % 60) } else { t!("span.minutes", m.max(1)) } }
 
 /// 一条随时间变化的曲线，用等宽细柱画，右端是现在；v 为 0..1
 fn curve(g: &Gfx, r: R, v: impl DoubleEndedIterator<Item = f32>, c: C) {
@@ -258,8 +258,8 @@ impl app::App {
         let last = |q: &VecDeque<f32>| q.back().copied().unwrap_or(0.0);
         // 占用很高时变红
         let tone = |v: f32| if v >= 90.0 { rgba(0xFF453A, 1.0) } else { g.accent };
-        g.text("资源监视", R::new(x0 + 4.0, M + 10.0, 160.0, 24.0), 14.0, true, Al::L, fg);
-        g.text(&format!("已开机 {}", span(unsafe { GetTickCount64() } / 1000)), R::new(x0 + 160.0, M + 10.0, cw - 164.0, 24.0), 11.5, false, Al::R, fg2);
+        g.text(t!("monitor.title"), R::new(x0 + 4.0, M + 10.0, 160.0, 24.0), 14.0, true, Al::L, fg);
+        g.text(&t!("monitor.uptime", span(unsafe { GetTickCount64() } / 1000)), R::new(x0 + 160.0, M + 10.0, cw - 164.0, 24.0), 11.5, false, Al::R, fg2);
         let mut y = M + 42.0;
         let half = (cw - 8.0) / 2.0;
         let card = |r: R, t: &str, v: &str, sub: &str| {
@@ -271,19 +271,19 @@ impl app::App {
         let at = |i: usize, y: f32| R::new(x0 + (i % 2) as f32 * (half + 8.0), y + (i / 2) as f32 * 100.0, half, 92.0);
         let plot = |r: R| R::new(r.x + 12.0, r.y + 31.0, r.w - 24.0, 36.0);
         let r = at(0, y);
-        card(r, "处理器", &format!("{:.0}%", last(&s.cpu)), &format!("{} 个逻辑核心，{} 个进程", s.cores.len(), s.count));
+        card(r, t!("monitor.cpu"), &format!("{:.0}%", last(&s.cpu)), &t!("monitor.cpu.sub", s.cores.len(), s.count));
         curve(g, plot(r), s.cpu.iter().map(|v| v / 100.0), tone(last(&s.cpu)));
         let r = at(1, y);
-        card(r, "内存", &format!("{:.0}%", last(&s.mem)), &format!("已用 {}，共 {}", size(s.used), size(s.total)));
+        card(r, t!("monitor.memory"), &format!("{:.0}%", last(&s.mem)), &t!("monitor.memory.sub", size(s.used), size(s.total)));
         curve(g, plot(r), s.mem.iter().map(|v| v / 100.0), tone(last(&s.mem)));
         let r = at(2, y);
-        if s.gpu.is_empty() { card(r, "显卡", "—", if s.count == 0 { "正在读取" } else { "系统没有提供占用数据" }); } else {
-            card(r, "显卡", &format!("{:.0}%", last(&s.gpu)), &format!("专用显存已用 {}", size(s.vram)));
+        if s.gpu.is_empty() { card(r, t!("monitor.gpu"), "—", if s.count == 0 { t!("monitor.reading") } else { t!("monitor.gpu.none") }); } else {
+            card(r, t!("monitor.gpu"), &format!("{:.0}%", last(&s.gpu)), &t!("monitor.gpu.sub", size(s.vram)));
             curve(g, plot(r), s.gpu.iter().map(|v| v / 100.0), tone(last(&s.gpu)));
         }
         let r = at(3, y);
         let (d, u) = (s.down.back().copied().unwrap_or(0.0), s.up.back().copied().unwrap_or(0.0));
-        card(r, "网络", &rate(d), &format!("下载 {}，上传 {}", rate(d), rate(u)));
+        card(r, t!("monitor.net"), &rate(d), &t!("monitor.net.sub", rate(d), rate(u)));
         // 网速没有上限：以这段时间的最高值为满格，至少 100 KB/s
         let top = s.down.iter().copied().fold(1e5, f64::max);
         curve(g, plot(r), s.down.iter().map(|v| (v / top) as f32), g.accent);
@@ -292,7 +292,7 @@ impl app::App {
         if !s.cores.is_empty() {
             let r = R::new(x0, y, cw, 46.0);
             g.fill(r, g.soft(12.0), g.card());
-            g.text("核心", R::new(r.x + 12.0, y, 40.0, 46.0), 12.0, true, Al::L, fg2);
+            g.text(t!("monitor.cores"), R::new(r.x + 12.0, y, 40.0, 46.0), 12.0, true, Al::L, fg2);
             let (bx, bw) = (r.x + 54.0, (cw - 66.0) / s.cores.len() as f32);
             for (i, v) in s.cores.iter().enumerate() {
                 let q = R::new(bx + i as f32 * bw + bw * 0.14, y + 9.0, bw * 0.72, 28.0);
@@ -308,13 +308,13 @@ impl app::App {
             let h = 32.0 + n.div_ceil(2) as f32 * 30.0;
             let r = R::new(x0, y, cw, h);
             g.fill(r, g.soft(12.0), g.card());
-            g.text("磁盘", R::new(r.x + 12.0, y + 6.0, 60.0, 18.0), 12.0, true, Al::L, fg2);
-            g.text(&format!("读 {}，写 {}", rate(s.read), rate(s.write)), R::new(r.x + 80.0, y + 6.0, cw - 92.0, 18.0), 11.5, false, Al::R, fg);
+            g.text(t!("monitor.disk"), R::new(r.x + 12.0, y + 6.0, 60.0, 18.0), 12.0, true, Al::L, fg2);
+            g.text(&t!("monitor.disk.sub", rate(s.read), rate(s.write)), R::new(r.x + 80.0, y + 6.0, cw - 92.0, 18.0), 11.5, false, Al::R, fg);
             for (i, (c, used, all)) in s.disks.iter().take(n).enumerate() {
                 let q = R::new(r.x + 12.0 + (i % 2) as f32 * ((cw - 24.0) / 2.0 + 6.0), y + 28.0 + (i / 2) as f32 * 30.0, (cw - 36.0) / 2.0, 26.0);
                 let k = *used as f32 / *all as f32;
-                g.text(&format!("{c} 盘"), R::new(q.x, q.y, 36.0, 17.0), 11.5, false, Al::L, fg);
-                g.text(&format!("剩余 {}", size(all - used)), R::new(q.x + 36.0, q.y, q.w - 36.0, 17.0), 11.0, false, Al::R, fg2);
+                g.text(&t!("monitor.drive", c), R::new(q.x, q.y, 36.0, 17.0), 11.5, false, Al::L, fg);
+                g.text(&t!("monitor.free", size(all - used)), R::new(q.x + 36.0, q.y, q.w - 36.0, 17.0), 11.0, false, Al::R, fg2);
                 g.fill(R::new(q.x, q.y + 19.0, q.w, 4.0), 2.0, g.track());
                 g.fill(R::new(q.x, q.y + 19.0, q.w * k, 4.0), 2.0, tone(k * 100.0));
             }
@@ -325,8 +325,8 @@ impl app::App {
         // 占用最多的应用
         let list = R::new(x0, y, cw, 34.0 + 6.0 * 24.0 + 4.0);
         g.fill(list, g.soft(12.0), g.card());
-        g.text("占用最多", R::new(list.x + 12.0, y + 7.0, 100.0, 20.0), 12.0, true, Al::L, fg2);
-        for (i, t) in ["处理器", "内存"].into_iter().enumerate() {
+        g.text(t!("monitor.top"), R::new(list.x + 12.0, y + 7.0, 100.0, 20.0), 12.0, true, Al::L, fg2);
+        for (i, t) in [t!("monitor.cpu"), t!("monitor.memory")].into_iter().enumerate() {
             let q = R::new(list.x + cw - 156.0 + i as f32 * 74.0, y + 6.0, 70.0, 22.0);
             if p.tab == i { g.fill(q, 11.0, g.accent); } else if over(q) { g.fill(q, 11.0, g.hover()); }
             g.text(t, q, 11.5, p.tab == i, Al::C, if p.tab == i { rgba(0xFFFFFF, 1.0) } else { fg });
@@ -341,7 +341,7 @@ impl app::App {
             g.text(&size(q.mem), R::new(r.x + r.w - 82.0, r.y, 82.0, 24.0), 12.0, p.tab == 1, Al::R, if p.tab == 1 { fg } else { fg2 });
         }
         y += list.h + 8.0;
-        for (i, (t, e)) in [("任务管理器", "taskmgr.exe"), ("系统资源监视器", "resmon.exe")].into_iter().enumerate() {
+        for (i, (t, e)) in [(t!("monitor.taskmgr"), "taskmgr.exe"), (t!("monitor.resmon"), "resmon.exe")].into_iter().enumerate() {
             let q = R::new(x0 + i as f32 * (half + 8.0), y, half, 30.0);
             g.fill(q, 15.0, g.card());
             if over(q) { g.fill(q, 15.0, g.hover()); }
@@ -360,7 +360,7 @@ impl app::App {
         g.ring(r.x + 28.0, r.y + 28.0, 15.0, 4.0, 1.0, g.track());
         g.ring(r.x + 28.0, r.y + 28.0, 15.0, 4.0, b.pct as f32 / 100.0, c);
         g.glyph(if b.ac { 0xE945 } else { 0xE83F }, R::new(r.x + 13.0, r.y + 13.0, 30.0, 30.0), 11.0, g.fg());
-        g.text(&format!("电池 {}%", b.pct), R::new(r.x + 54.0, r.y + 10.0, 150.0, 18.0), 12.5, true, Al::L, g.fg());
+        g.text(&t!("monitor.battery", b.pct), R::new(r.x + 54.0, r.y + 10.0, 150.0, 18.0), 12.5, true, Al::L, g.fg());
         g.text(&b.note(), R::new(r.x + 54.0, r.y + 29.0, r.w - 130.0, 17.0), 11.5, false, Al::L, g.fg2());
         if b.watt >= 0.1 { g.text(&format!("{:.1} W", b.watt), R::new(r.x + r.w - 76.0, r.y, 64.0, 56.0), 12.0, false, Al::R, g.fg2()); }
         64.0

@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::Graphics::Gdi::DeleteObject;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::Storage::EnhancedStorage::*;
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
@@ -53,7 +54,7 @@ pub fn start_of(pid: u32) -> u64 {
     }
 }
 
-fn process_aumid(pid: u32) -> Option<String> {
+pub fn process_aumid(pid: u32) -> Option<String> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut b = [0u16; 256];
@@ -177,8 +178,73 @@ pub fn activate(h: isize) {
     let w = hw(h);
     unsafe {
         // 管理员窗口不接受普通权限的还原请求，交给助手
+        // Chrome 等窗口有时会停在所有显示器之外，点 Dock 只能把焦点给一个看不见的窗口。
+        // 先搬回来再排队还原：还原不能改成同步的，窗口没响应时会把整个界面一起卡住
+        bring_back(w);
         if IsIconic(w).as_bool() && !ShowWindowAsync(w, SW_RESTORE).as_bool() { return admin::send(Op::Restore, h); }
         if !SetForegroundWindow(w).as_bool() { SwitchToThisWindow(w, true); }
+    }
+}
+
+/// 窗口用来判断所在位置的矩形：最小化时用还原后的普通位置
+fn place_of(h: HWND) -> Option<RECT> {
+    unsafe {
+        if IsIconic(h).as_bool() {
+            let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            GetWindowPlacement(h, &mut p).ok()?;
+            Some(p.rcNormalPosition)
+        } else {
+            let mut r = RECT::default();
+            GetWindowRect(h, &mut r).ok()?;
+            Some(r)
+        }
+    }
+}
+fn hits(r: RECT, s: RECT) -> bool { r.right > s.left && r.left < s.right && r.bottom > s.top && r.top < s.bottom }
+/// 矩形是否完全离开这些屏幕
+fn lost_on(r: RECT, screens: &[RECT]) -> bool { r.right > r.left && r.bottom > r.top && !screens.iter().any(|s| hits(r, *s)) }
+fn lost(h: HWND) -> bool {
+    let Some(r) = place_of(h) else { return false };
+    unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONULL).is_invalid() }
+}
+/// 把窗口放回工作区：尺寸还能用就保持原大小并居中，过小或超出屏幕时改成大约 1100×760
+fn fit_back(normal: RECT, work: RECT) -> RECT {
+    let ww = (work.right - work.left).max(1);
+    let wh = (work.bottom - work.top).max(1);
+    let (mut w, mut h) = (normal.right - normal.left, normal.bottom - normal.top);
+    if w < 48 || h < 48 || w > ww || h > wh {
+        w = ww.min(1100).max(320.min(ww));
+        h = wh.min(760).max(240.min(wh));
+    }
+    w = w.clamp(1, ww);
+    h = h.clamp(1, wh);
+    let left = work.left + (ww - w) / 2;
+    let top = work.top + (wh - h) / 2;
+    RECT { left, top, right: left + w, bottom: top + h }
+}
+fn bring_back(h: HWND) {
+    if !lost(h) { return; }
+    unsafe {
+        // 下面几步都要等窗口自己处理，没响应的不碰
+        if IsHungAppWindow(h).as_bool() { return; }
+        let Some(normal) = place_of(h) else { return };
+        let mut mon = MonitorFromRect(&normal, MONITOR_DEFAULTTONEAREST);
+        if mon.is_invalid() { mon = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY); }
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut info).as_bool() { return; }
+        let d = fit_back(normal, info.rcWork);
+        if IsIconic(h).as_bool() {
+            // 还最小化着：只改「还原后的位置」，接下来的还原会落到这里。这个位置是相对工作区算的
+            let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            if GetWindowPlacement(h, &mut p).is_err() { return; }
+            let (ox, oy) = (info.rcWork.left - info.rcMonitor.left, info.rcWork.top - info.rcMonitor.top);
+            p.rcNormalPosition = RECT { left: d.left - ox, top: d.top - oy, right: d.right - ox, bottom: d.bottom - oy };
+            p.showCmd = SW_SHOWMINIMIZED.0 as u32;
+            let _ = SetWindowPlacement(h, &p);
+            return;
+        }
+        if IsZoomed(h).as_bool() { let _ = ShowWindow(h, SW_RESTORE); }
+        let _ = SetWindowPos(h, None, d.left, d.top, d.right - d.left, d.bottom - d.top, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
 /// 用 WM_SYSCOMMAND 让应用自己处理；管理员窗口会被系统拒绝，转交助手
@@ -276,9 +342,142 @@ pub fn stock_icon(id: SHSTOCKICONID) -> Option<Pixels> {
     }
 }
 
+static BIN_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn bin_cached() -> bool {
+    BIN_FULL.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn user_sid() -> Option<&'static str> {
+    static SID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SID.get_or_init(|| unsafe {
+        use windows::Win32::Security::{Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+        let mut tok = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).ok()?;
+        let mut need = 0u32;
+        let _ = GetTokenInformation(tok, TokenUser, None, 0, &mut need);
+        if (need as usize) < size_of::<TOKEN_USER>() { let _ = CloseHandle(tok); return None; }
+        let mut buf = vec![0u64; (need as usize).div_ceil(size_of::<u64>())];
+        let ok = GetTokenInformation(tok, TokenUser, Some(buf.as_mut_ptr() as _), (buf.len() * size_of::<u64>()) as u32, &mut need).is_ok();
+        let _ = CloseHandle(tok);
+        if !ok { return None; }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut p = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut p).ok()?;
+        let s = p.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(p.0 as _)));
+        s
+    }).as_deref()
+}
+
+/// 这个回收站目录里有没有删掉的东西。每一项是一对文件：$I 记着原来的位置，$R 是内容本身；
+/// 只剩 $I 的是残留，资源管理器不算它，这里也不算
+fn has_bin_entry(dir: &str) -> bool {
+    use windows::Win32::Storage::FileSystem::*;
+    unsafe {
+        let mut fd = WIN32_FIND_DATAW::default();
+        let Ok(h) = FindFirstFileExW(&HSTRING::from(format!("{dir}\\$I*")), FindExInfoBasic, &mut fd as *mut _ as _, FindExSearchNameMatch, None, FIND_FIRST_EX_FLAGS(0)) else {
+            return false;
+        };
+        let mut found = false;
+        loop {
+            let n = fd.cFileName.iter().position(|c| *c == 0).unwrap_or(fd.cFileName.len());
+            let name = String::from_utf16_lossy(&fd.cFileName[..n]);
+            let body = || GetFileAttributesW(&HSTRING::from(format!("{dir}\\$R{}", name.get(2..).unwrap_or("")))) != INVALID_FILE_ATTRIBUTES || GetLastError() != ERROR_FILE_NOT_FOUND;
+            if fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 && body() {
+                found = true;
+                break;
+            }
+            if FindNextFileW(h, &mut fd).is_err() { break; }
+        }
+        let _ = FindClose(h);
+        found
+    }
+}
+
+/// 快速判断回收站是否非空：只探测本地卷 `$Recycle.Bin` 是否存在任意一对 `$I*` / `$R*`，找到第 1 对即停。
+/// 避免 `SHQueryRecycleBinW` 全量遍历所有条目（文件多或被安全软件 Hook `CreateFileW` 时会耗时数分钟）。
 pub fn bin_full() -> bool {
-    let mut i = SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
-    unsafe { SHQueryRecycleBinW(None, &mut i).is_ok() && i.i64NumItems > 0 }
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    use windows::Win32::System::Diagnostics::Debug::{SetThreadErrorMode, SEM_FAILCRITICALERRORS, THREAD_ERROR_MODE};
+    let sid = user_sid();
+    unsafe {
+        let mut prev = THREAD_ERROR_MODE(0);
+        let changed = SetThreadErrorMode(SEM_FAILCRITICALERRORS, Some(&mut prev)).is_ok();
+        let mask = GetLogicalDrives();
+        let mut full = false;
+        for i in 0..26u32 {
+            if mask & (1 << i) == 0 { continue; }
+            let drive = (b'A' + i as u8) as char;
+            let root = HSTRING::from(format!("{drive}:\\"));
+            // 3 = DRIVE_FIXED, 2 = DRIVE_REMOVABLE（不触碰光驱和网络驱动器）
+            let dt = GetDriveTypeW(&root);
+            if dt != 3 && dt != 2 { continue; }
+            if let Some(sid) = sid {
+                if has_bin_entry(&format!("{drive}:\\$Recycle.Bin\\{sid}")) { full = true; break; }
+            }
+            // FAT32 / exFAT 等无 SID 子目录的卷直接将 `$I*` 放在 `$Recycle.Bin` 下
+            if has_bin_entry(&format!("{drive}:\\$Recycle.Bin")) { full = true; break; }
+        }
+        if changed { let _ = SetThreadErrorMode(prev, None); }
+        full
+    }
+}
+
+/// 能不能一直盯着这个盘：盯着的时候盘弹不出来，所以 USB、存储卡、虚拟磁盘都不盯，问不出来的也不盯
+fn stays(drive: char) -> bool {
+    use windows::Win32::Storage::FileSystem::*;
+    const QUERY: u32 = 0x002D_1400; // IOCTL_STORAGE_QUERY_PROPERTY
+    unsafe {
+        let Ok(h) = CreateFileW(&HSTRING::from(format!("\\\\.\\{drive}:")), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, Default::default(), None) else { return false };
+        // STORAGE_PROPERTY_QUERY 全 0 就是查询设备描述；STORAGE_DEVICE_DESCRIPTOR 的 BusType 在第 28 字节
+        let (q, mut o, mut n) = ([0u32; 3], [0u32; 256], 0u32);
+        let ok = windows::Win32::System::IO::DeviceIoControl(h, QUERY, Some(q.as_ptr() as _), 12, Some(o.as_mut_ptr() as _), 1024, Some(&mut n), None).is_ok();
+        let _ = CloseHandle(h);
+        // 4 火线 7 USB 12 SD 13 MMC 14、15 虚拟磁盘
+        ok && n >= 32 && ![4, 7, 12, 13, 14, 15].contains(&o[7])
+    }
+}
+
+/// 回收站里一有东西进出就发 WM_BIN。线程平时睡着，不占 CPU；没盯着的盘由每分钟的检查兜底。
+/// 不用 SHChangeNotifyRegister：实测有的电脑上一条通知都收不到
+pub fn watch_bin(ui: HWND) {
+    use windows::Win32::Storage::FileSystem::*;
+    let ui = ui.0 as isize;
+    let _ = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || unsafe {
+        let Some(sid) = user_sid() else { return };
+        let mask = GetLogicalDrives();
+        let mut v: Vec<HANDLE> = (0..26u8).filter(|i| mask & (1 << i) != 0).map(|i| (b'A' + i) as char)
+            // 3 = DRIVE_FIXED
+            .filter(|d| GetDriveTypeW(&HSTRING::from(format!("{d}:\\"))) == 3 && stays(*d))
+            .filter_map(|d| FindFirstChangeNotificationW(&HSTRING::from(format!("{d}:\\$Recycle.Bin\\{sid}")), false, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME).ok()).collect();
+        while !v.is_empty() {
+            let i = WaitForMultipleObjects(&v, false, INFINITE).0 as usize;
+            if i >= v.len() { return crate::config::log("回收站监听中断，改为每分钟检查"); }
+            if PostMessageW(Some(HWND(ui as _)), crate::WM_BIN, WPARAM(0), LPARAM(0)).is_err() { return; }
+            // 一次删很多时别跟着忙
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            // 目录没了之类：不再盯这个盘
+            if FindNextChangeNotification(v[i]).is_err() { let _ = FindCloseChangeNotification(v.remove(i)); }
+        }
+    });
+}
+
+/// 后台核对回收站状态，避免阻塞界面线程；查询期间又有请求则结束后再查一次
+pub fn bin_async(ui: HWND) {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    static WANT: AtomicUsize = AtomicUsize::new(0);
+    if WANT.fetch_add(1, SeqCst) > 0 { return; }
+    let ui = ui.0 as isize;
+    let r = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || loop {
+        let n = WANT.load(SeqCst);
+        let v = bin_full();
+        if BIN_FULL.swap(v, SeqCst) != v {
+            unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_BIN), LPARAM(0)); }
+        }
+        if WANT.compare_exchange(n, 0, SeqCst, SeqCst).is_ok() { return; }
+    });
+    if r.is_err() { WANT.store(0, SeqCst); }
 }
 
 pub fn display_name(target: &str) -> Option<String> {
@@ -347,6 +546,23 @@ pub fn copy_files(v: &[String]) {
     // 15 = CF_HDROP
     unsafe { put_clip(15, &[std::slice::from_raw_parts(&d as *const _ as *const u8, size_of::<DROPFILES>()), std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2)].concat()); }
 }
+/// 剪贴板里复制的文件
+pub fn clip_files() -> Vec<String> {
+    use windows::Win32::System::DataExchange::*;
+    unsafe {
+        if OpenClipboard(None).is_err() { return vec![]; }
+        let v = GetClipboardData(15).map(|h| {
+            let d = HDROP(h.0);
+            (0..DragQueryFileW(d, u32::MAX, None)).map(|i| {
+                let mut b = vec![0u16; DragQueryFileW(d, i, None) as usize + 1];
+                let n = DragQueryFileW(d, i, Some(&mut b)) as usize;
+                String::from_utf16_lossy(&b[..n])
+            }).collect()
+        }).unwrap_or_default();
+        let _ = CloseClipboard();
+        v
+    }
+}
 /// 把文件拖出去（系统标准拖放，松手才返回）；返回是否放下了
 pub fn drag_files(v: &[String]) -> bool {
     use windows::Win32::System::Com::IDataObject;
@@ -373,13 +589,13 @@ unsafe fn put_clip(kind: u32, data: &[u8]) {
     use windows::Win32::System::{DataExchange::*, Memory::*};
     let Ok(m) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return };
     let p = GlobalLock(m) as *mut u8;
-    if p.is_null() { return; }
+    if p.is_null() { let _ = GlobalFree(Some(m)); return; }
     std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
     let _ = GlobalUnlock(m);
-    if OpenClipboard(None).is_err() { return; }
+    if OpenClipboard(None).is_err() { let _ = GlobalFree(Some(m)); return; }
     let _ = EmptyClipboard();
-    // 成功后内存归系统
-    let _ = SetClipboardData(kind, Some(HANDLE(m.0)));
+    // 成功后内存归系统；没交出去的自己释放
+    if SetClipboardData(kind, Some(HANDLE(m.0))).is_err() { let _ = GlobalFree(Some(m)); }
     let _ = CloseClipboard();
 }
 /// 剪贴板历史用的全文。密码管理器等声明「不要记录」的内容返回 None
@@ -436,6 +652,8 @@ fn env_path(s: &str) -> String {
 }
 
 pub fn launch(target: &str, args: &str) {
+    // Dock/面板多为 WS_EX_NOACTIVATE，趁刚收到点击输入先放行前台权限，避免冷启动的应用被压在后面
+    unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
     // runas: 前缀表示以管理员身份运行，由系统弹出确认
     let (target, admin) = match target.strip_prefix("runas:") { Some(t) => (t, true), None => (target, false) };
     let (t, a) = (env_path(target), args.to_string());
@@ -455,15 +673,17 @@ pub fn launch(target: &str, args: &str) {
     });
 }
 
-pub fn recycle(files: &[String]) {
+pub fn recycle(files: &[String], ui: HWND) {
     let mut from: Vec<u16> = files.iter().flat_map(|f| f.encode_utf16().chain([0])).collect();
     from.push(0);
+    let ui = ui.0 as isize;
     let _ = std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         // FOF_ALLOWUNDO：只进回收站，绝不直接删除；放不进回收站时系统会弹窗询问
         let mut o = SHFILEOPSTRUCTW { wFunc: FO_DELETE, pFrom: PCWSTR(from.as_ptr()), fFlags: (FOF_ALLOWUNDO.0 | FOF_WANTNUKEWARNING.0) as u16, ..Default::default() };
         let _ = SHFileOperationW(&mut o);
         CoUninitialize();
+        bin_async(HWND(ui as _));
     });
 }
 
@@ -509,4 +729,725 @@ pub fn all_apps() -> Vec<crate::launcher::Item> {
     v.sort_by_key(|a| a.name.to_lowercase());
     v.dedup_by(|a, b| a.target == b.target);
     v
+}
+
+const SHOT_W: u32 = 448;
+const SHOT_H: u32 = 260;
+const SHOT_MAGIC: &[u8; 4] = b"DGS1";
+
+fn fit_shot(w: u32, h: u32) -> (u32, u32) {
+    let k = (SHOT_W as f32 / w as f32).min(SHOT_H as f32 / h as f32).min(1.0);
+    (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1))
+}
+fn near_black(px: &[u8]) -> bool {
+    let n = px.len() / 4;
+    n == 0 || px.chunks_exact(4).filter(|p| p[0] < 8 && p[1] < 8 && p[2] < 8).count() * 100 / n > 95
+}
+/// 将 DWMWA_EXTENDED_FRAME_BOUNDS 映射到原始抓拍位图内的裁剪矩形，裁掉 Win11 隐形缩放边框
+fn crop_rect(wr: RECT, ef: RECT) -> (u32, u32, u32, u32) {
+    let (rw, rh) = ((wr.right - wr.left).max(0) as u32, (wr.bottom - wr.top).max(0) as u32);
+    if rw == 0 || rh == 0 { return (0, 0, 0, 0); }
+    let l = (ef.left - wr.left).clamp(0, rw as i32) as u32;
+    let t = (ef.top - wr.top).clamp(0, rh as i32) as u32;
+    let r = (ef.right - wr.left).clamp(0, rw as i32) as u32;
+    let b = (ef.bottom - wr.top).clamp(0, rh as i32) as u32;
+    if r > l && b > t && r - l >= 16 && b - t >= 16 { (l, t, r - l, b - t) } else { (0, 0, rw, rh) }
+}
+/// 处理 alpha 并裁掉 Qt/分层窗口外圈透明阴影；传统 GDI 窗口（alpha 为 0 但有彩色像素）整体补全为不透明
+fn prepare_shot_region(px: &mut [u8], sw: u32, _sh: u32, crop: (u32, u32, u32, u32)) -> (u32, u32, u32, u32) {
+    let (cx, cy, cw, ch) = crop;
+    if cw < 16 || ch < 16 { return crop; }
+    let (mut gdi_nz, mut opaque) = (0usize, 0usize);
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (cx + cw, cx, cy + ch, cy);
+    for y in cy..cy + ch {
+        let row = (y * sw) as usize;
+        for x in cx..cx + cw {
+            let i = (row + x as usize) * 4;
+            let a = px[i + 3];
+            if a == 0 && (px[i] != 0 || px[i + 1] != 0 || px[i + 2] != 0) {
+                px[i + 3] = 255;
+                gdi_nz += 1;
+            } else if a >= 240 {
+                opaque += 1;
+            }
+            if px[i + 3] >= 96 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    let total = (cw as usize) * (ch as usize);
+    if opaque == 0 || gdi_nz * 20 > total {
+        for y in cy..cy + ch {
+            let row = (y * sw) as usize;
+            for x in cx..cx + cw { px[(row + x as usize) * 4 + 3] = 255; }
+        }
+        return crop;
+    }
+    let (fx, fy, fw, fh) = if min_x <= max_x && min_y <= max_y {
+        let (mx, my) = (cw * 15 / 100, ch * 15 / 100);
+        let nx0 = cx + (min_x - cx).min(mx);
+        let ny0 = cy + (min_y - cy).min(my);
+        let nx1 = cx + cw - (cx + cw - 1 - max_x).min(mx);
+        let ny1 = cy + ch - (cy + ch - 1 - max_y).min(my);
+        if nx1 > nx0 && ny1 > ny0 && nx1 - nx0 >= 16 && ny1 - ny0 >= 16 { (nx0, ny0, nx1 - nx0, ny1 - ny0) } else { crop }
+    } else {
+        crop
+    };
+    // Direct2D 需要预乘 BGRA；确保半透明圆角边缘满足 rgb <= a，避免发白或黑边伪影
+    for y in fy..fy + fh {
+        let row = (y * sw) as usize;
+        for x in fx..fx + fw {
+            let i = (row + x as usize) * 4;
+            let a = px[i + 3];
+            if a < 255 && (px[i] > a || px[i + 1] > a || px[i + 2] > a) {
+                let a16 = a as u16;
+                for c in 0..3 { px[i + c] = ((px[i + c] as u16 * a16 + 127) / 255) as u8; }
+            }
+        }
+    }
+    (fx, fy, fw, fh)
+}
+/// 区域均值缩小（box filter），支持自定义行步长（既供 PrintWindow 也供 D3D11 纹理映射直接缩放）
+fn scale_shot_pitch(src: &[u8], row_pitch: usize, (cx, cy, cw, ch): (u32, u32, u32, u32), dw: u32, dh: u32, force_opaque: bool) -> Vec<u8> {
+    let mut o = vec![0u8; (dw * dh * 4) as usize];
+    for dy in 0..dh {
+        let y0 = cy + (dy as u64 * ch as u64 / dh as u64) as u32;
+        let y1 = (cy + ((dy + 1) as u64 * ch as u64 / dh as u64) as u32).max(y0 + 1).min(cy + ch);
+        for dx in 0..dw {
+            let x0 = cx + (dx as u64 * cw as u64 / dw as u64) as u32;
+            let x1 = (cx + ((dx + 1) as u64 * cw as u64 / dw as u64) as u32).max(x0 + 1).min(cx + cw);
+            let (mut b, mut g, mut r, mut a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+            for sy in y0..y1 {
+                let row = sy as usize * row_pitch;
+                for sx in x0..x1 {
+                    let s = row + sx as usize * 4;
+                    let pa = if force_opaque { 255 } else { src[s + 3] };
+                    let (mut pb, mut pg, mut pr) = (src[s], src[s + 1], src[s + 2]);
+                    if !force_opaque && pa < 255 && (pb > pa || pg > pa || pr > pa) {
+                        let a16 = pa as u16;
+                        pb = ((pb as u16 * a16 + 127) / 255) as u8;
+                        pg = ((pg as u16 * a16 + 127) / 255) as u8;
+                        pr = ((pr as u16 * a16 + 127) / 255) as u8;
+                    }
+                    b += pb as u32;
+                    g += pg as u32;
+                    r += pr as u32;
+                    a += pa as u32;
+                    n += 1;
+                }
+            }
+            let half = n / 2;
+            let d = ((dy * dw + dx) * 4) as usize;
+            o[d] = ((b + half) / n) as u8;
+            o[d + 1] = ((g + half) / n) as u8;
+            o[d + 2] = ((r + half) / n) as u8;
+            o[d + 3] = ((a + half) / n) as u8;
+        }
+    }
+    o
+}
+fn scale_shot_crop(src: &[u8], sw: u32, _sh: u32, crop: (u32, u32, u32, u32), dw: u32, dh: u32) -> Vec<u8> {
+    scale_shot_pitch(src, sw as usize * 4, crop, dw, dh, false)
+}
+#[cfg(test)]
+fn scale_shot(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    scale_shot_crop(src, sw, sh, (0, 0, sw, sh), dw, dh)
+}
+
+/// 「窗口预览」开关状态；关闭时所有路径（含动画线程与后台抓帧线程）禁止截图、入库与落盘
+static SHOTS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 留下来的预览帧：窗口 → (宽, 高, 像素)
+static SHOTS: std::sync::Mutex<Option<HashMap<isize, (u32, u32, Vec<u8>)>>> = std::sync::Mutex::new(None);
+
+pub fn shots_enabled() -> bool { SHOTS_ON.load(std::sync::atomic::Ordering::SeqCst) }
+
+fn remove_shots_file(path: &std::path::Path) {
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(path.with_extension("tmp"));
+}
+
+/// 同步「窗口预览」开关；关闭时在持锁状态清空内存缓存并删除已有磁盘缓存文件，杜绝在途后台线程回写
+pub fn set_shots_enabled(on: bool) {
+    {
+        let mut g = SHOTS.lock().unwrap();
+        SHOTS_ON.store(on, std::sync::atomic::Ordering::SeqCst);
+        if !on { *g = None; }
+    }
+    if !on && !cfg!(feature = "shot") { remove_shots_file(&shot_cache_path()); }
+}
+
+/// 立即清空内存中的所有预览帧（不依赖调用方局部记录）
+pub fn clear_shots() { *SHOTS.lock().unwrap() = None; }
+
+/// 让后台线程给窗口留一帧。抓一帧要几十毫秒，还得等那个窗口自己画，放在界面线程上会让动画掉帧
+pub fn shoot(h: isize) {
+    if !shots_enabled() { return; }
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<isize>> = std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<isize>();
+        std::thread::spawn(move || for h in rx {
+            if !shots_enabled() { continue; }
+            // 排到的时候已经最小化或正在做还原渐隐就不抓，免得把之前留好的那帧盖掉
+            let w = hw(h);
+            if unsafe { IsIconic(w) }.as_bool() || crate::fx::is_faded(w) { continue; }
+            if let Some(s) = snapshot(h) {
+                let mut g = SHOTS.lock().unwrap();
+                if shots_enabled() { g.get_or_insert_with(HashMap::new).insert(h, s); }
+            }
+        });
+        tx
+    });
+    let _ = tx.send(h);
+}
+/// 同步抓一帧并写入缓存（无动画最小化前调用，避免后台线程与最小化竞态）
+pub fn capture_now(h: isize) -> bool {
+    if !shots_enabled() { return false; }
+    let w = hw(h);
+    if unsafe { IsIconic(w) }.as_bool() || crate::fx::is_faded(w) { return false; }
+    let Some(s) = snapshot(h) else { return false };
+    let mut g = SHOTS.lock().unwrap();
+    if !shots_enabled() { return false; }
+    g.get_or_insert_with(HashMap::new).insert(h, s);
+    true
+}
+/// 直接接收 WGC 捕获到的 GPU 纹理字节（按 row_pitch 裁掉透明外边并均值缩小后入库）
+pub fn store_bgra_pitch(h: isize, src: &[u8], row_pitch: usize, sw: u32, sh: u32) -> bool {
+    if !shots_enabled() { return false; }
+    if h == 0 || sw < 16 || sh < 16 || row_pitch < (sw * 4) as usize || src.len() < (sh as usize - 1) * row_pitch + (sw * 4) as usize { return false; }
+    let (mut opaque, mut min_x, mut max_x, mut min_y, mut max_y) = (0usize, sw, 0u32, sh, 0u32);
+    for y in 0..sh {
+        let row = y as usize * row_pitch;
+        for x in 0..sw {
+            let a = src[row + x as usize * 4 + 3];
+            if a >= 240 { opaque += 1; }
+            if a >= 96 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    let force_opaque = opaque == 0;
+    let crop = if !force_opaque && min_x <= max_x && min_y <= max_y {
+        let (mx, my) = (sw * 15 / 100, sh * 15 / 100);
+        let nx0 = min_x.min(mx);
+        let ny0 = min_y.min(my);
+        let nx1 = sw - (sw - 1 - max_x).min(mx);
+        let ny1 = sh - (sh - 1 - max_y).min(my);
+        if nx1 > nx0 && ny1 > ny0 && nx1 - nx0 >= 16 && ny1 - ny0 >= 16 { (nx0, ny0, nx1 - nx0, ny1 - ny0) } else { (0, 0, sw, sh) }
+    } else {
+        (0, 0, sw, sh)
+    };
+    let (dw, dh) = fit_shot(crop.2, crop.3);
+    let px = scale_shot_pitch(src, row_pitch, crop, dw, dh, force_opaque);
+    if near_black(&px) { return false; }
+    let mut g = SHOTS.lock().unwrap();
+    if !shots_enabled() { return false; }
+    g.get_or_insert_with(HashMap::new).insert(h, (dw, dh, px));
+    true
+}
+pub fn has_shot(h: isize) -> bool { SHOTS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&h)) }
+pub fn shot_size(h: isize) -> Option<(u32, u32)> { SHOTS.lock().unwrap().as_ref()?.get(&h).map(|s| (s.0, s.1)) }
+pub fn shot<R>(h: isize, f: impl FnOnce(u32, u32, &[u8]) -> R) -> Option<R> { SHOTS.lock().unwrap().as_ref()?.get(&h).map(|s| f(s.0, s.1, &s.2)) }
+pub fn keep_shots(live: impl Fn(isize) -> bool) { if let Some(m) = SHOTS.lock().unwrap().as_mut() { m.retain(|h, _| live(*h)); } }
+
+fn shot_cache_path() -> std::path::PathBuf { std::env::temp_dir().join("deskglaze-shots.bin") }
+
+fn encode_shots(entries: &[(isize, u32, u64, u32, u32, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(SHOT_MAGIC);
+    out.extend_from_slice(&(entries.len().min(32) as u32).to_le_bytes());
+    for &(h, pid, st, w, ht, px) in entries.iter().take(32) {
+        if w < 16 || ht < 16 || w > SHOT_W || ht > SHOT_H || px.len() != (w * ht * 4) as usize { continue; }
+        out.extend_from_slice(&(h as i64).to_le_bytes());
+        out.extend_from_slice(&pid.to_le_bytes());
+        out.extend_from_slice(&st.to_le_bytes());
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&ht.to_le_bytes());
+        out.extend_from_slice(px);
+    }
+    out
+}
+
+fn decode_shots(buf: &[u8]) -> Vec<(isize, u32, u64, u32, u32, Vec<u8>)> {
+    if buf.len() < 8 || &buf[..4] != SHOT_MAGIC { return vec![]; }
+    let count = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
+    let mut off = 8;
+    let mut out = Vec::with_capacity(count.min(32));
+    for _ in 0..count.min(32) {
+        if off + 28 > buf.len() { break; }
+        let h = i64::from_le_bytes(buf[off..off + 8].try_into().unwrap()) as isize;
+        let pid = u32::from_le_bytes(buf[off + 8..off + 12].try_into().unwrap());
+        let st = u64::from_le_bytes(buf[off + 12..off + 20].try_into().unwrap());
+        let w = u32::from_le_bytes(buf[off + 20..off + 24].try_into().unwrap());
+        let ht = u32::from_le_bytes(buf[off + 24..off + 28].try_into().unwrap());
+        off += 28;
+        if w < 16 || ht < 16 || w > SHOT_W || ht > SHOT_H { break; }
+        let n = (w as usize) * (ht as usize) * 4;
+        if off + n > buf.len() { break; }
+        out.push((h, pid, st, w, ht, buf[off..off + n].to_vec()));
+        off += n;
+    }
+    out
+}
+
+fn save_shots_to(path: &std::path::Path) {
+    if !shots_enabled() {
+        remove_shots_file(path);
+        return;
+    }
+    let snap: Vec<(isize, u32, u32, Vec<u8>)> = {
+        let g = SHOTS.lock().unwrap();
+        match g.as_ref() {
+            Some(m) => m.iter().map(|(&h, (w, ht, px))| (h, *w, *ht, px.clone())).collect(),
+            None => Vec::new(),
+        }
+    };
+    let mut live = Vec::new();
+    for (h, w, ht, px) in snap {
+        let wh = hw(h);
+        if !unsafe { IsWindow(Some(wh)) }.as_bool() { continue; }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(wh, Some(&mut pid)); }
+        let st = if pid != 0 { start_of(pid) } else { 0 };
+        if pid != 0 && st != 0 { live.push((h, pid, st, w, ht, px)); }
+    }
+    if !shots_enabled() || live.is_empty() {
+        remove_shots_file(path);
+        return;
+    }
+    let refs: Vec<_> = live.iter().map(|(h, p, s, w, ht, px)| (*h, *p, *s, *w, *ht, px.as_slice())).collect();
+    let data = encode_shots(&refs);
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, data).is_ok() { let _ = std::fs::rename(&tmp, path); }
+}
+
+/// 退出前把已抓到的预览帧暂存到系统临时目录，重启或升级 DeskGlaze 后最小化窗口仍直接有缩略图（运行期不写盘）；
+/// 预览关闭或无有效帧时主动清理旧文件
+pub fn save_shots() { save_shots_to(&shot_cache_path()); }
+
+fn load_shots_from(path: &std::path::Path) {
+    if !shots_enabled() {
+        remove_shots_file(path);
+        return;
+    }
+    let buf = std::fs::read(path);
+    // 无论文件是否有效，读取后立即删除，避免未加密窗口截图长期留在磁盘上
+    remove_shots_file(path);
+    let Ok(buf) = buf else { return };
+    let entries = decode_shots(&buf);
+    if entries.is_empty() { return; }
+    let mut restored = HashMap::new();
+    for (h, pid, st, w, ht, px) in entries {
+        let wh = hw(h);
+        if !unsafe { IsWindow(Some(wh)) }.as_bool() { continue; }
+        let mut cur_pid = 0u32;
+        unsafe { GetWindowThreadProcessId(wh, Some(&mut cur_pid)); }
+        if cur_pid == pid && start_of(cur_pid) == st {
+            restored.insert(h, (w, ht, px));
+        }
+    }
+    if !restored.is_empty() {
+        let mut g = SHOTS.lock().unwrap();
+        if shots_enabled() {
+            let m = g.get_or_insert_with(HashMap::new);
+            for (h, v) in restored { m.entry(h).or_insert(v); }
+        }
+    }
+}
+
+/// 启动时按 (hwnd, pid, 进程启动时间) 精准恢复上次暂存的预览帧，并在读取后立刻删除临时文件
+pub fn load_shots() { load_shots_from(&shot_cache_path()); }
+
+/// 窗口实际可见内容区的宽高比（供预览卡自适应宽度使用）
+pub fn window_aspect(h: isize, iconic: bool) -> Option<f32> {
+    unsafe {
+        let w = hw(h);
+        if !iconic {
+            let mut ef = RECT::default();
+            if DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &mut ef as *mut _ as _, size_of::<RECT>() as u32).is_ok() {
+                let (ew, eh) = (ef.right - ef.left, ef.bottom - ef.top);
+                if ew >= 16 && eh >= 16 { return Some(ew as f32 / eh as f32); }
+            }
+            let mut wr = RECT::default();
+            if GetWindowRect(w, &mut wr).is_ok() {
+                let (rw, rh) = (wr.right - wr.left, wr.bottom - wr.top);
+                if rw >= 16 && rh >= 16 { return Some(rw as f32 / rh as f32); }
+            }
+        } else {
+            let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            if GetWindowPlacement(w, &mut p).is_ok() {
+                let (nw, nh) = (p.rcNormalPosition.right - p.rcNormalPosition.left, p.rcNormalPosition.bottom - p.rcNormalPosition.top);
+                if nw >= 16 && nh >= 16 { return Some(nw as f32 / nh as f32); }
+            }
+        }
+        None
+    }
+}
+
+/// 窗口还在屏幕上时抓一帧，最小化后预览用。不还原、不改窗口位置。
+pub fn snapshot(h: isize) -> Option<(u32, u32, Vec<u8>)> {
+    unsafe {
+        let w = hw(h);
+        if h == 0 || !IsWindow(Some(w)).as_bool() || IsHungAppWindow(w).as_bool() || cloaked(w) != 0 || crate::fx::is_faded(w) { return None; }
+        let iconic = IsIconic(w).as_bool();
+        let mut wr = RECT::default();
+        if GetWindowRect(w, &mut wr).is_err() { return None; }
+        let (mut width, mut height) = (wr.right - wr.left, wr.bottom - wr.top);
+        // 最小化窗口的 GetWindowRect 只是标题栏大小，改用还原后的普通位置
+        if iconic || width < 16 || height < 16 || width > 8192 || height > 8192 {
+            let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            if GetWindowPlacement(w, &mut p).is_ok() {
+                let (nw, nh) = (p.rcNormalPosition.right - p.rcNormalPosition.left, p.rcNormalPosition.bottom - p.rcNormalPosition.top);
+                if nw >= 16 && nh >= 16 { (width, height) = (nw, nh); }
+            }
+        }
+        if width < 16 || height < 16 || width > 8192 || height > 8192 { return None; }
+        let mut ef = wr;
+        let has_ef = !iconic && DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &mut ef as *mut _ as _, size_of::<RECT>() as u32).is_ok();
+        let mem = CreateCompatibleDC(None);
+        if mem.is_invalid() { return None; }
+        let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: width, biHeight: -height, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+        let mut bits = std::ptr::null_mut();
+        let Ok(hb) = CreateDIBSection(Some(mem), &bi, DIB_RGB_COLORS, &mut bits, None, 0) else { let _ = DeleteDC(mem); return None; };
+        let old = SelectObject(mem, hb.into());
+        // 2 = PW_RENDERFULLCONTENT，这个 crate 版本没有导出这个常量
+        let mut ok = PrintWindow(w, mem, PRINT_WINDOW_FLAGS(2)).as_bool();
+        if !ok { ok = PrintWindow(w, mem, PRINT_WINDOW_FLAGS(0)).as_bool(); }
+        let _ = GdiFlush();
+        let raw = if ok && !bits.is_null() { Some(std::slice::from_raw_parts(bits as *const u8, (width * height * 4) as usize).to_vec()) } else { None };
+        SelectObject(mem, old);
+        let _ = DeleteObject(hb.into());
+        let _ = DeleteDC(mem);
+        let mut px = raw?;
+        let (sw, sh) = (width as u32, height as u32);
+        let init_crop = if has_ef { crop_rect(wr, ef) } else { (0, 0, sw, sh) };
+        let crop = prepare_shot_region(&mut px, sw, sh, init_crop);
+        let (dw, dh) = fit_shot(crop.2, crop.3);
+        let px = if crop == (0, 0, sw, sh) && (dw, dh) == (sw, sh) { px } else { scale_shot_crop(&px, sw, sh, crop, dw, dh) };
+        if near_black(&px) { return None; }
+        Some((dw, dh, px))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bin_entry_matches_only_index_files() {
+        let dir = std::env::temp_dir().join(format!("deskglaze_bin_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = &dir.display().to_string();
+        assert!(!has_bin_entry(at));
+        std::fs::write(dir.join("desktop.ini"), b"[.ShellClassInfo]").unwrap();
+        std::fs::write(dir.join("$R123456.txt"), b"data").unwrap();
+        std::fs::create_dir(dir.join("$Isubdir")).unwrap();
+        assert!(!has_bin_entry(at));
+        // 只剩信息、没有内容的是残留，不算
+        std::fs::write(dir.join("$I999999.txt"), b"meta").unwrap();
+        assert!(!has_bin_entry(at));
+        std::fs::write(dir.join("$I777777"), b"meta").unwrap();
+        std::fs::create_dir(dir.join("$R777777")).unwrap();
+        assert!(has_bin_entry(at));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 真的往回收站放一个小文件，看通知多久到；之后只删掉自己放的这一个。只手动运行
+    #[test]
+    #[ignore]
+    fn bin_watch_live() {
+        use std::time::{Duration, Instant};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let h = CreateWindowExW(Default::default(), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 0, 0, None, None, None, None).unwrap();
+            let wait = |ms: u64| {
+                let t = Instant::now();
+                let mut m = MSG::default();
+                while t.elapsed() < Duration::from_millis(ms) {
+                    while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { if m.message == crate::WM_BIN { return Some(t.elapsed()); } let _ = DispatchMessageW(&m); }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                None
+            };
+            watch_bin(h);
+            while wait(1000).is_some() {}
+            let ext = format!("dgtest{}", std::process::id());
+            let f = std::env::temp_dir().join(format!("a.{ext}"));
+            std::fs::write(&f, b"x").unwrap();
+            recycle(&[f.to_string_lossy().to_string()], HWND::default());
+            let put = wait(8000);
+            while wait(500).is_some() {}
+            let full = bin_full();
+            let dir = format!("{}\\$Recycle.Bin\\{}", &f.to_string_lossy()[..2], user_sid().unwrap());
+            let mine: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| *x == *ext)).collect();
+            for p in &mine { std::fs::remove_file(p).unwrap(); }
+            let out = wait(8000);
+            println!("放进去 {put:?} 移走 {out:?}，清掉自己的 {} 个文件", mine.len());
+            assert!(put.is_some() && out.is_some() && full && mine.len() == 2);
+        }
+    }
+
+    /// 与系统自己的统计对一遍；回收站东西多时很慢，只手动运行
+    #[test]
+    #[ignore]
+    fn bin_full_matches_system() {
+        let mut i = SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+        unsafe { SHQueryRecycleBinW(None, &mut i).unwrap(); }
+        assert_eq!(bin_full(), { i.i64NumItems } > 0);
+    }
+
+    #[test]
+    fn bin_full_is_fast() {
+        let t = std::time::Instant::now();
+        let _ = bin_full();
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "bin_full took {:?}", t.elapsed());
+    }
+
+    fn r(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r, bottom: b } }
+
+    #[test]
+    fn finds_windows_parked_off_every_screen() {
+        let screens = [r(0, 0, 1920, 1080), r(-1920, 0, 0, 1080)];
+        assert!(!lost_on(r(100, 100, 900, 700), &screens));
+        assert!(!lost_on(r(-1800, 40, -200, 800), &screens));
+        // 只露出一条边仍算在屏上
+        assert!(!lost_on(r(1900, 100, 2500, 700), &screens));
+        assert!(lost_on(r(-21333, -21333, -20333, -20733), &screens));
+        assert!(lost_on(r(4000, 4000, 5100, 4760), &screens));
+    }
+
+    #[test]
+    fn puts_lost_windows_back_inside_the_work_area() {
+        let work = r(0, 40, 1920, 1040);
+        let kept = fit_back(r(-21333, -21333, -20333, -20733), work);
+        assert_eq!((kept.right - kept.left, kept.bottom - kept.top), (1000, 600));
+        assert!(kept.left >= work.left && kept.top >= work.top && kept.right <= work.right && kept.bottom <= work.bottom);
+        // 过小或比屏幕还大：改成舒适尺寸
+        let tiny = fit_back(r(-100, -100, -80, -80), work);
+        assert_eq!((tiny.right - tiny.left, tiny.bottom - tiny.top), (1100, 760));
+        let huge = fit_back(r(-8000, -8000, 8000, 8000), work);
+        assert_eq!((huge.right - huge.left, huge.bottom - huge.top), (1100, 760));
+        assert!(tiny.left >= work.left && huge.bottom <= work.bottom);
+    }
+
+    #[test]
+    fn activate_moves_an_offscreen_window_back() {
+        unsafe {
+            unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
+            let class = w!("DeskGlazeOffscreenFixture");
+            let wc = WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: class, ..Default::default() };
+            let _ = RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("deskglaze offscreen fixture"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 80, 640, 480, None, None, None, None).unwrap();
+            let _ = SetWindowPos(hwnd, None, -21333, -21333, 640, 480, SWP_NOZORDER | SWP_NOACTIVATE);
+            assert!(lost(hwnd));
+            // 最小化着的：只改还原后的位置，窗口本身不动
+            let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            assert!(lost(hwnd));
+            bring_back(hwnd);
+            assert!(IsIconic(hwnd).as_bool() && !lost(hwnd));
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(hwnd, None, -21333, -21333, 640, 480, SWP_NOZORDER | SWP_NOACTIVATE);
+            assert!(lost(hwnd));
+            activate(hwnd.0 as isize);
+            assert!(!lost(hwnd));
+            let mut got = RECT::default();
+            GetWindowRect(hwnd, &mut got).unwrap();
+            assert!(got.right - got.left >= 48 && got.bottom - got.top >= 48);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn preview_frames_stay_small_and_reject_black() {
+        assert_eq!(fit_shot(1920, 1080), (448, 252));
+        assert_eq!(fit_shot(200, 100), (200, 100));
+        assert!(near_black(&[0, 0, 0, 255].repeat(20)));
+        assert!(!near_black(&[40, 80, 120, 255].repeat(20)));
+        // 区域均值缩放：(1,4,7,10)=22→6, (2,5,8,11)=26→7, (3,6,9,12)=30→8
+        let src = [1u8, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255];
+        assert_eq!(scale_shot(&src, 2, 2, 1, 1), vec![6, 7, 8, 255]);
+    }
+
+    #[test]
+    fn preview_crop_shadow_trim_and_session_cache_roundtrip() {
+        // Win11 隐形边框裁切
+        assert_eq!(crop_rect(r(100, 100, 1100, 700), r(108, 100, 1092, 692)), (8, 0, 984, 592));
+        assert_eq!(crop_rect(r(0, 0, 100, 80), r(95, 0, 100, 80)), (0, 0, 100, 80));
+
+        // 分层窗口（模拟 Qt/微信）：裁掉 4px 透明阴影，保留 32x24 实体界面
+        let (sw, sh) = (40u32, 32u32);
+        let mut px = vec![0u8; (sw * sh * 4) as usize];
+        for y in 0..sh {
+            for x in 0..sw {
+                let i = ((y * sw + x) * 4) as usize;
+                if x >= 4 && x < 36 && y >= 4 && y < 28 {
+                    px[i..i + 4].copy_from_slice(&[240, 240, 240, 255]);
+                } else {
+                    px[i..i + 4].copy_from_slice(&[10, 10, 10, 30]);
+                }
+            }
+        }
+        assert_eq!(prepare_shot_region(&mut px, sw, sh, (0, 0, sw, sh)), (4, 4, 32, 24));
+
+        // 传统 GDI 窗口：客户区 alpha=0 但有白色内容，整体补全为不透明且不裁切
+        let mut gdi = vec![0u8; (32 * 24 * 4) as usize];
+        for p in gdi.chunks_exact_mut(4) { p.copy_from_slice(&[250, 250, 250, 0]); }
+        assert_eq!(prepare_shot_region(&mut gdi, 32, 24, (0, 0, 32, 24)), (0, 0, 32, 24));
+        assert!(gdi.chunks_exact(4).all(|p| p[3] == 255));
+
+        // WGC 带行对齐填充（row_pitch > sw*4）的纹理直接缩存入库
+        let pitch = 48usize * 4;
+        let mut pitched = vec![0u8; pitch * 32];
+        for y in 0..32u32 {
+            for x in 0..40u32 {
+                let i = y as usize * pitch + x as usize * 4;
+                if x >= 4 && x < 36 && y >= 4 && y < 28 {
+                    pitched[i..i + 4].copy_from_slice(&[120, 180, 240, 255]);
+                }
+            }
+        }
+        let _guard = SHOT_TEST_LOCK.lock().unwrap();
+        let prev = shots_enabled();
+        SHOTS_ON.store(true, std::sync::atomic::Ordering::SeqCst);
+        let fake_h = 0x7FFF_0001isize;
+        assert!(store_bgra_pitch(fake_h, &pitched, pitch, 40, 32));
+        assert_eq!(shot_size(fake_h), Some((32, 24)));
+        keep_shots(|h| h != fake_h);
+        SHOTS_ON.store(prev, std::sync::atomic::Ordering::SeqCst);
+
+        // 重启会话缓存编解码往返与损坏数据防护
+        let sample = vec![80u8; (20 * 16 * 4) as usize];
+        let enc = encode_shots(&[(12345, 999, 777777, 20, 16, &sample)]);
+        let dec = decode_shots(&enc);
+        assert_eq!(dec.len(), 1);
+        assert_eq!((dec[0].0, dec[0].1, dec[0].2, dec[0].3, dec[0].4), (12345, 999, 777777, 20, 16));
+        assert_eq!(dec[0].5, sample);
+        assert!(decode_shots(b"BAD!").is_empty());
+        assert!(decode_shots(&enc[..20]).is_empty());
+    }
+
+    static SHOT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn shots_disabled_leaves_no_frames_and_cleans_disk_cache() {
+        let _guard = SHOT_TEST_LOCK.lock().unwrap();
+        let prev = shots_enabled();
+        let dir = std::env::temp_dir().join(format!("deskglaze_shot_privacy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("deskglaze-shots.bin");
+        let tmp = cache.with_extension("tmp");
+
+        let hwnd = unsafe {
+            unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
+            let class = w!("DeskGlazeShotPrivacyFixture");
+            let wc = WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: class, hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as _), ..Default::default() };
+            let _ = RegisterClassW(&wc);
+            CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("deskglaze shot privacy fixture"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 80, 320, 240, None, None, None, None).unwrap()
+        };
+        let id = hwnd.0 as isize;
+        let bgra = vec![200u8; 32 * 24 * 4];
+
+        // 1. 预览关闭时：所有路径都不截图、不入库、不写盘，并删除已有旧文件
+        SHOTS_ON.store(false, std::sync::atomic::Ordering::SeqCst);
+        clear_shots();
+        std::fs::write(&cache, b"stale").unwrap();
+        std::fs::write(&tmp, b"stale-tmp").unwrap();
+        assert!(!store_bgra_pitch(id, &bgra, 32 * 4, 32, 24));
+        assert!(!capture_now(id));
+        shoot(id);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(!has_shot(id));
+        save_shots_to(&cache);
+        assert!(!cache.exists() && !tmp.exists());
+
+        // 关闭状态下调用 load_shots_from：不恢复帧，并清理残留缓存文件
+        std::fs::write(&cache, b"stale").unwrap();
+        load_shots_from(&cache);
+        assert!(!has_shot(id) && !cache.exists());
+
+        // 2. 预览开启时：退出保存后重启恢复，并在 load_shots_from 读取后立即删除磁盘文件
+        SHOTS_ON.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(store_bgra_pitch(id, &bgra, 32 * 4, 32, 24));
+        assert!(has_shot(id));
+        save_shots_to(&cache);
+        assert!(cache.exists());
+
+        clear_shots();
+        assert!(!has_shot(id));
+        load_shots_from(&cache);
+        assert!(has_shot(id));
+        assert!(!cache.exists() && !tmp.exists(), "load_shots 读取有效缓存后必须立即删盘");
+
+        // 3. 损坏缓存文件在读取后同样立即删除
+        std::fs::write(&cache, b"CORRUPT").unwrap();
+        load_shots_from(&cache);
+        assert!(!cache.exists(), "load_shots 读取无效缓存后也必须立即删盘");
+
+        // 4. 内存缓存为空（SHOTS == None）时，save_shots_to 同样主动删除旧文件
+        clear_shots();
+        std::fs::write(&cache, b"stale-when-none").unwrap();
+        save_shots_to(&cache);
+        assert!(!cache.exists(), "SHOTS 为 None 时 save_shots 也应删掉残留旧文件");
+
+        // 5. 运行中由开转关：清空内存缓存且退出不再写盘
+        assert!(capture_now(id));
+        assert!(has_shot(id));
+        SHOTS_ON.store(false, std::sync::atomic::Ordering::SeqCst);
+        clear_shots();
+        assert!(!has_shot(id));
+        save_shots_to(&cache);
+        assert!(!cache.exists());
+
+        unsafe { let _ = DestroyWindow(hwnd); }
+        let _ = std::fs::remove_dir_all(&dir);
+        SHOTS_ON.store(prev, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn snapshot_keeps_a_frame_after_minimize() {
+        unsafe {
+            unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
+            let class = w!("DeskGlazePreviewFixture");
+            let wc = WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: class, hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as _), ..Default::default() };
+            let _ = RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("deskglaze preview fixture"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 80, 640, 480, None, None, None, None).unwrap();
+            let id = hwnd.0 as isize;
+            let shot = snapshot(id);
+            let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            let after = snapshot(id);
+            let _ = DestroyWindow(hwnd);
+            let (w, h, px) = shot.expect("visible window should yield a preview frame");
+            assert!(w > 16 && h > 16 && px.len() == (w * h * 4) as usize);
+            // 最小化后 PrintWindow 不一定还能画出内容，有帧就继续用，没有也不算失败
+            if let Some((w, h, px)) = after { assert!(w > 16 && h > 16 && px.len() == (w * h * 4) as usize); }
+        }
+    }
+
+    #[test]
+    fn minimized_window_still_has_a_dwm_thumbnail() {
+        unsafe {
+            unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
+            let class = w!("DeskGlazeMinimizedThumbFixture");
+            let wc = WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: class, hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as _), ..Default::default() };
+            let _ = RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("deskglaze minimized thumb fixture"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 80, 640, 480, None, None, None, None).unwrap();
+            let dest = CreateWindowExW(WS_EX_TOOLWINDOW, class, w!("deskglaze thumb dest"), WS_POPUP, 0, 0, 32, 32, None, None, None, None).unwrap();
+            let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            assert!(IsIconic(hwnd).as_bool());
+            let thumb = DwmRegisterThumbnail(dest, hwnd);
+            let size = thumb.as_ref().ok().and_then(|t| DwmQueryThumbnailSourceSize(*t).ok());
+            if let Ok(t) = thumb { let _ = DwmUnregisterThumbnail(t); }
+            let _ = DestroyWindow(dest);
+            let _ = DestroyWindow(hwnd);
+            let sz = size.expect("minimized window should still provide a DWM thumbnail");
+            assert!(sz.cx > 16 && sz.cy > 16, "thumbnail size {}x{}", sz.cx, sz.cy);
+        }
+    }
 }

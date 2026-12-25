@@ -8,6 +8,7 @@ use std::time::Instant;
 /// 一次过渡的秒数
 const SLIDE: f32 = 0.20;
 const PAGE: f32 = 0.18;
+const FLASH: f32 = 1.6;
 
 struct Go { from: f32, to: f32, at: Instant, live: bool }
 #[derive(Default)]
@@ -19,6 +20,8 @@ pub struct Glide {
     /// 滚动的目的地
     pub wheel: Cell<Option<f32>>,
     beat: Cell<Option<Instant>>,
+    /// 从搜索结果跳过来的那一项，亮一会儿再暗下去
+    flash: Cell<Option<(R, Instant)>>,
     /// 这一帧里还在动的地方，下一帧只重画这些
     spot: Cell<Option<R>>,
     /// 正要画的这一帧只画哪里
@@ -70,9 +73,17 @@ impl Glide {
         if k >= 1.0 { self.turn.set(None); }
         ease(k)
     }
+    pub fn light(&self, r: R) { self.flash.set(Some((r, Instant::now()))); }
+    /// 页面里这个位置的条目要不要打底光：(高度, 亮度)。多留一小会儿，确保最后一帧擦干净
+    pub fn glow(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let (r, t) = self.flash.get()?;
+        let k = t.elapsed().as_secs_f32() / FLASH;
+        if k > 1.2 { self.flash.set(None); return None; }
+        ((r.x - x).abs() < 0.6 && (r.y - y).abs() < 0.6).then(|| (r.h, 1.0 - k.min(1.0).powi(3)))
+    }
     /// 还要不要逐帧重画。滚出去、没再画到的不会一直拖着
     pub fn moving(&self) -> bool {
-        self.wheel.get().is_some() || self.turn.get().is_some_and(|t| t.elapsed().as_secs_f32() < 0.6) || self.v.borrow().values().any(|g| g.live && g.at.elapsed().as_secs_f32() < 0.6)
+        self.wheel.get().is_some() || self.flash.get().is_some_and(|f| f.1.elapsed().as_secs_f32() < FLASH * 1.3) || self.turn.get().is_some_and(|t| t.elapsed().as_secs_f32() < 0.6) || self.v.borrow().values().any(|g| g.live && g.at.elapsed().as_secs_f32() < 0.6)
     }
     /// 往目的地滚一帧，返回新的位置
     pub fn roll(&self, now: f32, max: f32) -> f32 {

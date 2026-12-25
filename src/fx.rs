@@ -158,6 +158,9 @@ impl Jelly {
 fn style(h: HWND) -> i32 { unsafe { GetWindowLongW(h, GWL_EXSTYLE) } }
 fn layered(h: HWND) -> bool { style(h) as u32 & WS_EX_LAYERED.0 != 0 }
 
+/// 动画期间真窗口是否正被我们临时设为 1/255 透明（避免此时后台抓帧拍到透明空图）
+pub fn is_faded(h: HWND) -> bool { unsafe { !GetPropW(h, MARK).0.is_null() } }
+
 /// 临时变透明 / 恢复。只处理本来没有分层样式的窗口，恢复时原样去掉
 fn fade(h: HWND, on: bool) -> bool {
     unsafe {
@@ -263,14 +266,39 @@ const LATE: u32 = 10;
 pub fn arm(on: bool) { ARMED.store(on, Ordering::Relaxed); }
 /// 刚点过托盘右键：随后出现的窗口多半是菜单
 pub fn hush() { HUSH.store(unsafe { GetTickCount64() } + 1500, Ordering::Relaxed); }
+/// 眼线程的编号，以及叫它挂上、摘下系统事件钩子的消息（钩子只能由挂它的线程摘）
+static EYE_TID: AtomicU32 = AtomicU32::new(0);
+const EYE_ON: u32 = WM_APP + 1;
+const EYE_OFF: u32 = WM_APP + 2;
+/// 关掉了打开动画：摘下钩子。否则全系统每个窗口、控件的创建销毁显示隐藏都会白白叫醒眼线程
+pub fn blind() {
+    arm(false);
+    let t = EYE_TID.load(Ordering::Relaxed);
+    if t != 0 { unsafe { let _ = PostThreadMessageW(t, EYE_OFF, WPARAM(0), LPARAM(0)); } }
+}
 pub fn eye(ui: HWND) {
-    if EYE.swap(ui.0 as isize, Ordering::Relaxed) != 0 { return; }
+    if EYE.swap(ui.0 as isize, Ordering::Relaxed) != 0 {
+        let t = EYE_TID.load(Ordering::Relaxed);
+        if t != 0 { unsafe { let _ = PostThreadMessageW(t, EYE_ON, WPARAM(0), LPARAM(0)); } }
+        return;
+    }
     let _ = std::thread::Builder::new().name("eye".into()).stack_size(256 * 1024).spawn(|| unsafe {
         let _ = windows::Win32::System::Threading::SetThreadPriority(windows::Win32::System::Threading::GetCurrentThread(), windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST);
-        SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, None, Some(born), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        let watch = || SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, None, Some(born), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        let mut hook = watch();
         let mut m = MSG::default();
+        // 先让消息队列建好，再公布线程号
+        let _ = PeekMessageW(&mut m, None, WM_USER, WM_USER, PM_NOREMOVE);
+        EYE_TID.store(windows::Win32::System::Threading::GetCurrentThreadId(), Ordering::Relaxed);
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
-            if m.message == WM_TIMER {
+            if m.hwnd.0.is_null() && m.message == EYE_ON {
+                if hook.0.is_null() { hook = watch(); }
+            } else if m.hwnd.0.is_null() && m.message == EYE_OFF {
+                if !hook.0.is_null() { let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(hook); hook = HWINEVENTHOOK::default(); }
+                // 不再收得到「显示了」「销毁了」：正照看着的窗口全部恢复原样
+                let v = std::mem::take(&mut *PREP.lock().unwrap());
+                for (id, _, done) in v { if done { fade(hw(id), false); } quiet(hw(id), false); }
+            } else if m.message == WM_TIMER {
                 let mut v = HELD.lock().unwrap();
                 let old: Vec<isize> = v.iter().filter(|x| x.1.elapsed() > HOLD).map(|x| x.0).collect();
                 v.retain(|x| !old.contains(&x.0));
@@ -289,7 +317,8 @@ fn tick() { if TICK.load(Ordering::Relaxed) == 0 { TICK.store(unsafe { SetTimer(
 fn awake(h: HWND, ms: u32) -> bool { unsafe { SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, ms, None).0 != 0 } }
 /// 趁窗口还没显示、应用又恰好在处理消息，提前藏好；返回还有没有要等的
 fn early() -> bool {
-    let v = PREP.lock().unwrap().clone();
+    // 没等到「销毁了」的通知就消失的窗口不再留着
+    let v = { let mut v = PREP.lock().unwrap(); v.retain(|x| unsafe { IsWindow(Some(hw(x.0))) }.as_bool()); v.clone() };
     let mut left = false;
     for (id, t, done) in v {
         let h = hw(id);
@@ -415,7 +444,9 @@ impl Gpu {
             let (dev, ctx) = (dev.ok_or_else(none)?, ctx.ok_or_else(none)?);
             let dxgi: IDXGIDevice = dev.cast()?;
             let winrt = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
-            let (v, p) = (compile(s!("vs"), s!("vs_4_0"))?, compile(s!("ps"), s!("ps_4_0"))?);
+            // 着色器只编译一次：空闲几秒就会释放显卡资源，下次动画重建时不必再编译
+            static CODE: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
+            let (v, p) = match CODE.get() { Some(c) => c, None => { let c = (compile(s!("vs"), s!("vs_4_0"))?, compile(s!("ps"), s!("ps_4_0"))?); CODE.get_or_init(|| c) } };
             let (mut vs, mut ps, mut il, mut sm, mut bl) = (None, None, None, None, None);
             dev.CreateVertexShader(&v, None, Some(&mut vs))?;
             dev.CreatePixelShader(&p, None, Some(&mut ps))?;
@@ -526,6 +557,32 @@ impl Gpu {
             self.ctx.OMSetRenderTargets(Some(&[Some(self.rtv.clone())]), None);
             self.ctx.ClearRenderTargetView(&self.rtv, &[0.0; 4]);
             let _ = self.chain.Present(0, DXGI_PRESENT(0));
+        }
+    }
+    /// 将刚通过 WGC 捕获到的窗口 GPU 纹理直接缩存为最小化预览帧（避免最小化瞬间抓不到或与动画抢时机）
+    fn save_shot(&self, h: HWND, cap: &Cap) {
+        if !tasks::shots_enabled() { return; }
+        let Some((src, _, tw, th)) = &cap.tex else { return };
+        let (w, ht) = (cap.size.0.clamp(0, *tw as i32) as u32, cap.size.1.clamp(0, *th as i32) as u32);
+        if w < 16 || ht < 16 { return; }
+        unsafe {
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            src.GetDesc(&mut d);
+            (d.BindFlags, d.MiscFlags, d.Usage, d.CPUAccessFlags) = (0, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32);
+            let mut st = None;
+            if self.dev.CreateTexture2D(&d, None, Some(&mut st)).is_err() { return; }
+            let Some(st) = st else { return };
+            self.ctx.CopyResource(&st, src);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            if self.ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).is_ok() {
+                let pitch = m.RowPitch as usize;
+                let total = pitch.saturating_mul(d.Height as usize);
+                if !m.pData.is_null() && pitch >= (w * 4) as usize && total >= (ht as usize - 1) * pitch + (w * 4) as usize {
+                    let raw = std::slice::from_raw_parts(m.pData as *const u8, total);
+                    tasks::store_bgra_pitch(h.0 as isize, raw, pitch, w, ht);
+                }
+                self.ctx.Unmap(&st, 0);
+            }
         }
     }
 }
@@ -691,7 +748,8 @@ impl Fx {
             let k = (t0.elapsed().as_secs_f32() * 1000.0 / ms).min(1.0);
             let end = k >= 1.0 || self.busy();
             let g = self.gpu.as_ref().unwrap();
-            let _ = cap.poll(g);
+            // 最小化收起动画期间窗口已离屏，冻结最后一帧供动画结束存作预览，避免被空帧覆盖
+            if back || there(h) { let _ = cap.poll(g); }
             if back && !veiled(h) { mark_shy(h); return Ok(()); }
             if back { if let Some(n) = frame(h).filter(|_| there(h)) { b = n; } }
             // 收起：由慢到快；展开：由快到慢
@@ -739,8 +797,13 @@ impl Fx {
             pump();
             g.draw(&cap, (3, 100), 2.0, rad, 0.0, 1.0, |u, v| genie(b, s, 0.0, u, v))?;
         }
+        let minimized = unsafe { IsIconic(h) }.as_bool();
         self.gpu.as_ref().unwrap().show(None);
-        self.genie(&mut cap, h, b, s, rad, false)
+        let r = self.genie(&mut cap, h, b, s, rad, false);
+        if tasks::shots_enabled() && (minimized || unsafe { IsIconic(h) }.as_bool()) {
+            if let Some(g) = &self.gpu { g.save_shot(h, &cap); }
+        }
+        r
     }
 
     fn appear(&mut self, c: &Cmd, h: HWND, s: Spot, done: &mut bool) -> Result<()> {
@@ -769,8 +832,9 @@ impl Fx {
         g.show(None);
         self.genie(&mut cap, h, b, s, rad, true)?;
         drop(_f);
-        // 等真窗口重新显示出来再撤掉覆盖层
+        // 等真窗口重新显示出来再撤掉覆盖层，开启窗口预览时补留一帧最新预览
         unsafe { let _ = DwmFlush(); let _ = DwmFlush(); }
+        if tasks::shots_enabled() { tasks::shoot(h.0 as isize); }
         Ok(())
     }
 
@@ -788,7 +852,7 @@ impl Fx {
                 if !zoomed && ((n.w() - b0.w()).abs() > 1.0 || (n.h() - b0.h()).abs() > 1.0) { return Ok(()); }
                 if cap.tex.is_some() { break n; }
             }
-            std::thread::sleep(Duration::from_millis(3));
+            std::thread::sleep(Duration::from_millis(8));
         };
         let mut p = POINT::default();
         unsafe { let _ = GetCursorPos(&mut p); }

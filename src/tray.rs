@@ -59,6 +59,7 @@ pub struct Icon {
     /// 图像版本号，0 表示还没有收到过图像
     pub rev: u64,
     pub exe: String,
+    pub aumid: String,
     pub rect: RECT,
     /// 图像被应用清空了（闪烁时的「灭」）
     pub blank: bool,
@@ -87,8 +88,34 @@ static SELF_CAST: Mutex<Option<Instant>> = Mutex::new(None);
 pub fn snap(known: impl Fn(u64) -> bool) -> Vec<Icon> {
     ICONS.lock().unwrap().iter().map(|i| Icon {
         hwnd: i.hwnd, uid: i.uid, guid: i.guid, cbmsg: i.cbmsg, version: i.version, tip: i.tip.clone(), hidden: i.hidden, promoted: i.promoted,
-        px: if known(i.rev) { None } else { i.px.clone() }, rev: i.rev, exe: i.exe.clone(), rect: i.rect, blank: i.blank, blink: i.blink, seat: i.seat,
+        px: if known(i.rev) { None } else { i.px.clone() }, rev: i.rev, exe: i.exe.clone(), aumid: i.aumid.clone(), rect: i.rect, blank: i.blank, blink: i.blink, seat: i.seat,
     }).collect()
+}
+/// 托盘图标是否对应某个 Dock 固定项（按完整 exe 路径或打包应用 AUMID 精确匹配，排除浏览器 PWA）
+pub fn matches_key(key: &str, exe: &str, aumid: &str) -> bool {
+    if key.is_empty() || key.contains('|') { return false; }
+    (!exe.is_empty() && exe.eq_ignore_ascii_case(key))
+        || (aumid.contains('!') && aumid.eq_ignore_ascii_case(key))
+}
+fn active_icon(i: &Icon, alive: bool) -> bool {
+    alive
+        && !i.exe.is_empty()
+        && i.rev != 0
+        && (!i.hidden || i.blink.is_some_and(|(t, _)| t.elapsed().as_secs() < 5))
+        && !i.exe.to_ascii_lowercase().ends_with("\\explorer.exe")
+}
+fn active(i: &Icon) -> bool {
+    active_icon(i, unsafe { IsWindow(Some(HWND(i.hwnd as _))) }.as_bool())
+}
+/// 当前存活的托盘图标 (exe, aumid)，供 Dock 同步缩进托盘的应用状态
+pub fn live_entries() -> Vec<(String, String)> {
+    ICONS.lock().unwrap().iter().filter(|i| active(i)).map(|i| (i.exe.clone(), i.aumid.clone())).collect()
+}
+/// 查找可单击唤醒的托盘图标 (hwnd, uid)；缺少回调消息的图标不返回，让调用方退回正常启动
+pub fn target_for(key: &str) -> Option<(isize, u32)> {
+    ICONS.lock().unwrap().iter()
+        .find(|i| active(i) && i.cbmsg != 0 && matches_key(key, &i.exe, &i.aumid))
+        .map(|i| (i.hwnd, i.uid))
 }
 /// 写回绘制后的位置
 pub fn set_rects(v: &[Icon]) {
@@ -153,7 +180,14 @@ impl Gate {
 }
 
 fn own() -> HWND { HWND(OWN.load(Ordering::SeqCst) as _) }
-fn created() -> u32 { unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) } }
+fn created() -> u32 { static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new(); *M.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }) }
+/// 界面上看得见的内容的摘要：图标的个数、顺序、图像、提示、显隐。应用反复发来一模一样的「更新」时用它判断不必重画
+fn face() -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for i in ICONS.lock().unwrap().iter() { (i.hwnd, i.uid, i.rev, i.hidden, i.blank, i.promoted, &i.tip, &i.exe).hash(&mut h); }
+    h.finish()
+}
 fn tell_ui(what: usize) {
     unsafe { let _ = PostMessageW(Some(HWND(UI.load(Ordering::Relaxed) as _)), crate::WM_NOTE, WPARAM(what), LPARAM(0)); }
 }
@@ -357,7 +391,7 @@ impl Icon {
     pub fn own(&self) -> String { format!("{}:{}", self.key(), self.seat.n) }
     pub fn name(&self) -> String {
         let t = self.tip.lines().next().unwrap_or("").trim();
-        if t.is_empty() { let k = self.exe.rsplit('\\').next().unwrap_or(""); if k.is_empty() { "未命名图标".into() } else { k.trim_end_matches(".exe").trim_end_matches(".EXE").into() } } else { t.into() }
+        if t.is_empty() { let k = self.exe.rsplit('\\').next().unwrap_or(""); if k.is_empty() { t!("tray.unnamed").into() } else { k.trim_end_matches(".exe").trim_end_matches(".EXE").into() } } else { t.into() }
     }
 }
 /// 分成直接显示的和收进「更多」的：主人指定过的照办，其余自动
@@ -403,6 +437,7 @@ fn record(d: &TrayData) -> bool {
     if fresh {
         let pid = crate::taskbar::pid_of(HWND(hwnd as _));
         new.exe = crate::tasks::exe_of(pid).unwrap_or_default();
+        new.aumid = crate::tasks::process_aumid(pid).unwrap_or_default();
         new.promoted = promoted(&new.exe, uid);
         (new.seat.pid, new.seat.start) = (pid, crate::tasks::start_of(pid));
         // 已经退出的程序不再占座
@@ -511,7 +546,13 @@ unsafe extern "system" fn tray_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                 let mut d: TrayData = std::mem::zeroed();
                 let n = (c.cbData as usize).min(size_of::<TrayData>());
                 std::ptr::copy_nonoverlapping(c.lpData as *const u8, &mut d as *mut _ as *mut u8, n);
-                if d.sig == 0x3475_3423 { fine = record(&d); tell_ui(crate::NOTE_TRAY); noted = true; }
+                if d.sig == 0x3475_3423 {
+                    let was = face();
+                    fine = record(&d);
+                    // 有要保存的座位、要提醒的闪烁，或者看得见的内容变了，才叫界面重画
+                    if SEATED.load(Ordering::Relaxed) || !ALERT.lock().unwrap().is_empty() || face() != was { tell_ui(crate::NOTE_TRAY); }
+                    noted = true;
+                }
             } else if c.dwData == 3 && c.cbData >= 40 && !c.lpData.is_null() {
                 // Shell_NotifyIconGetRect：回答我们画的位置，应用的弹窗才会出现在顶栏旁
                 let b = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize);
@@ -862,5 +903,25 @@ mod tests {
     fn saved_path() {
         assert!(same_exe("{6d809377-6af0-444b-8957-a3773f02200e}\\a\\b.exe", "c:\\program files\\a\\b.exe"));
         assert!(!same_exe("c:\\x\\b.exe", "c:\\y\\b.exe"));
+    }
+    #[test]
+    fn dock_tray_matching() {
+        // Win32 桌面应用按完整 exe 路径大小写不敏感匹配
+        assert!(matches_key("d:\\apps\\tencent\\weixin\\weixin.exe", "D:\\apps\\Tencent\\Weixin\\Weixin.exe", ""));
+        assert!(!matches_key("d:\\apps\\tencent\\qq\\qq.exe", "D:\\apps\\Tencent\\Weixin\\Weixin.exe", ""));
+        // 打包应用按 AUMID 匹配，浏览器 PWA（含 |）不能误匹配浏览器主托盘
+        assert!(matches_key("vendor.app_123!app", "C:\\Program Files\\WindowsApps\\app.exe", "Vendor.App_123!App"));
+        assert!(!matches_key("c:\\chrome.exe|_crx_abc", "C:\\chrome.exe", ""));
+        assert!(!matches_key("", "C:\\a.exe", ""));
+
+        let base = Icon { rev: 1, exe: "D:\\apps\\Tencent\\QQ\\QQ.exe".into(), ..Default::default() };
+        assert!(active_icon(&base, true));
+        assert!(!active_icon(&base, false));
+        // 永久隐藏或未收到图像或 explorer 不算活跃托盘应用
+        assert!(!active_icon(&Icon { hidden: true, ..base.clone() }, true));
+        assert!(!active_icon(&Icon { rev: 0, ..base.clone() }, true));
+        assert!(!active_icon(&Icon { exe: "C:\\Windows\\explorer.exe".into(), ..base.clone() }, true));
+        // 闪烁期间短暂隐藏仍视为活跃
+        assert!(active_icon(&Icon { hidden: true, blink: Some((Instant::now(), 1)), ..base }, true));
     }
 }

@@ -122,7 +122,8 @@ pub struct View {
 impl View {
     fn new(g: &Gfx, i: &Info) -> windows::core::Result<View> {
         let (bar, dock) = (Bar::new(g, i.scale)?, Dock::new(g, i.scale)?);
-        let edge = [ctl_window(w!("top"))?, ctl_window(w!("bottom"))?];
+        let top = ctl_window(w!("top"))?;
+        let edge = [top, match ctl_window(w!("bottom")) { Ok(h) => h, Err(e) => { unsafe { let _ = DestroyWindow(top); } return Err(e); } }];
         // 占位窗口从不显示，挪过去只是让系统知道它属于哪块屏
         for h in edge { unsafe { let _ = SetWindowPos(h, None, i.rect.left, i.rect.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); } }
         Ok(View {
@@ -261,6 +262,8 @@ impl App {
 
     /// 这块屏被全屏窗口占着时是哪个窗口；0 没有
     pub fn full_now(&self) -> isize {
+        #[cfg(feature = "shot")]
+        if crate::shot::FULL.load(std::sync::atomic::Ordering::Relaxed) { return 1; }
         let f = unsafe { GetForegroundWindow() };
         let h = f.0 as isize;
         let rect = |h: isize| { let mut r = RECT::default(); unsafe { let _ = GetWindowRect(tasks::hw(h), &mut r); } r };

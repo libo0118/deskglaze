@@ -139,6 +139,16 @@ unsafe fn list(h: HANDLE, id: &GUID) -> Result<Vec<Net>, Why> {
     WlanFreeMemory(p as _);
     Ok(tidy(r))
 }
+/// 控制中心只读已连接的无线网络，不扫描；默认路由也可能走有线或 VPN。
+pub fn connected_ssid() -> Option<String> {
+    NetworkInformation::GetConnectionProfiles().ok()?.into_iter().find_map(|p| {
+        if !p.IsWlanConnectionProfile().ok()? || p.GetNetworkConnectivityLevel().ok()? == NetworkConnectivityLevel::None { return None; }
+        let name = p.WlanConnectionProfileDetails().ok()?.GetConnectedSsid().ok()?.to_string_lossy();
+        let name: String = name.chars().filter(|c| !c.is_control()).collect();
+        (!name.trim().is_empty()).then_some(name)
+    })
+}
+
 /// 连着无线，但只有登录网页后才能上网
 fn portal() -> bool {
     NetworkInformation::GetInternetConnectionProfile().is_ok_and(|p| p.IsWlanConnectionProfile() == Ok(true) && p.GetNetworkConnectivityLevel() == Ok(NetworkConnectivityLevel::ConstrainedInternetAccess))
@@ -186,8 +196,8 @@ unsafe fn save(h: HANDLE, id: &GUID, xml: &str) -> u32 {
 }
 fn reason(c: u32, fresh: bool) -> String {
     match c {
-        WLAN_REASON_CODE_MSMSEC_PSK_MISMATCH_SUSPECTED | WLAN_REASON_CODE_MSMSEC_KEY_START_TIMEOUT | WLAN_REASON_CODE_MSMSEC_KEY_SUCCESS_TIMEOUT => if fresh { "密码不正确".into() } else { "连接失败，密码可能已更改".into() },
-        _ => if fresh { "连接失败，请检查密码后重试".into() } else { "连接失败，请稍后重试".into() },
+        WLAN_REASON_CODE_MSMSEC_PSK_MISMATCH_SUSPECTED | WLAN_REASON_CODE_MSMSEC_KEY_START_TIMEOUT | WLAN_REASON_CODE_MSMSEC_KEY_SUCCESS_TIMEOUT => if fresh { t!("wifi.err.key").into() } else { t!("wifi.err.changed").into() },
+        _ => if fresh { t!("wifi.err.check").into() } else { t!("wifi.err.later").into() },
     }
 }
 
@@ -249,7 +259,7 @@ unsafe fn work(ui: isize, gen: usize, tx: Sender<Msg>, rx: Receiver<Msg>) {
                 let r = if fresh { profile(&n, key.as_deref()).map_or(87, |x| save(h, &id, &x)) } else { 0 };
                 if r != 0 {
                     // 183 = 已存在
-                    now.fail = Some((n.ssid, if r == 183 { "系统里有同名的旧网络，请在系统设置里处理" } else { "系统不接受这个网络的设置" }.into()));
+                    now.fail = Some((n.ssid, if r == 183 { t!("wifi.err.same") } else { t!("wifi.err.refused") }.into()));
                 } else {
                     let p = HSTRING::from(&name);
                     let c = WLAN_CONNECTION_PARAMETERS { wlanConnectionMode: wlan_connection_mode_profile, strProfile: PCWSTR(p.as_ptr()), dot11BssType: dot11_BSS_type_infrastructure, ..Default::default() };
@@ -345,7 +355,7 @@ impl app::App {
         if over(b) { g.fill(b, 14.0, g.hover()); }
         g.glyph(0xE76B, b, 11.0, fg);
         hits.push((b, Act::Wlan(Do::Back)));
-        g.text("无线局域网", R::new(x0 + 30.0, b.y, 180.0, 28.0), 14.0, true, Al::L, fg);
+        g.text(t!("wifi.title"), R::new(x0 + 30.0, b.y, 180.0, 28.0), 14.0, true, Al::L, fg);
         if let Some(on) = st.on {
             let s = R::new(x0 + cw - 42.0, b.y + 3.5, 40.0, 21.0);
             g.fill(s, 10.5, if on { g.accent } else { g.track() });
@@ -364,14 +374,14 @@ impl app::App {
             *y += 32.0;
         };
         match st.why {
-            Some(Why::None) => note(&mut y, &["没有找到无线网卡"]),
-            Some(Why::Fail) => note(&mut y, &["系统的无线服务没有响应，可以试试系统自带的列表"]),
+            Some(Why::None) => note(&mut y, &[t!("wifi.none")]),
+            Some(Why::Fail) => note(&mut y, &[t!("wifi.service")]),
             Some(Why::Denied) => {
-                note(&mut y, &["Windows 要求有定位权限才能列出附近的网络。", "请打开「定位服务」和「让桌面应用访问你的位置」。", "DeskGlaze 只用它显示网络列表。"]);
-                link(&mut y, hits, "打开定位设置…", "ms-settings:privacy-location");
+                note(&mut y, &[t!("wifi.location.1"), t!("wifi.location.2"), t!("wifi.location.3")]);
+                link(&mut y, hits, t!("wifi.location.go"), "ms-settings:privacy-location");
             }
-            None if st.on == Some(false) => note(&mut y, &["无线局域网已关闭"]),
-            None if st.nets.is_empty() => note(&mut y, &[if st.scan { "正在查找网络…" } else { "附近没有找到网络" }]),
+            None if st.on == Some(false) => note(&mut y, &[t!("wifi.off")]),
+            None if st.nets.is_empty() => note(&mut y, &[if st.scan { t!("wifi.scan") } else { t!("wifi.empty") }]),
             None => {
                 // 先算总高，再按滚动位置画
                 let page = |n: &Net| !n.on && p.page.as_deref() == Some(&hex(&n.ssid));
@@ -394,14 +404,14 @@ impl app::App {
                 for n in &st.nets {
                     if part(n) != last {
                         last = part(n);
-                        if last > 0 { g.text(if last == 1 { "已知网络" } else { "其他网络" }, R::new(x0 + 8.0, q + 4.0, cw - 16.0, 20.0), 11.0, true, Al::L, fg2); q += 26.0; }
+                        if last > 0 { g.text(if last == 1 { t!("wifi.known") } else { t!("wifi.others") }, R::new(x0 + 8.0, q + 4.0, cw - 16.0, 20.0), 11.0, true, Al::L, fg2); q += 26.0; }
                     }
                     let busy = st.busy.as_ref() == Some(&n.ssid);
                     let r = R::new(x0, q, cw, ROW);
                     if hot(r) && !n.on { g.fill(r, g.soft(9.0), g.hover()); }
                     g.circle(r.x + 20.0, r.y + ROW / 2.0, 13.0, if n.on { g.accent } else { g.track() });
                     g.glyph(signal(n.bars), R::new(r.x + 7.0, r.y + 5.0, 26.0, 26.0), 12.5, if n.on { white } else { fg });
-                    let (side, sw) = if busy { ("正在连接…", 70.0) } else { ("", 0.0) };
+                    let (side, sw) = if busy { (t!("wifi.joining"), 70.0) } else { ("", 0.0) };
                     let lock = n.lock != Lock::Open && n.lock != Lock::Owe;
                     let end = if n.on { 60.0 } else { sw + if lock { 24.0 } else { 6.0 } };
                     g.text(&n.name, R::new(r.x + 42.0, r.y, cw - 46.0 - end, ROW), 13.0, n.on, Al::L, fg);
@@ -409,7 +419,7 @@ impl app::App {
                     if n.on {
                         let c = R::new(r.x + cw - 56.0, r.y + 6.0, 52.0, 24.0);
                         g.fill(c, 12.0, if hot(c) { g.hover() } else { g.card() });
-                        g.text("断开", c, 11.5, false, Al::C, fg);
+                        g.text(t!("wifi.leave"), c, 11.5, false, Al::C, fg);
                         hit(c, Do::Leave);
                     } else {
                         if lock { g.glyph(0xE72E, R::new(r.x + cw - 24.0, r.y, 16.0, ROW), 10.0, fg2); }
@@ -419,7 +429,7 @@ impl app::App {
                     if n.on && st.portal {
                         let c = R::new(r.x + 42.0, z, 150.0, 26.0);
                         g.fill(c, 13.0, g.accent);
-                        g.text("登录后才能上网…", c, 12.0, false, Al::C, white);
+                        g.text(t!("wifi.portal"), c, 12.0, false, Al::C, white);
                         hit(c, Do::Portal);
                     }
                     if page(n) {
@@ -431,7 +441,7 @@ impl app::App {
                         // 太长时显示末尾，光标始终可见
                         let mut s = s.as_str();
                         while g.width(s, 12.5, false) > f.w - 48.0 { let mut c = s.chars(); c.next(); s = c.as_str(); }
-                        if s.is_empty() { g.text("输入密码", R::new(f.x + 14.0, f.y, f.w - 46.0, f.h), 12.5, false, Al::L, fg2); }
+                        if s.is_empty() { g.text(t!("wifi.password"), R::new(f.x + 14.0, f.y, f.w - 46.0, f.h), 12.5, false, Al::L, fg2); }
                         g.text(s, R::new(f.x + 10.0, f.y, f.w - 40.0, f.h), 12.5, false, Al::L, fg);
                         g.fill(R::new(f.x + 11.0 + g.width(s, 12.5, false), f.y + 7.0, 1.5, 16.0), 0.0, g.accent);
                         let e = R::new(f.x + f.w - 30.0, f.y, 28.0, f.h);
@@ -441,11 +451,11 @@ impl app::App {
                         hit(e, Do::Peek);
                         let c = R::new(r.x + cw - 62.0, f.y, 56.0, f.h);
                         g.fill(c, 8.0, if ok { g.accent } else { g.track() });
-                        g.text("加入", c, 12.5, true, Al::C, if ok { white } else { fg2 });
+                        g.text(t!("wifi.join"), c, 12.5, true, Al::C, if ok { white } else { fg2 });
                         hit(c, Do::Join);
                         z += 42.0;
                     }
-                    let tip = bad(n).map(|t| (t, red)).or((page(n) && !p.query.is_empty() && !key_ok(&p.query)).then_some(("密码至少 8 位", fg2)));
+                    let tip = bad(n).map(|t| (t, red)).or((page(n) && !p.query.is_empty() && !key_ok(&p.query)).then_some((t!("wifi.password.short"), fg2)));
                     if let Some((t, c)) = tip { g.text(t, R::new(r.x + if page(n) { 10.0 } else { 42.0 }, z - 3.0, cw - 48.0, 18.0), 11.0, false, Al::L, c); }
                     q += tall(n);
                 }
@@ -455,8 +465,8 @@ impl app::App {
         }
         g.fill(R::new(x0 + 4.0, y, cw - 8.0, 1.0), 0.0, g.line());
         y += 5.0;
-        if st.why.is_some() { link(&mut y, hits, "打开系统的网络列表…", "ms-availablenetworks:"); }
-        link(&mut y, hits, "无线局域网设置…", "ms-settings:network-wifi");
+        if st.why.is_some() { link(&mut y, hits, t!("wifi.system"), "ms-availablenetworks:"); }
+        link(&mut y, hits, t!("wifi.settings"), "ms-settings:network-wifi");
         (w, y + 8.0 - M, max)
     }
 }
@@ -471,7 +481,7 @@ pub fn fake(k: &str) {
         "off" => { s.on = Some(false); s.nets.clear(); }
         "denied" => { s.why = Some(Why::Denied); s.nets.clear(); }
         "busy" => s.busy = Some(b"Neighbor".to_vec()),
-        "fail" => s.fail = Some((b"Neighbor".to_vec(), "密码不正确".into())),
+        "fail" => s.fail = Some((b"Neighbor".to_vec(), t!("wifi.err.key").into())),
         "portal" => s.portal = true,
         "many" => s.nets = tidy((0..30).map(|i| n(&format!("Net {i:02}"), (i % 4 + 1) as u8, Lock::Wpa2(false), i < 5, i == 0)).collect()),
         _ => {}

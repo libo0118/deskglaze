@@ -50,7 +50,7 @@ pub struct Gfx {
     rt: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
     round_stroke: Option<ID2D1StrokeStyle>,
-    /// ≤18px 非粗体用 NATURAL（纵向贴像素、水平保留亚像素字距）；粗体用 NATURAL_SYMMETRIC 避免大写字母过粗；大字和图标保持默认平滑
+    /// HiDPI 清晰文字参数（常规字增强对比度、粗体略收敛防发堵）；大字和图标保持默认平滑
     p_text: IDWriteRenderingParams,
     p_bold: IDWriteRenderingParams,
     p_smooth: IDWriteRenderingParams,
@@ -457,6 +457,13 @@ impl Gfx {
         };
         unsafe { self.rt.CreateBitmap(D2D_SIZE_U { width: size, height: size }, Some(px.as_ptr() as _), size * 4, &p).ok() }
     }
+    pub fn bitmap_wh(&self, w: u32, h: u32, px: &[u8]) -> Option<ID2D1Bitmap> {
+        if w == 0 || h == 0 || px.len() < (w * h * 4) as usize { return None; }
+        let p = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0,
+        };
+        unsafe { self.rt.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(px.as_ptr() as _), w * 4, &p).ok() }
+    }
 
     fn grads(&self) -> Option<&(ID2D1LinearGradientBrush, ID2D1LinearGradientBrush)> {
         self.grads.get_or_init(|| unsafe {
@@ -638,7 +645,11 @@ impl Surface {
             let hi: HINSTANCE = GetModuleHandleW(None)?.into();
             let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | if activate { WINDOW_EX_STYLE(0) } else { WS_EX_NOACTIVATE };
             let glass = g.and_then(|g| g.comp.as_ref()).and_then(|c| Self::make_glass(c, hi, lens.then_some(scale)).map_err(|e| crate::config::log(&format!("glass: {e}"))).ok());
-            let hwnd = CreateWindowExW(ex, class, w!("DeskGlaze"), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None)?;
+            let hwnd = match CreateWindowExW(ex, class, w!("DeskGlaze"), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None) {
+                Ok(h) => h,
+                // 玻璃窗口已经建好：一起收掉
+                Err(e) => { if let Some(g) = &glass { let _ = DestroyWindow(g.hwnd); } return Err(e); }
+            };
             let on: i32 = 1;
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as _, 4);
             // 玻璃折射的画面里不能有我们自己

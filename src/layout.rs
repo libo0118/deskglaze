@@ -15,30 +15,30 @@ fn taskbar(c: &mut Config, h: f32, view: u8) {
 }
 
 pub const LAYOUTS: [Layout; 12] = [
-    Layout { name: "macOS", note: "顶栏 + 居中 Dock", put: |_| {} },
-    Layout { name: "Windows 11", note: "图标居中的任务栏", put: |c| { taskbar(c, 48.0, 3); zones(c, "", "start,tasks", "plugins,tray,ime,status,clock,notif"); } },
-    Layout { name: "Windows 10", note: "图标靠左，分栏菜单", put: |c| { taskbar(c, 40.0, 4); zones(c, "start,tasks", "", "plugins,tray,ime,status,clock,notif"); } },
-    Layout { name: "经典任务栏", note: "快速启动 + 窗口标题", put: |c| { taskbar(c, 38.0, 5); c.task_names = true; zones(c, "start,tasks", "", "plugins,tray,ime,status,clock"); } },
-    Layout { name: "Ubuntu", note: "左侧通栏 Dock", put: |c| {
+    Layout { name: "macOS", note: "layout.macos.note", put: |_| {} },
+    Layout { name: "Windows 11", note: "layout.win11.note", put: |c| { taskbar(c, 48.0, 3); zones(c, "", "start,tasks", "plugins,tray,ime,status,clock,notif"); } },
+    Layout { name: "Windows 10", note: "layout.win10.note", put: |c| { taskbar(c, 40.0, 4); zones(c, "start,tasks", "", "plugins,tray,ime,status,clock,notif"); } },
+    Layout { name: "layout.classic", note: "layout.classic.note", put: |c| { taskbar(c, 38.0, 5); c.task_names = true; zones(c, "start,tasks", "", "plugins,tray,ime,status,clock"); } },
+    Layout { name: "Ubuntu", note: "layout.ubuntu.note", put: |c| {
         zones(c, "logo,app", "clock", RIGHT_NO_CLOCK);
         (c.dock_pos, c.dock_w, c.margin, c.radius, c.align, c.magnify, c.icon, c.apps_view, c.logo) = (1, 100.0, 0.0, 0.0, 0, false, 44.0, 2, 5);
     } },
-    Layout { name: "GNOME", note: "Dock 隐藏，全屏应用", put: |c| {
+    Layout { name: "GNOME", note: "layout.gnome.note", put: |c| {
         zones(c, "logo,desks", "clock", "plugins,tray,ime,status,notif");
         (c.autohide, c.magnify, c.icon, c.margin, c.apps_view, c.logo) = (true, false, 56.0, 10.0, 2, 4);
     } },
-    Layout { name: "ChromeOS", note: "启动器在角落", put: |c| { taskbar(c, 48.0, 0); c.logo = 5; zones(c, "start", "tasks", "plugins,tray,ime,notif,status,clock"); } },
-    Layout { name: "elementary", note: "应用菜单在顶栏", put: |c| {
+    Layout { name: "ChromeOS", note: "layout.chrome.note", put: |c| { taskbar(c, 48.0, 0); c.logo = 5; zones(c, "start", "tasks", "plugins,tray,ime,notif,status,clock"); } },
+    Layout { name: "elementary", note: "layout.elementary.note", put: |c| {
         zones(c, "start,app", "clock", RIGHT_NO_CLOCK);
         (c.apps_button, c.margin, c.icon, c.magnify, c.apps_view, c.logo) = (false, 4.0, 44.0, false, 4, 4);
     } },
-    Layout { name: "Linux Mint", note: "分栏菜单，图标靠左", put: |c| { taskbar(c, 40.0, 4); c.logo = 3; zones(c, "start,tasks", "", RIGHT); } },
-    Layout { name: "右侧 Dock", note: "给内容留出高度", put: |c| { (c.dock_pos, c.icon) = (2, 44.0); } },
-    Layout { name: "触控", note: "大图标，全屏应用", put: |c| {
+    Layout { name: "Linux Mint", note: "layout.mint.note", put: |c| { taskbar(c, 40.0, 4); c.logo = 3; zones(c, "start,tasks", "", RIGHT); } },
+    Layout { name: "layout.right", note: "layout.right.note", put: |c| { (c.dock_pos, c.icon) = (2, 44.0); } },
+    Layout { name: "layout.touch", note: "layout.touch.note", put: |c| {
         zones(c, "logo,app", "clock", "tray,ime,status,notif");
         (c.icon, c.gap, c.margin, c.magnify, c.bar_h, c.bar_font, c.bar_icon, c.apps_view, c.apps_icon) = (64.0, 14.0, 10.0, false, 38.0, 14.0, 18.0, 2, 72.0);
     } },
-    Layout { name: "紧凑", note: "一条 30 像素的细栏", put: |c| { taskbar(c, 30.0, 5); c.bar_icon = 14.0; zones(c, "start,tasks", "", RIGHT); } },
+    Layout { name: "layout.compact", note: "layout.compact.note", put: |c| { taskbar(c, 30.0, 5); c.bar_icon = 14.0; zones(c, "start,tasks", "", RIGHT); } },
 ];
 
 impl Layout {

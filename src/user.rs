@@ -14,7 +14,7 @@ pub fn get() -> &'static (String, String) {
 fn name() -> String {
     unsafe {
         let (mut b, mut n) = ([0u16; 257], 257u32);
-        if GetUserNameW(Some(PWSTR(b.as_mut_ptr())), &mut n).is_err() { return "用户".into(); }
+        if GetUserNameW(Some(PWSTR(b.as_mut_ptr())), &mut n).is_err() { return t!("user.unknown").into(); }
         let login = String::from_utf16_lossy(&b[..n.saturating_sub(1) as usize]);
         // 微软账户、改过显示名的账户另有全名
         let mut p: *mut u8 = std::ptr::null_mut();

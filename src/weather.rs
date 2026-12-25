@@ -55,7 +55,7 @@ fn num(s: &str, k: &str) -> Option<f64> {
 
 /// 国际通用的天气代码 → 名称
 pub fn name(code: u32) -> &'static str {
-    match code { 0 => "晴", 1 | 2 => "多云", 3 => "阴", 45 | 48 => "雾", 51..=57 => "毛毛雨", 61 | 80 => "小雨", 63 | 66 | 81 => "中雨", 65 | 67 | 82 => "大雨", 71 | 85 => "小雪", 73 | 77 => "中雪", 75 | 86 => "大雪", 95.. => "雷雨", _ => "多云" }
+    match code { 0 => t!("weather.clear"), 1 | 2 => t!("weather.cloudy"), 3 => t!("weather.overcast"), 45 | 48 => t!("weather.fog"), 51..=57 => t!("weather.drizzle"), 61 | 80 => t!("weather.rain.light"), 63 | 66 | 81 => t!("weather.rain"), 65 | 67 | 82 => t!("weather.rain.heavy"), 71 | 85 => t!("weather.snow.light"), 73 | 77 => t!("weather.snow"), 75 | 86 => t!("weather.snow.heavy"), 95.. => t!("weather.storm"), _ => t!("weather.cloudy") }
 }
 /// 小图标，画在边长约 16 的方框里；ink 是云的颜色
 pub fn icon(g: &Gfx, q: R, n: &Now, ink: C) {

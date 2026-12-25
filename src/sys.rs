@@ -241,11 +241,11 @@ impl Battery {
     pub fn note(&self) -> String {
         let t = self.left.map(crate::monitor::span);
         match (self.ac, self.charging, t) {
-            (true, true, Some(t)) => format!("正在充电，约 {t}后充满"),
-            (true, true, None) => "正在充电".into(),
-            (true, false, _) => if self.pct >= 95 { "已充满，正在使用电源".into() } else { "已接通电源，未在充电".into() },
-            (false, _, Some(t)) => format!("预计还可使用 {t}"),
-            _ => "正在使用电池".into(),
+            (true, true, Some(t)) => t!("battery.charging.left", t),
+            (true, true, None) => t!("battery.charging").into(),
+            (true, false, _) => if self.pct >= 95 { t!("battery.full").into() } else { t!("battery.idle").into() },
+            (false, _, Some(t)) => t!("battery.left", t),
+            _ => t!("battery.using").into(),
         }
     }
 }
@@ -376,7 +376,9 @@ pub fn ime(fg: HWND) -> String {
                     let ok = SendMessageTimeoutW(iw, 0x283, WPARAM(c), LPARAM(0), SMTO_ABORTIFHUNG, 60, Some(&mut r)).0 != 0;
                     ok.then_some(r)
                 };
-                match (ask(5), ask(1)) { (Some(0), _) => "英", (_, Some(m)) if m & 1 == 0 => "英", _ => "中" }.into()
+                // 第一问已经说明是英文时不再问第二次：每问一次都要跨进程等对方回答
+                if ask(5) == Some(0) { return "英".into(); }
+                match ask(1) { Some(m) if m & 1 == 0 => "英", _ => "中" }.into()
             }
             0x09 => "ENG".into(),
             0x11 => "あ".into(),
@@ -388,8 +390,9 @@ pub fn ime(fg: HWND) -> String {
 
 // ---------- 全局快捷键 ----------
 
-/// 「ctrl+alt+t」→ (修饰键, 虚拟键码)。除 F1-F24 外必须带修饰键
+/// 「ctrl+alt+t」→ (修饰键, 虚拟键码)。除 F1-F24 外必须带修饰键；单独的「win」见 winkey.rs
 pub fn parse_hotkey(s: &str) -> Option<(u32, u32)> {
+    if s.trim().eq_ignore_ascii_case("win") { return Some((MOD_WIN.0, crate::winkey::TAP.0 as u32)); }
     let (mut m, mut k) = (0, None);
     for p in s.to_lowercase().split('+').map(str::trim) {
         match p {
@@ -457,6 +460,7 @@ mod tests {
         assert_eq!(parse_hotkey("Ctrl + Alt + T"), Some((3, 0x54)));
         assert_eq!(parse_hotkey("alt+space"), Some((1, 0x20)));
         assert_eq!(parse_hotkey("f12"), Some((0, 0x7B)));
+        assert_eq!((parse_hotkey(" Win "), parse_hotkey("win+e")), (Some((8, 0xE8)), Some((8, 0x45))));
         for bad in ["t", "ctrl", "ctrl+t+y", "ctrl+f99", "", "ctrl+啊"] { assert_eq!(parse_hotkey(bad), None, "{bad}"); }
     }
 }

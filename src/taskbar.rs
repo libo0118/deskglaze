@@ -111,7 +111,8 @@ pub fn keep_hidden() {
     }
 }
 
-/// 恢复任务栏。可在任何进程中调用；没有状态文件时只在 force 下动作。
+/// 恢复任务栏。可在任何进程中调用；没有状态文件时只在 force 下动作，且只显示出来：
+/// 主程序可能刚还原过并删掉了记录，再改会关掉用户自己开的自动隐藏。
 pub fn restore(force: bool) {
     // 自检与正在用的那份同时运行，别去动它藏起来的任务栏
     if cfg!(feature = "shot") { return; }
@@ -124,15 +125,21 @@ pub fn restore(force: bool) {
     let saved = std::fs::read_to_string(state_file()).ok().and_then(|s| s.trim().parse::<isize>().ok());
     if saved.is_none() && !force { return; }
     let Some(main) = explorer_tray() else { return };
-    abm(ABM_SETSTATE, main, saved.unwrap_or(0));
+    if let Some(st) = saved { abm(ABM_SETSTATE, main, st); }
     for b in bars() {
-        unsafe { let _ = ShowWindow(b, SW_SHOWNA); }
+        unsafe {
+            let _ = ShowWindow(b, SW_SHOWNA);
+            // 「藏起来」是排队交给 Explorer 的（hide、on_show），上面这句却是插队立刻生效：
+            // 刚藏完就退出时，还排着的「藏」会落在它后面，任务栏最后还是藏着。再排一个「显示」跟在所有「藏」的后面
+            let _ = ShowWindowAsync(b, SW_SHOWNA);
+        }
     }
     let _ = std::fs::remove_file(state_file());
 }
 
 unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
-    if obj == 0 && HIDDEN.get() && bars().contains(&h) {
+    // Explorer 里每个菜单、提示、缩略图显示都会到这里：先看类名，是任务栏才去核对
+    if obj == 0 && HIDDEN.get() && matches!(crate::tasks::class_of(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") && bars().contains(&h) {
         // 新接的显示器、重启后的 Explorer 会建新的任务栏
         veil(h);
         let _ = ShowWindowAsync(h, SW_HIDE);

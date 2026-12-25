@@ -24,6 +24,13 @@ pub static FRESH: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 /// 不走系统通知的应用（微信、飞书等自己画弹窗）闪烁图标时，我们代记的一条；aumid 里放程序路径
 static LOCAL: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 const OURS: u32 = 0xF000_0000;
+/// 插件弹的提醒用这个编号，aumid 里放插件标识；不进通知列表
+pub const PLUG: u32 = u32::MAX - 2;
+impl Note {
+    pub fn plug(&self) -> Option<&str> { (self.id == PLUG).then_some(&self.aumid) }
+    /// 点了之后做什么
+    pub fn act(&self) -> crate::popup::Act { match self.plug() { Some(id) => crate::popup::Act::PlugOpen(id.into()), None => crate::popup::Act::NoteOpen(self.id, self.aumid.clone()) } }
+}
 /// 每个程序只留最新一条
 pub fn local(app: &str, exe: &str) {
     static ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(OURS);
@@ -31,7 +38,7 @@ pub fn local(app: &str, exe: &str) {
     let time = ((f.dwHighDateTime as i64) << 32) | f.dwLowDateTime as i64;
     let mut l = LOCAL.lock().unwrap();
     l.retain(|n| n.aumid != exe);
-    l.push(Note { id: ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), app: app.into(), aumid: exe.into(), title: "有新消息".into(), body: "点击打开查看".into(), time });
+    l.push(Note { id: ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), app: app.into(), aumid: exe.into(), title: t!("notify.message").into(), body: t!("notify.message.open").into(), time });
     drop(l);
     send(Cmd::Sync);
 }
@@ -62,7 +69,8 @@ pub fn poll() {
     static LAST: Mutex<[u8; 48]> = Mutex::new([0; 48]);
     static AGAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !allowed() { return; }
-    let p = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Microsoft\\Windows\\Notifications\\wpndatabase.db-shm");
+    static PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+    let p = PATH.get_or_init(|| std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Microsoft\\Windows\\Notifications\\wpndatabase.db-shm"));
     let mut b = [0u8; 48];
     if std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut b)).is_err() { return; }
     let mut l = LAST.lock().unwrap();
@@ -86,7 +94,7 @@ fn read(n: &UserNotification) -> Option<Note> {
     // 老程序用的是旧模板（ToastText01 等），不在 ToastGeneric 里
     if t.is_empty() { t = v.and_then(|v| v.Bindings().ok()).into_iter().flatten().map(texts).find(|t| !t.is_empty()).unwrap_or_default(); }
     let mut t = t.into_iter();
-    let title = t.next().unwrap_or_else(|| "新通知".into());
+    let title = t.next().unwrap_or_else(|| t!("notify.untitled").into());
     let app = if app.is_empty() { aumid.rsplit(['\\', '.']).next().unwrap_or("").to_string() } else { app };
     Some(Note { id, app, aumid, title, body: t.collect::<Vec<_>>().join("\n"), time: n.CreationTime().map(|t| t.UniversalTime).unwrap_or(0) })
 }

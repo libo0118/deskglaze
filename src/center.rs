@@ -1,6 +1,9 @@
 //! 通知中心与日历。通知中心没有整块底板：每条通知是一张独立的玻璃卡片，浮在屏幕右侧，同一应用的叠在一起。
 use crate::app::*;
 use crate::bar::WEEK;
+use crate::lang::tr;
+pub const WEEK_SHORT: [&str; 7] = ["week.short.0", "week.short.1", "week.short.2", "week.short.3", "week.short.4", "week.short.5", "week.short.6"];
+pub const MONTHS: [&str; 12] = ["month.1", "month.2", "month.3", "month.4", "month.5", "month.6", "month.7", "month.8", "month.9", "month.10", "month.11", "month.12"];
 use crate::gfx::*;
 use crate::notify::Note;
 use crate::popup::*;
@@ -67,8 +70,8 @@ impl App {
         // 标题条
         let head = R::new(M, M, W, 46.0);
         card(head, rad.min(23.0), 0.0, sh);
-        g.text("通知中心", R::new(M + 18.0, M, 120.0, 46.0), 14.5, true, Al::L, g.fg());
-        if !list.is_empty() { g.text(&format!("{} 条", list.len()), R::new(M + 22.0 + g.width("通知中心", 14.5, true), M + 1.0, 80.0, 46.0), 11.5, false, Al::L, g.fg2()); }
+        g.text(t!("notes.title"), R::new(M + 18.0, M, 120.0, 46.0), 14.5, true, Al::L, g.fg());
+        if !list.is_empty() { g.text(&t!("notes.count", list.len()), R::new(M + 22.0 + g.width(t!("notes.title"), 14.5, true), M + 1.0, 80.0, 46.0), 11.5, false, Al::L, g.fg2()); }
         let mut bx = M + W - 42.0;
         let mut btn = |ic: u32, tip: &str, on: bool, a: Act| {
             let r = R::new(bx, M + 7.0, 32.0, 32.0);
@@ -78,9 +81,9 @@ impl App {
             hits.push((r, a));
             bx -= 36.0;
         };
-        btn(0xE713, "通知设置", false, Act::Launch("ms-settings:notifications".into(), String::new()));
-        btn(0xE7ED, if self.cfg.dnd { "关闭勿扰" } else { "勿扰" }, self.cfg.dnd, Act::Toggle("dnd"));
-        if !list.is_empty() { btn(0xE74D, "全部清除", false, Act::NoteClear); }
+        btn(0xE713, t!("notes.settings"), false, Act::Launch("ms-settings:notifications".into(), String::new()));
+        btn(0xE7ED, if self.cfg.dnd { t!("notes.dnd.off") } else { t!("notes.dnd") }, self.cfg.dnd, Act::Toggle("dnd"));
+        if !list.is_empty() { btn(0xE74D, t!("notes.clear_all"), false, Act::NoteClear); }
 
         let top = M + 46.0 + GAP;
         let bot = M + room;
@@ -93,19 +96,19 @@ impl App {
         if !notify::allowed() {
             let r = R::new(x, y, W, 116.0);
             card(r, rad, top, bot);
-            g.text("还没有读取通知的权限", R::new(x + 18.0, y + 14.0, W - 36.0, 20.0), 13.5, true, Al::L, g.fg());
-            g.text("授权后可以在这里查看所有应用的通知", R::new(x + 18.0, y + 36.0, W - 36.0, 18.0), 12.0, false, Al::L, g.fg2());
-            g.text("内容只留在本机内存中，不写入文件", R::new(x + 18.0, y + 53.0, W - 36.0, 18.0), 12.0, false, Al::L, g.fg2());
+            g.text(t!("notes.ask.title"), R::new(x + 18.0, y + 14.0, W - 36.0, 20.0), 13.5, true, Al::L, g.fg());
+            g.text(t!("notes.ask.why"), R::new(x + 18.0, y + 36.0, W - 36.0, 18.0), 12.0, false, Al::L, g.fg2());
+            g.text(t!("notes.ask.private"), R::new(x + 18.0, y + 53.0, W - 36.0, 18.0), 12.0, false, Al::L, g.fg2());
             let b = R::new(x + 18.0, y + 78.0, 96.0, 28.0);
             g.fill(b, 14.0, g.accent);
-            g.text("去授权", b, 12.5, true, Al::C, rgba(0xFFFFFF, 1.0));
+            g.text(t!("notes.ask.go"), b, 12.5, true, Al::C, rgba(0xFFFFFF, 1.0));
             hits.push((b, Act::NoteAsk));
             y += 116.0 + GAP;
         } else if list.is_empty() {
             let r = R::new(x, y, W, 84.0);
             card(r, rad, top, bot);
             g.glyph(0xEA8F, R::new(x, y + 12.0, W, 30.0), 20.0, g.fg2());
-            g.text("没有新通知", R::new(x, y + 46.0, W, 20.0), 12.5, false, Al::C, g.fg2());
+            g.text(t!("notes.empty"), R::new(x, y + 46.0, W, 20.0), 12.5, false, Al::C, g.fg2());
             y += 84.0 + GAP;
         }
         for v in groups(&list) {
@@ -113,7 +116,7 @@ impl App {
             let open = v.len() > 1 && self.note_open.contains(&key);
             if open {
                 g.text(&v[0].app, R::new(x + 14.0, y, W - 150.0, 28.0), 13.0, true, Al::L, g.fg());
-                for (k, (t, a)) in [("清除", Act::NoteDelMany(v.iter().map(|n| n.id).collect())), ("收起", Act::NoteGroup(key.clone()))].into_iter().enumerate() {
+                for (k, (t, a)) in [(t!("notes.clear"), Act::NoteDelMany(v.iter().map(|n| n.id).collect())), (t!("notes.collapse"), Act::NoteGroup(key.clone()))].into_iter().enumerate() {
                     let r = R::new(x + W - 60.0 - k as f32 * 62.0, y + 1.0, 56.0, 26.0);
                     card(r, 13.0, top, bot);
                     if over(r) { g.fill(r, 13.0, g.hover()); }
@@ -162,7 +165,7 @@ impl App {
                     } else { g.text(&ago(n.time), R::new(x + W - 100.0, y + 9.0, 84.0, 16.0), 11.0, false, Al::R, g.fg2()); }
                     g.text(&n.title, R::new(tx, y + 26.0, tw, 19.0), 13.0, true, Al::L, g.fg());
                     for (i, l) in body.iter().enumerate() { g.text(l, R::new(tx, y + 45.0 + i as f32 * 17.0, tw, 18.0), 12.5, false, Al::L, g.fg()); }
-                    if more > 0 { g.text(&format!("还有 {more} 条，点击展开"), R::new(tx, y + h - 24.0, tw, 18.0), 11.0, false, Al::L, g.fg2()); }
+                    if more > 0 { g.text(&t!("notes.more", more), R::new(tx, y + h - 24.0, tw, 18.0), 11.0, false, Al::L, g.fg2()); }
                 }
                 y += h + under * 7.0 + GAP;
             }
@@ -187,13 +190,15 @@ impl App {
         let x0 = M + 18.0;
         let mut y = M + 16.0;
         // 今天
-        g.text(&crate::config::fmt_time("M月d日", &t), R::new(x0, y, 200.0, 30.0), 22.0, true, Al::L, g.fg());
-        g.text(&format!("{}年 {}", t.wYear, WEEK[t.wDayOfWeek as usize % 7]), R::new(x0, y + 30.0, 200.0, 18.0), 12.0, false, Al::L, g.fg2());
+        g.text(&crate::config::fmt_time(t!("date.day"), &t), R::new(x0, y, 200.0, 30.0), 22.0, true, Al::L, g.fg());
+        let lunar = self.cfg.lunar;
+        let sub = if lunar { crate::config::fmt_time(" · {lunar}", &t) } else { String::new() };
+        g.text(&(t!("date.year", t.wYear, tr(WEEK[t.wDayOfWeek as usize % 7])) + &sub), R::new(x0, y + 30.0, 200.0, 18.0), 12.0, false, Al::L, g.fg2());
         g.text(&crate::config::fmt_time("HH:mm", &t), R::new(M + w - 138.0, y, 120.0, 30.0), 22.0, false, Al::R, g.fg2());
         y += 58.0;
         g.fill(R::new(x0, y, w - 36.0, 1.0), 0.0, g.line());
         y += 10.0;
-        g.text(&format!("{yr}年{mo}月"), R::new(x0, y, 160.0, 24.0), 14.0, true, Al::L, g.fg());
+        g.text(&t!("date.month", yr, mo, tr(MONTHS[(mo as usize + 11) % 12])), R::new(x0, y, 160.0, 24.0), 14.0, true, Al::L, g.fg());
         for (i, (c, d)) in [(0xE76B, -1), (0xE76C, 1)].into_iter().enumerate() {
             let b = R::new(M + w - 74.0 + i as f32 * 30.0, y, 26.0, 24.0);
             if b.has(mx, my) { g.fill(b, 7.0, g.hover()); }
@@ -203,27 +208,34 @@ impl App {
         if p.month != 0 {
             let b = R::new(M + w - 122.0, y, 44.0, 24.0);
             if b.has(mx, my) { g.fill(b, 7.0, g.hover()); }
-            g.text("今天", b, 12.0, false, Al::C, g.accent);
+            g.text(t!("date.today"), b, 12.0, false, Al::C, g.accent);
             hits.push((b, Act::Month(-p.month)));
         }
         y += 32.0;
         let cw = (w - 36.0) / 7.0;
-        for i in 0..7 { g.text(&WEEK[(i + 1) % 7][3..], R::new(x0 + i as f32 * cw, y, cw, 20.0), 11.0, true, Al::C, g.fg2()); }
+        for i in 0..7 { g.text(tr(WEEK_SHORT[(i + 1) % 7]), R::new(x0 + i as f32 * cw, y, cw, 20.0), 11.0, true, Al::C, g.fg2()); }
         y += 22.0;
         let first = (weekday(yr, mo, 1) + 6) % 7;
         let n = days(yr, mo);
         let prev = { let k = k - 1; days(k.div_euclid(12), k.rem_euclid(12) + 1) };
         // 固定六行，翻月时面板高度不跳动
+        let rh = if lunar { 40.0 } else { 30.0 };
         for c in 0..42 {
             let d = c - first + 1;
-            let r = R::new(x0 + (c % 7) as f32 * cw, y + (c / 7) as f32 * 30.0, cw, 28.0);
+            let r = R::new(x0 + (c % 7) as f32 * cw, y + (c / 7) as f32 * rh, cw, rh - 2.0);
             let today = p.month == 0 && d == t.wDay as i32;
-            if today { g.circle(r.x + cw / 2.0, r.y + 14.0, 14.0, rgba(0xFF3B30, 1.0)); }
+            if today { g.circle(r.x + cw / 2.0, r.y + r.h / 2.0, r.h / 2.0, rgba(0xFF3B30, 1.0)); }
             let (s, col) = if d < 1 { (prev + d, C { a: 0.25, ..g.fg() }) } else if d > n { (d - n, C { a: 0.25, ..g.fg() }) }
                 else { (d, if today { rgba(0xFFFFFF, 1.0) } else if c % 7 >= 5 { g.fg2() } else { g.fg() }) };
-            g.text(&s.to_string(), r, 13.0, today, Al::C, col);
+            if !lunar { g.text(&s.to_string(), r, 13.0, today, Al::C, col); continue; }
+            g.text(&s.to_string(), R::new(r.x, r.y + 3.0, r.w, 18.0), 13.0, today, Al::C, col);
+            // 前后两个月的格子按各自的年月换算
+            let k = k + if d < 1 { -1 } else if d > n { 1 } else { 0 };
+            let (t, fest) = crate::lunar::cell(k.div_euclid(12), k.rem_euclid(12) + 1, s);
+            let c = if today { col } else if fest { C { a: col.a, ..g.accent } } else { C { a: col.a * 0.6, ..col } };
+            g.text(&t, R::new(r.x, r.y + 20.0, r.w, 13.0), 9.5, false, Al::C, c);
         }
-        (w, y + 188.0 - M, 0.0)
+        (w, y + 6.0 * rh + 8.0 - M, 0.0)
     }
 }
 
