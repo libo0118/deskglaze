@@ -45,9 +45,11 @@ pub static CUT: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync
 const CRISP_MAX: f32 = 18.0;
 
 pub struct Gfx {
+    d2d: ID2D1Factory,
     dw: IDWriteFactory,
     rt: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
+    round_stroke: Option<ID2D1StrokeStyle>,
     /// ≤18px 非粗体用 NATURAL（纵向贴像素、水平保留亚像素字距）；粗体用 NATURAL_SYMMETRIC 避免大写字母过粗；大字和图标保持默认平滑
     p_text: IDWriteRenderingParams,
     p_bold: IDWriteRenderingParams,
@@ -106,7 +108,8 @@ impl Gfx {
             let p_bold = dw.CreateCustomRenderingParams(1.8, 0.85, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC)?;
             rt.SetTextRenderingParams(Some(&p_text));
             let brush = rt.CreateSolidColorBrush(&rgba(0, 1.0), None)?;
-            Ok(Gfx { dw, rt, brush, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, queue: None, dark: false, pal: 0, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255) })
+            let round_stroke = d2d.CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10.0, ..Default::default() }, None).ok();
+            Ok(Gfx { d2d, dw, rt, brush, round_stroke, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, queue: None, dark: false, pal: 0, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255) })
         }
     }
 
@@ -154,9 +157,10 @@ impl Gfx {
         use crate::config::*;
         // 只托住最低限度，其余完全跟随设置，才看得出材质的区别
         let low = |d: f32, l: f32| self.alpha.max(if self.dark { d } else { l });
-        match self.style { LIQUID => (LIQUID, low(0.26, 0.48)), SOLID => (SOLID, self.alpha), CLEAR => (CLEAR, low(0.42, 0.55)), _ => (FROST, low(0.45, 0.58)) }
+        match self.style { LIQUID => (LIQUID, low(0.24, 0.30)), SOLID => (SOLID, self.alpha), CLEAR => (CLEAR, low(0.42, 0.55)), _ => (FROST, low(0.45, 0.58)) }
     }
     fn now(&self) -> u8 { match self.look.get() { 255 => self.style, k => k } }
+    pub fn now_style_is_liquid(&self) -> bool { self.now() == crate::config::LIQUID }
     /// 面板里的卡片：液态、透明材质下更薄，让背景透得出来
     pub fn card(&self) -> C {
         let thin = matches!(self.now(), crate::config::LIQUID | crate::config::CLEAR);
@@ -262,8 +266,43 @@ impl Gfx {
         if self.dry.get() { return None; }
         unsafe { self.rt.GetFactory().ok()?.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }).ok()?.cast().ok() }
     }
+    pub fn d2d(&self) -> &ID2D1Factory { &self.d2d }
     pub fn path(&self, p: &ID2D1Geometry, c: C) { unsafe { self.rt.FillGeometry(p, self.br(c), None) } }
     pub fn line_path(&self, p: &ID2D1Geometry, c: C, w: f32) { unsafe { self.rt.DrawGeometry(p, self.br(c), w, None) } }
+    pub fn line_round(&self, x0: f32, y0: f32, x1: f32, y1: f32, c: C, w: f32) {
+        if self.dry.get() { return; }
+        unsafe { self.rt.DrawLine(Vector2 { X: x0, Y: y0 }, Vector2 { X: x1, Y: y1 }, self.br(c), w, self.round_stroke.as_ref()); }
+    }
+    pub fn stroke_path_round(&self, p: &ID2D1Geometry, c: C, w: f32) {
+        if self.dry.get() { return; }
+        unsafe { self.rt.DrawGeometry(p, self.br(c), w, self.round_stroke.as_ref()); }
+    }
+    pub fn arc_round(&self, cx: f32, cy: f32, rad: f32, a0_deg: f32, a1_deg: f32, c: C, w: f32) {
+        if self.dry.get() || rad <= 0.1 { return; }
+        let (a0, a1) = (a0_deg.to_radians(), a1_deg.to_radians());
+        let p0 = Vector2 { X: cx + rad * a0.cos(), Y: cy + rad * a0.sin() };
+        let p1 = Vector2 { X: cx + rad * a1.cos(), Y: cy + rad * a1.sin() };
+        let large = (a1_deg - a0_deg).abs() > 180.0;
+        let sweep = if a1_deg >= a0_deg { D2D1_SWEEP_DIRECTION_CLOCKWISE } else { D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE };
+        unsafe {
+            let Ok(path) = self.d2d.CreatePathGeometry() else { return };
+            let Ok(sink) = path.Open() else { return };
+            sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: p1,
+                size: D2D_SIZE_F { width: rad, height: rad },
+                rotationAngle: 0.0,
+                sweepDirection: sweep,
+                arcSize: if large { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            if sink.Close().is_ok() {
+                if let Ok(geo) = path.cast::<ID2D1Geometry>() {
+                    self.stroke_path_round(&geo, c, w);
+                }
+            }
+        }
+    }
     /// 之后的内容按形状裁剪、整体半透明，直到 unlayer
     pub fn layer(&self, r: R, p: &ID2D1Geometry, op: f32) {
         let mut q = D2D1_LAYER_PARAMETERS { contentBounds: r.d2(), geometricMask: std::mem::ManuallyDrop::new(Some(p.clone())), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 }, opacity: op, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS_NONE };

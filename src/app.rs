@@ -72,10 +72,16 @@ static FRESH: Mutex<Vec<(String, Option<tasks::Pixels>)>> = Mutex::new(Vec::new(
 const APP: &str = "app:";
 /// 插件商店的图片，离开那一页后释放
 pub const PIC: &str = "pic:";
+/// 内置/自定义原图，不做圆角方块裁切
+pub const RAW: &str = "raw:";
+/// 顶栏单色模板图标：存原始像素，按顶栏前景色实时着色
+pub const TPL: &str = "tpl:";
 pub enum AppIcon { Ready(ID2D1Bitmap), Wait, Missing }
 
 pub struct Icons {
     map: RefCell<HashMap<String, Option<ID2D1Bitmap>>>,
+    tpl_px: RefCell<HashMap<String, Option<tasks::Pixels>>>,
+    tpl_bm: RefCell<HashMap<(String, u32), Option<ID2D1Bitmap>>>,
     tx: Sender<(String, String, isize, i32)>,
     helper: RefCell<Option<crate::helper::Helper>>,
     cache: RefCell<Option<Cache>>,
@@ -98,15 +104,17 @@ impl Icons {
                     "bin:1" => tasks::stock_icon(SIID_RECYCLERFULL),
                     "" => None,
                     // 指明是图片的（通知头像等）不看扩展名：应用存的头像常常没有
-                    t if key.starts_with(PIC) || tasks::is_image(t) => tasks::image_icon(t, size),
+                    t if key.starts_with(PIC) || key.starts_with(RAW) || key.starts_with(TPL) || tasks::is_image(t) => tasks::image_icon(t, size),
                     t => tasks::shell_icon(t, size),
                 }.or_else(|| if win != 0 { tasks::window_icon(win) } else { None });
-                let px = if target.starts_with("bin:") || key.starts_with(PIC) { px } else { px.map(crate::tile::apply) };
+                let is_custom = key.starts_with("file:") || tasks::is_image(&target) || target.to_lowercase().ends_with(".ico");
+                let skip_tile = target.starts_with("bin:") || key.starts_with(PIC) || key.starts_with(RAW) || key.starts_with(TPL) || (is_custom && !crate::tile::CUSTOM.load(std::sync::atomic::Ordering::Relaxed));
+                let px = if skip_tile { px } else { px.map(crate::tile::apply) };
                 LOADED.lock().unwrap().push((key, px));
                 icon_ready(ui);
             }
         });
-        Icons { map: Default::default(), tx, helper: Default::default(), cache: Default::default(), asked: Default::default(), none: Default::default(), warming: Default::default() }
+        Icons { map: Default::default(), tpl_px: Default::default(), tpl_bm: Default::default(), tx, helper: Default::default(), cache: Default::default(), asked: Default::default(), none: Default::default(), warming: Default::default() }
     }
     /// 应用面板打开：先用磁盘缓存显示，同时启动临时子进程核对列表、补齐图标。
     /// warm 为真时只在缓存缺失或过旧时更新缓存，不显示
@@ -198,8 +206,32 @@ impl Icons {
     }
     /// 面板关了：释放它的图片；商店还开着时那一页会自己管理
     pub fn drop_pics(&self, keep: bool) { if !keep { self.map.borrow_mut().retain(|k, _| !k.starts_with(PIC)); } }
-    /// 自定义图标（应用面板、内置图标用）
+    /// 自定义图标（应用面板、Dock 用；是否套底板由 tile_custom 控制）
     pub fn custom(&self, file: &str) -> Option<ID2D1Bitmap> { self.get(&format!("file:{file}"), file, 0, APP_ICON) }
+    /// 内置原图（不做圆角方块裁切）
+    pub fn raw(&self, file: &str) -> Option<ID2D1Bitmap> { self.get(&format!("{RAW}{file}"), file, 0, APP_ICON) }
+    /// 顶栏模板图标：单色 PNG 自动按前景色着色，彩色 PNG 保留原色
+    pub fn template(&self, g: &Gfx, file: &str, c: C) -> Option<ID2D1Bitmap> {
+        if let Some(opt) = self.tpl_px.borrow().get(file) {
+            let (n, px) = opt.as_ref()?;
+            let mono = crate::tile::is_monochrome(px);
+            let ck = if mono {
+                ((c.a * 255.0) as u32) << 24 | ((c.r * 255.0) as u32) << 16 | ((c.g * 255.0) as u32) << 8 | (c.b * 255.0) as u32
+            } else {
+                0
+            };
+            let key = (file.to_string(), ck);
+            if let Some(b) = self.tpl_bm.borrow().get(&key) { return b.clone(); }
+            let bm = if mono { g.bitmap(*n, &crate::tile::tint_template(px, c)) } else { g.bitmap(*n, px) };
+            let mut m = self.tpl_bm.borrow_mut();
+            if m.len() > 64 { m.clear(); }
+            m.insert(key, bm.clone());
+            return bm;
+        }
+        self.tpl_px.borrow_mut().insert(file.into(), None);
+        let _ = self.tx.send((format!("{TPL}{file}"), file.into(), 0, 64));
+        None
+    }
     /// 取图标；没有则排队加载并返回 None
     pub fn get(&self, key: &str, target: &str, win: isize, size: i32) -> Option<ID2D1Bitmap> {
         if let Some(b) = self.map.borrow().get(key) { return b.clone(); }
@@ -212,7 +244,13 @@ impl Icons {
         ICON_NOTED.store(false, SeqCst);
         let mut r = (false, false);
         for (k, p) in LOADED.lock().unwrap().drain(..) {
-            let b = p.and_then(|(n, px)| if k.starts_with(PIC) { g.bitmap(n, &px) } else { g.bitmap(n, &crate::tile::tone(&px)) });
+            if let Some(file) = k.strip_prefix(TPL) {
+                if let Some(e) = self.tpl_px.borrow_mut().get_mut(file) { *e = p; }
+                r.1 = true;
+                continue;
+            }
+            let raw = k.starts_with(PIC) || k.starts_with(RAW);
+            let b = p.and_then(|(n, px)| if raw { g.bitmap(n, &px) } else { g.bitmap(n, &crate::tile::tone(&px)) });
             if let Some(t) = k.strip_prefix(APP) { r.0 = true; if b.is_none() { self.none.borrow_mut().insert(t.into()); } } else { r.1 = true }
             // 已不需要的（面板关了）直接丢弃
             if let Some(e) = self.map.borrow_mut().get_mut(&k) { *e = b; }
@@ -220,9 +258,18 @@ impl Icons {
         self.warm_done();
         r
     }
-    pub fn clear(&self) { self.map.borrow_mut().clear(); }
+    pub fn clear(&self) {
+        self.map.borrow_mut().clear();
+        self.tpl_px.borrow_mut().clear();
+        self.tpl_bm.borrow_mut().clear();
+    }
     /// 同一路径换了内容时重新读取
-    pub fn forget(&self, file: &str) { self.map.borrow_mut().retain(|k, _| !k.ends_with(file) || file.is_empty()); }
+    pub fn forget(&self, file: &str) {
+        if file.is_empty() { return; }
+        self.map.borrow_mut().retain(|k, _| !k.ends_with(file));
+        self.tpl_px.borrow_mut().remove(file);
+        self.tpl_bm.borrow_mut().retain(|(f, _), _| f != file);
+    }
     /// 应用面板的图标由 apps_close 释放
     pub fn retain(&self, f: impl Fn(&str) -> bool) { self.map.borrow_mut().retain(|k, _| k.starts_with(APP) || k.starts_with("file:") || f(k)); }
 }
@@ -375,6 +422,7 @@ fn look(g: &mut Gfx, c: &Config, ctl: HWND) {
     g.enable_glass(c.needs_glass());
     crate::lens::set(c.lens && g.has_glass() && c.any_liquid(), ctl);
     crate::tile::ON.store(c.tile, SeqCst);
+    crate::tile::CUSTOM.store(c.tile_custom, SeqCst);
 }
 
 impl App {
@@ -585,7 +633,8 @@ impl App {
         }
         if n.hotkeys != old.hotkeys { self.hotkeys(); }
         if n.clock != old.clock || n.zones != old.zones || n.bar != old.bar { self.timer(T_CLOCK, 10); }
-        if n.tile != old.tile { self.icons.apps_close(); self.icons.clear(); self.timer(T_WARM, 1500); }
+        if n.tile != old.tile || n.tile_custom != old.tile_custom { self.icons.apps_close(); self.icons.clear(); self.timer(T_WARM, 1500); }
+        if n.tray_mono != old.tray_mono { self.bar.tray_mono.borrow_mut().clear(); }
         self.plugins.set(&n.sets);
         if n.plugins != old.plugins { self.plugins.sync(&n.plugins, false); }
         crate::watch_windows(n.genie, n.wobble);

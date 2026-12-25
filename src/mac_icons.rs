@@ -1,0 +1,462 @@
+//! macOS 26/27 (SF Symbols 风格) 顶栏与控制中心 Direct2D 矢量图标。
+//! 所有图标均为纯矢量路径 + 圆角描边，任意 DPI 下边缘锐利，且自动跟随顶栏前景色黑白反色。
+use crate::gfx::*;
+use crate::sys::Net;
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows_numerics::Vector2;
+
+fn make_path(g: &Gfx, build: impl FnOnce(&ID2D1GeometrySink)) -> Option<ID2D1Geometry> {
+    unsafe {
+        let p = g.d2d().CreatePathGeometry().ok()?;
+        let s = p.Open().ok()?;
+        build(&s);
+        let _ = s.Close();
+        p.cast().ok()
+    }
+}
+
+fn fill_poly(g: &Gfx, pts: &[(f32, f32)], c: C) {
+    if pts.len() < 3 { return; }
+    if let Some(p) = make_path(g, |s| unsafe {
+        s.BeginFigure(Vector2 { X: pts[0].0, Y: pts[0].1 }, D2D1_FIGURE_BEGIN_FILLED);
+        for &(x, y) in &pts[1..] { s.AddLine(Vector2 { X: x, Y: y }); }
+        s.EndFigure(D2D1_FIGURE_END_CLOSED);
+    }) {
+        g.path(&p, c);
+    }
+}
+
+fn stroke_poly_round(g: &Gfx, pts: &[(f32, f32)], closed: bool, c: C, w: f32) {
+    if pts.len() < 2 { return; }
+    if let Some(p) = make_path(g, |s| unsafe {
+        s.BeginFigure(Vector2 { X: pts[0].0, Y: pts[0].1 }, D2D1_FIGURE_BEGIN_HOLLOW);
+        for &(x, y) in &pts[1..] { s.AddLine(Vector2 { X: x, Y: y }); }
+        s.EndFigure(if closed { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN });
+    }) {
+        g.stroke_path_round(&p, c, w);
+    }
+}
+
+/// 经典苹果标志（24x24 归一化路径映射到以 (cx, cy) 为中心、高度约为 size）
+pub fn apple(g: &Gfx, cx: f32, cy: f32, size: f32, c: C) {
+    if g.dry.get() { return; }
+    let k = size / 24.0;
+    let p = |x: f32, y: f32| Vector2 { X: cx + (x - 12.0) * k, Y: cy + (y - 12.3) * k };
+    let path = make_path(g, |s| unsafe {
+        // 右上斜叶
+        s.BeginFigure(p(12.2, 6.2), D2D1_FIGURE_BEGIN_FILLED);
+        s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(12.1, 3.7), point2: p(13.9, 1.5), point3: p(16.6, 1.3) });
+        s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(16.8, 3.9), point2: p(14.8, 6.1), point3: p(12.2, 6.2) });
+        s.EndFigure(D2D1_FIGURE_END_CLOSED);
+
+        // 果身与右侧缺口
+        s.BeginFigure(p(18.7, 13.0), D2D1_FIGURE_BEGIN_FILLED);
+        s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(18.7, 10.6), point2: p(20.6, 9.4), point3: p(20.7, 9.3) });
+        s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(19.6, 7.6), point2: p(17.8, 7.3), point3: p(17.1, 7.2) });
+        s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(15.6, 7.1), point2: p(14.0, 8.2), point3: p(13.2, 8.2) });
+        s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(12.4, 8.2), point2: p(11.1, 7.2), point3: p(9.7, 7.2) });
+        s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(7.9, 7.2), point2: p(6.1, 8.3), point3: p(5.1, 10.1) });
+        s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(3.1, 13.5), point2: p(4.6, 18.7), point3: p(6.5, 21.4) });
+        s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(7.4, 22.8), point2: p(8.6, 24.3), point3: p(10.1, 24.2) });
+        s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(11.5, 24.1), point2: p(12.1, 23.2), point3: p(13.7, 23.2) });
+        s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(15.3, 23.2), point2: p(15.8, 24.2), point3: p(17.3, 24.2) });
+        s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(18.9, 24.2), point2: p(19.9, 22.8), point3: p(20.8, 21.4) });
+        s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(21.9, 19.7), point2: p(22.4, 18.1), point3: p(22.4, 18.0) });
+        s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(22.3, 17.9), point2: p(18.7, 16.5), point3: p(18.7, 13.0) });
+        s.EndFigure(D2D1_FIGURE_END_CLOSED);
+    });
+    if let Some(path) = path { g.path(&path, c); }
+}
+
+/// macOS SF Symbols `wifi` / `wifi.slash` / `network`（有线）
+pub fn wifi(g: &Gfx, r: R, net: Net, c: C) {
+    if g.dry.get() { return; }
+    let s = r.w.min(r.h).max(10.0);
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let sw = (s * 0.115).max(1.25);
+    match net {
+        Net::Wired => {
+            let rad = s * 0.38;
+            let sw = (s * 0.085).max(1.05);
+            g.stroke(R::new(cx - rad, cy - rad, rad * 2.0, rad * 2.0), rad, c, sw);
+            g.line_round(cx - rad + sw * 0.4, cy, cx + rad - sw * 0.4, cy, c, sw);
+            // 经线：左右两条椭圆弧
+            if let Some(p) = make_path(g, |sink| unsafe {
+                let er = rad * 0.46;
+                sink.BeginFigure(Vector2 { X: cx, Y: cy - rad }, D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: Vector2 { X: cx, Y: cy + rad },
+                    size: D2D_SIZE_F { width: er, height: rad },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                sink.BeginFigure(Vector2 { X: cx, Y: cy - rad }, D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: Vector2 { X: cx, Y: cy + rad },
+                    size: D2D_SIZE_F { width: er, height: rad },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            }) {
+                g.stroke_path_round(&p, c, sw * 0.92);
+            }
+        }
+        Net::Wifi | Net::Off => {
+            let oy = cy + s * 0.29;
+            let dim = if net == Net::Off { C { a: c.a * 0.34, ..c } } else { c };
+            // 3 条同心圆角弧（-44°..+44° 相对正上方 -90°）
+            for f in [0.27f32, 0.48, 0.69] {
+                g.arc_round(cx, oy, s * f, -134.0, -46.0, dim, sw);
+            }
+            g.circle(cx, oy - s * 0.01, (s * 0.09).max(1.2), dim);
+            if net == Net::Off {
+                let d = s * 0.34;
+                g.line_round(cx - d, cy - d, cx + d, cy + d, c, sw);
+            }
+        }
+    }
+}
+
+/// macOS SF Symbols `speaker.wave.*` / `speaker.slash.fill`
+pub fn volume(g: &Gfx, r: R, vol: Option<(f32, bool)>, c: C) {
+    if g.dry.get() { return; }
+    let s = r.w.min(r.h).max(10.0);
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let sw = (s * 0.105).max(1.15);
+    let (level, muted) = match vol {
+        None | Some((_, true)) => (0.0, true),
+        Some((v, false)) => (v, false),
+    };
+    // 喇叭主体略偏左，给右侧声波留空间
+    let ox = cx - s * 0.06;
+    let body = [
+        (ox - s * 0.34, cy - s * 0.13),
+        (ox - s * 0.17, cy - s * 0.13),
+        (ox + s * 0.02, cy - s * 0.30),
+        (ox + s * 0.02, cy + s * 0.30),
+        (ox - s * 0.17, cy + s * 0.13),
+        (ox - s * 0.34, cy + s * 0.13),
+    ];
+    let body_c = if muted { C { a: c.a * 0.55, ..c } } else { c };
+    fill_poly(g, &body, body_c);
+    if muted {
+        let d = s * 0.33;
+        g.line_round(cx - d * 0.9, cy - d, cx + d, cy + d * 0.92, c, sw);
+        return;
+    }
+    let waves = if level <= 0.005 { 0 } else if level < 0.34 { 1 } else if level < 0.67 { 2 } else { 3 };
+    for i in 0..3 {
+        let rad = s * (0.17 + i as f32 * 0.145);
+        let col = if i < waves { c } else { C { a: c.a * 0.24, ..c } };
+        g.arc_round(ox + s * 0.01, cy, rad, -38.0, 38.0, col, sw * 0.92);
+    }
+}
+
+/// macOS 26/27 控制中心标志性双胶囊开关图标
+pub fn control(g: &Gfx, r: R, c: C) {
+    if g.dry.get() { return; }
+    let s = r.w.min(r.h).max(10.0);
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let pw = s * 0.84;
+    let ph = s * 0.34;
+    let rad = ph / 2.0;
+    let sw = (s * 0.082).max(1.0);
+    let gap = s * 0.10;
+    let x = cx - pw / 2.0;
+
+    // 上排：描边胶囊 + 右侧实心圆点
+    let top = R::new(x, cy - gap / 2.0 - ph, pw, ph);
+    g.stroke(top.inset(sw / 2.0), rad - sw / 2.0, c, sw);
+    g.circle(top.x + top.w - ph / 2.0, top.y + ph / 2.0, (ph * 0.32).max(1.2), c);
+
+    // 下排：实心胶囊 + 左侧微亮圆点（模拟 macOS 开关对比）
+    let bot = R::new(x, cy + gap / 2.0, pw, ph);
+    g.fill(bot, rad, C { a: c.a * 0.26, ..c });
+    g.stroke(bot.inset(sw / 2.0), rad - sw / 2.0, c, sw);
+    g.circle(bot.x + ph / 2.0, bot.y + ph / 2.0, (ph * 0.38).max(1.4), c);
+}
+
+/// 通知铃铛 / 勿扰弯月（macOS SF Symbols `bell.fill` / `moon.fill`）
+pub fn bell(g: &Gfx, r: R, dnd: bool, c: C) {
+    if g.dry.get() { return; }
+    let s = r.w.min(r.h).max(10.0);
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    if dnd {
+        moon(g, cx, cy, s * 0.78, c);
+        return;
+    }
+    let k = s / 20.0;
+    let p = |x: f32, y: f32| Vector2 { X: cx + (x - 10.0) * k, Y: cy + (y - 10.0) * k };
+    if let Some(path) = make_path(g, |sink| unsafe {
+        sink.BeginFigure(p(10.0, 2.2), D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(13.4, 2.2), point2: p(15.2, 4.9), point3: p(15.2, 8.2) });
+        sink.AddLine(p(15.2, 11.4));
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(15.2, 12.7), point2: p(16.1, 13.7), point3: p(16.8, 14.3) });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(17.1, 14.6), point2: p(16.9, 15.1), point3: p(16.4, 15.1) });
+        sink.AddLine(p(3.6, 15.1));
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(3.1, 15.1), point2: p(2.9, 14.6), point3: p(3.2, 14.3) });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(3.9, 13.7), point2: p(4.8, 12.7), point3: p(4.8, 11.4) });
+        sink.AddLine(p(4.8, 8.2));
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(4.8, 4.9), point2: p(6.6, 2.2), point3: p(10.0, 2.2) });
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    }) {
+        g.path(&path, c);
+    }
+    // 顶部小圆钮与底部铃舌
+    g.circle(cx, cy - s * 0.40, (s * 0.065).max(0.8), c);
+    g.arc_round(cx, cy + s * 0.28, s * 0.10, 15.0, 165.0, c, (s * 0.095).max(1.0));
+}
+
+pub fn moon(g: &Gfx, cx: f32, cy: f32, size: f32, c: C) {
+    let k = size / 20.0;
+    let p = |x: f32, y: f32| Vector2 { X: cx + (x - 10.0) * k, Y: cy + (y - 10.0) * k };
+    if let Some(path) = make_path(g, |sink| unsafe {
+        sink.BeginFigure(p(12.2, 2.4), D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(6.8, 2.6), point2: p(2.6, 7.0), point3: p(2.8, 12.4) });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(3.0, 16.9), point2: p(6.9, 20.4), point3: p(11.6, 20.0) });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(15.2, 19.7), point2: p(18.0, 17.3), point3: p(19.0, 14.2) });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(14.5, 15.0), point2: p(10.0, 12.4), point3: p(9.7, 7.8) });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(9.6, 5.7), point2: p(10.6, 3.8), point3: p(12.2, 2.4) });
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    }) {
+        g.path(&path, c);
+    }
+}
+
+/// 闪电矢量路径
+pub fn bolt(g: &Gfx, cx: f32, cy: f32, h: f32, c: C) {
+    let k = h / 14.0;
+    let pts = [
+        (cx + 1.1 * k, cy - 6.6 * k),
+        (cx - 4.0 * k, cy + 0.7 * k),
+        (cx - 0.1 * k, cy + 0.7 * k),
+        (cx - 1.3 * k, cy + 6.6 * k),
+        (cx + 4.0 * k, cy - 0.8 * k),
+        (cx + 0.1 * k, cy - 0.8 * k),
+    ];
+    fill_poly(g, &pts, c);
+}
+
+/// macOS 26/27 圆润电池 + 矢量闪电
+pub fn battery(g: &Gfx, x: f32, cy: f32, p: u8, ac: bool) {
+    if g.dry.get() { return; }
+    let r = R::new(x, cy - 6.3, 25.0, 12.6);
+    g.stroke(r.inset(0.5), 3.6, g.fg2(), 1.1);
+    g.fill(R::new(x + 26.2, cy - 2.2, 1.8, 4.4), 0.9, g.fg2());
+    let fill_w = (20.8 * (p.min(100) as f32 / 100.0)).max(if p > 0 { 2.0 } else { 0.0 });
+    let c = if ac { rgba(0x30D158, 1.0) } else if p <= 20 { rgba(0xFF453A, 1.0) } else { g.fg() };
+    g.fill(R::new(x + 2.1, cy - 4.2, fill_w, 8.4), 2.0, c);
+    if ac {
+        let bx = x + 12.5;
+        let outline = if g.lit() { rgba(0x000000, 0.55) } else { rgba(0xFFFFFF, 0.65) };
+        bolt(g, bx, cy, 10.6, outline);
+        bolt(g, bx, cy, 9.0, rgba(0xFFFFFF, 0.98));
+    }
+}
+
+/// 托盘展开圆角小箭头 `⌄`
+pub fn more(g: &Gfx, r: R, c: C) {
+    if g.dry.get() { return; }
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let dx = 4.2;
+    let dy = 2.3;
+    stroke_poly_round(g, &[(cx - dx, cy - dy * 0.7), (cx, cy + dy), (cx + dx, cy - dy * 0.7)], false, c, 1.35);
+}
+
+/// macOS 输入法圆角边框键帽
+pub fn ime_badge(g: &Gfx, s: &str, r: R, size: f32, c: C) {
+    if g.dry.get() { return; }
+    let tw = g.width(s, size, true);
+    let bw = (tw + 9.0).max(20.0).min(r.w - 4.0);
+    let bh = (size + 5.5).max(16.0).min(r.h - 8.0);
+    let q = R::new(r.x + (r.w - bw) / 2.0, r.y + (r.h - bh) / 2.0, bw, bh);
+    g.stroke(q.inset(0.5), 3.8, C { a: c.a * 0.85, ..c }, 1.1);
+    g.text(s, q, size, true, Al::C, c);
+}
+
+/// macOS SF Symbols `gauge` 速率仪表盘（用于 AgentSpeed tok/s 插件）
+pub fn gauge(g: &Gfx, r: R, c: C) {
+    if g.dry.get() { return; }
+    let s = r.w.min(r.h).max(10.0);
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0 + s * 0.05);
+    let rad = s * 0.39;
+    let sw = (s * 0.105).max(1.2);
+    // 240° 圆角外弧（左下 150° → 上 → 右下 390°）
+    g.arc_round(cx, cy, rad, 150.0, 390.0, c, sw);
+    // 指针指向右上方
+    let ang = (-36.0f32).to_radians();
+    g.line_round(cx, cy, cx + rad * 0.68 * ang.cos(), cy + rad * 0.68 * ang.sin(), c, sw * 0.92);
+    g.circle(cx, cy, (s * 0.10).max(1.2), c);
+}
+
+fn sparkle(g: &Gfx, cx: f32, cy: f32, size: f32, c: C) {
+    let r = size * 0.42;
+    let k = r * 0.24;
+    if let Some(p) = make_path(g, |s| unsafe {
+        s.BeginFigure(Vector2 { X: cx, Y: cy - r }, D2D1_FIGURE_BEGIN_FILLED);
+        s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: Vector2 { X: cx + k * 0.4, Y: cy - k }, point2: Vector2 { X: cx + k, Y: cy - k * 0.4 }, point3: Vector2 { X: cx + r, Y: cy } });
+        s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: Vector2 { X: cx + k, Y: cy + k * 0.4 }, point2: Vector2 { X: cx + k * 0.4, Y: cy + k }, point3: Vector2 { X: cx, Y: cy + r } });
+        s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: Vector2 { X: cx - k * 0.4, Y: cy + k }, point2: Vector2 { X: cx - k, Y: cy + k * 0.4 }, point3: Vector2 { X: cx - r, Y: cy } });
+        s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: Vector2 { X: cx - k, Y: cy - k * 0.4 }, point2: Vector2 { X: cx - k * 0.4, Y: cy - k }, point3: Vector2 { X: cx, Y: cy - r } });
+        s.EndFigure(D2D1_FIGURE_END_CLOSED);
+    }) { g.path(&p, c); }
+}
+
+fn bluetooth(g: &Gfx, r: R, c: C) {
+    let s = r.w.min(r.h).max(10.0);
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let sw = (s * 0.088).max(1.1);
+    let (h, w) = (s * 0.36, s * 0.22);
+    stroke_poly_round(g, &[
+        (cx - w, cy - h * 0.42),
+        (cx + w, cy + h * 0.44),
+        (cx, cy + h),
+        (cx, cy - h),
+        (cx + w, cy - h * 0.44),
+        (cx - w, cy + h * 0.42),
+    ], false, c, sw);
+}
+
+fn sun(g: &Gfx, r: R, c: C) {
+    let s = r.w.min(r.h).max(10.0);
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let sw = (s * 0.085).max(1.0);
+    g.circle(cx, cy, s * 0.19, c);
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::FRAC_PI_4;
+        g.line_round(cx + s * 0.29 * a.cos(), cy + s * 0.29 * a.sin(), cx + s * 0.41 * a.cos(), cy + s * 0.41 * a.sin(), c, sw);
+    }
+}
+
+fn power_sym(g: &Gfx, r: R, c: C) {
+    let s = r.w.min(r.h).max(10.0);
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let sw = (s * 0.092).max(1.1);
+    g.arc_round(cx, cy + s * 0.03, s * 0.31, -55.0, 235.0, c, sw);
+    g.line_round(cx, cy - s * 0.36, cx, cy - s * 0.02, c, sw);
+}
+
+fn lock_sym(g: &Gfx, r: R, c: C) {
+    let s = r.w.min(r.h).max(10.0);
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let sw = (s * 0.09).max(1.1);
+    g.arc_round(cx, cy - s * 0.08, s * 0.18, 180.0, 360.0, c, sw);
+    g.fill(R::new(cx - s * 0.29, cy - s * 0.04, s * 0.58, s * 0.42), s * 0.10, c);
+}
+
+fn pulse(g: &Gfx, r: R, c: C) {
+    let s = r.w.min(r.h).max(10.0);
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let sw = (s * 0.09).max(1.1);
+    stroke_poly_round(g, &[
+        (cx - s * 0.42, cy + s * 0.04),
+        (cx - s * 0.20, cy + s * 0.04),
+        (cx - s * 0.08, cy - s * 0.28),
+        (cx + s * 0.06, cy + s * 0.30),
+        (cx + s * 0.18, cy - s * 0.04),
+        (cx + s * 0.42, cy - s * 0.04),
+    ], false, c, sw);
+}
+
+fn terminal_sym(g: &Gfx, r: R, c: C) {
+    let s = r.w.min(r.h).max(10.0);
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let sw = (s * 0.082).max(1.0);
+    g.stroke(R::new(cx - s * 0.40, cy - s * 0.30, s * 0.80, s * 0.60), s * 0.12, c, sw);
+    stroke_poly_round(g, &[
+        (cx - s * 0.22, cy - s * 0.11),
+        (cx - s * 0.07, cy),
+        (cx - s * 0.22, cy + s * 0.11),
+    ], false, c, sw);
+    g.line_round(cx + s * 0.02, cy + s * 0.11, cx + s * 0.21, cy + s * 0.11, c, sw);
+}
+
+fn folder_sym(g: &Gfx, r: R, c: C) {
+    let s = r.w.min(r.h).max(10.0);
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let sw = (s * 0.085).max(1.0);
+    let pts = [
+        (cx - s * 0.38, cy - s * 0.24),
+        (cx - s * 0.10, cy - s * 0.24),
+        (cx - s * 0.01, cy - s * 0.13),
+        (cx + s * 0.38, cy - s * 0.13),
+        (cx + s * 0.38, cy + s * 0.27),
+        (cx - s * 0.38, cy + s * 0.27),
+    ];
+    stroke_poly_round(g, &pts, true, c, sw);
+}
+
+fn camera_sym(g: &Gfx, r: R, c: C) {
+    let s = r.w.min(r.h).max(10.0);
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let sw = (s * 0.082).max(1.0);
+    g.stroke(R::new(cx - s * 0.38, cy - s * 0.20, s * 0.76, s * 0.48), s * 0.10, c, sw);
+    g.stroke(R::new(cx - s * 0.14, cy - s * 0.09, s * 0.28, s * 0.28), s * 0.14, c, sw);
+    g.fill(R::new(cx - s * 0.12, cy - s * 0.29, s * 0.24, s * 0.10), s * 0.04, c);
+}
+
+fn cpu_sym(g: &Gfx, r: R, c: C) {
+    let s = r.w.min(r.h).max(10.0);
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let sw = (s * 0.082).max(1.0);
+    g.stroke(R::new(cx - s * 0.27, cy - s * 0.27, s * 0.54, s * 0.54), s * 0.10, c, sw);
+    g.fill(R::new(cx - s * 0.12, cy - s * 0.12, s * 0.24, s * 0.24), s * 0.04, c);
+    for d in [-0.14f32, 0.14] {
+        g.line_round(cx + d * s, cy - s * 0.40, cx + d * s, cy - s * 0.29, c, sw);
+        g.line_round(cx + d * s, cy + s * 0.29, cx + d * s, cy + s * 0.40, c, sw);
+        g.line_round(cx - s * 0.40, cy + d * s, cx - s * 0.29, cy + d * s, c, sw);
+        g.line_round(cx + s * 0.29, cy + d * s, cx + s * 0.40, cy + d * s, c, sw);
+    }
+}
+
+/// 供插件 `icon=mac:<name>` 使用
+pub fn draw_named(g: &Gfx, name: &str, r: R, c: C) -> bool {
+    if g.dry.get() { return true; }
+    let (cx, cy, s) = (r.x + r.w / 2.0, r.y + r.h / 2.0, r.w.min(r.h));
+    match name {
+        "gauge" => gauge(g, r, c),
+        "apple" => apple(g, cx, cy, s * 0.88, c),
+        "wifi" => wifi(g, r, Net::Wifi, c),
+        "volume" => volume(g, r, Some((1.0, false)), c),
+        "control" => control(g, r, c),
+        "bell" => bell(g, r, false, c),
+        "moon" => moon(g, cx, cy, s * 0.80, c),
+        "bolt" => bolt(g, cx, cy, s * 0.82, c),
+        "cpu" => cpu_sym(g, r, c),
+        "pulse" => pulse(g, r, c),
+        "sparkle" => sparkle(g, cx, cy, s, c),
+        _ => return false,
+    }
+    true
+}
+
+/// 供控制中心与设置页使用的 macOS 26/27 图标；未命中返回 false 回退字形
+pub fn draw_ctl(g: &Gfx, id: &str, r: R, c: C) -> bool {
+    if g.dry.get() { return false; }
+    let (cx, cy, s) = (r.x + r.w / 2.0, r.y + r.h / 2.0, r.w.min(r.h));
+    match id {
+        "wifi" => wifi(g, r, Net::Wifi, c),
+        "net" => wifi(g, r, Net::Wired, c),
+        "bt" => bluetooth(g, r, c),
+        "dark" | "dnd" => moon(g, cx, cy, s * 0.72, c),
+        "bright" => sun(g, r, c),
+        "sound" => volume(g, r, Some((0.8, false)), c),
+        "battery" => battery(g, cx - 14.0, cy, 80, false),
+        "stats" => pulse(g, r, c),
+        "monitor" => gauge(g, r, c),
+        "shot" => camera_sym(g, r, c),
+        "lock" => lock_sym(g, r, c),
+        "power" | "shut" => power_sym(g, r, c),
+        "term" => terminal_sym(g, r, c),
+        "files" => folder_sym(g, r, c),
+        "cpu" => cpu_sym(g, r, c),
+        _ => return false,
+    }
+    true
+}

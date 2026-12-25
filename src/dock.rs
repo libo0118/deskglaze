@@ -381,8 +381,9 @@ impl App {
                     let ch: String = it.name.chars().take(1).collect();
                     g.text(&ch, r, r.h * 0.45, true, Al::C, rgba(0xFFFFFF, 1.0));
                 }
-                // 运行指示点；前台应用更醒目
-                if !it.wins.is_empty() || it.k == K::Prefs {
+                // 运行指示点；前台应用更醒目；托盘驻留（如关闭主窗口后的微信/飞书）也保留小圆点
+                let tray_alive = it.k == K::App && it.wins.is_empty() && { let e = item_exe(it); !e.is_empty() && crate::tray::has_for_app(&e) };
+                if !it.wins.is_empty() || it.k == K::Prefs || tray_alive {
                     let on = it.wins.contains(&fg_win);
                     let q = out(R::new(cx, py + ph - c.dock_h / 2.0 - 4.6, 0.0, 0.0));
                     crate::bar::mark(g, &c, if c.dot_style == 0 { 1 } else { c.dot_style }, (q.x, q.y), c.icon * 0.72, on, pos != 0, false);
@@ -479,7 +480,13 @@ impl App {
             let r = self.task_rect(i);
             return At::Mid(if r.w > 0.0 { r.x + r.w / 2.0 } else { (self.screen.right - self.screen.left) as f32 / s / 2.0 });
         }
-        self.along(self.dock.center(i), 6.0 + self.dock.icon * if self.cfg.magnify { self.cfg.mag_scale } else { 1.0 } + PAD + FOOT + self.cfg.dock_h / 2.0 + self.cfg.margin)
+        let off = 6.0 + self.dock.icon * if self.cfg.magnify { self.cfg.mag_scale } else { 1.0 } + PAD + FOOT + self.cfg.dock_h / 2.0 + self.cfg.margin;
+        // 从底部 Dock 点「应用程序」打开时水平居中于屏幕和 Dock 正上方
+        if self.dock.items[i].k == K::Apps && self.dock.pos == 0 {
+            let sw = (self.screen.right - self.screen.left) as f32 / s;
+            return At::Above(sw / 2.0, off + self.cfg.bar_bot());
+        }
+        self.along(self.dock.center(i), off)
     }
     /// Dock 上 x 处、离屏幕边缘 off 的弹出位置
     fn along(&self, x: f32, off: f32) -> At {
@@ -579,8 +586,60 @@ impl App {
         self.icons.forget(&file);
         self.apply(&old);
     }
-    /// 内置图标：有自定义图片就用它
-    pub fn builtin(&self, k: &str) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> { self.cfg.image(k).and_then(|f| self.icons.custom(f)) }
+    /// 内置图标（原图，不套圆角方块）
+    pub fn builtin(&self, k: &str) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> { self.cfg.image(k).and_then(|f| self.icons.raw(f)) }
+    /// 顶栏内置模板图标（单色 PNG 自动按前景色着色，彩色 PNG 保留原色）
+    pub fn builtin_tpl(&self, k: &str, c: crate::gfx::C) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> { self.cfg.image(k).and_then(|f| self.icons.template(&self.g, f, c)) }
+    /// 统一触发自定义动作：tray: / tray-right: / keys: / :clock / :notes
+    pub fn trigger_custom_action(&mut self, spec: &str, rect: Option<RECT>) -> bool {
+        let s = spec.trim();
+        if s == ":clock" {
+            let w = (self.screen.right - self.screen.left) as f32 / self.scale;
+            let r = self.bar.rect(&Hit::Clock);
+            let x = if r.w > 0.0 { r.x + r.w } else { w - 8.0 };
+            self.toggle(Kind::Clock, At::BelowRight(x));
+            return true;
+        }
+        if s == ":notes" {
+            self.open_notes();
+            return true;
+        }
+        if let Some(rest) = s.strip_prefix("keys:") {
+            let (combo, fallback) = rest.split_once('|').unwrap_or((rest, ""));
+            let fallback = fallback.trim();
+            self.close_pop();
+            if !fallback.is_empty() && !proc_running(fallback) {
+                crate::tasks::launch(fallback, "");
+                return true;
+            }
+            let vks = parse_key_combo(combo.trim());
+            if !vks.is_empty() {
+                crate::tasks::keys(&vks);
+                return true;
+            }
+            if !fallback.is_empty() {
+                crate::tasks::launch(fallback, "");
+                return true;
+            }
+            return false;
+        }
+        let (btn, rest) = if let Some(r) = s.strip_prefix("tray-right:") { (1u8, r) }
+            else if let Some(r) = s.strip_prefix("tray:") { (0u8, r) }
+            else { return false };
+        let (exe, fallback) = rest.split_once('|').unwrap_or((rest, ""));
+        let exe = exe.trim();
+        let fallback = fallback.trim();
+        self.close_pop();
+        if let Some((hw, uid)) = crate::tray::find_by_exe(exe, rect) {
+            self.tray_click(hw, uid, btn);
+            return true;
+        }
+        if !fallback.is_empty() {
+            crate::tasks::launch(fallback, "");
+            return true;
+        }
+        false
+    }
 
     /// 滚轮在同一应用的窗口间切换
     pub fn dock_wheel(&mut self, d: i32) {
@@ -618,7 +677,18 @@ impl App {
             }
             K::App => {
                 self.close_pop();
-                if it.wins.is_empty() || unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 { return self.start_app(&it); }
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                if shift { return self.start_app(&it); }
+                if it.wins.is_empty() {
+                    let exe = item_exe(&it);
+                    if !exe.is_empty() {
+                        if let Some((hw, uid, _)) = crate::tray::find_all_for_app(&exe).into_iter().next() {
+                            self.tray_click(hw, uid, 0);
+                            return;
+                        }
+                    }
+                    return self.start_app(&it);
+                }
                 let act = it.wins.contains(&self.fg) && !unsafe { IsIconic(tasks::hw(self.fg)) }.as_bool();
                 if act && it.wins.len() == 1 { if self.cfg.click_min { self.win_min(self.fg); } }
                 else if act {
@@ -727,6 +797,58 @@ fn widget(g: &Gfx, r: R, p: &plugin::Plugin, cover: Option<&windows::Win32::Grap
 }
 
 /// DeskGlaze 的标志：渐变底上一块玻璃和三个圆角图标，与系统的灰色齿轮区分开
+/// 解析 Dock 条目对应的真实 exe 路径（优先 it.exe，其次 .lnk 目标，其次非 shell: 的 target）
+pub fn item_exe(it: &Item) -> String {
+    if !it.exe.is_empty() { return it.exe.clone(); }
+    if it.target.to_lowercase().ends_with(".lnk") {
+        if let Some((exe, _)) = crate::tasks::resolve_link(&it.target) {
+            if !exe.is_empty() { return exe; }
+        }
+    }
+    if !it.target.is_empty() && !it.target.starts_with("shell:") { return it.target.clone(); }
+    String::new()
+}
+
+fn proc_running(path_or_name: &str) -> bool {
+    let want = path_or_name.rsplit(['\\', '/']).next().unwrap_or(path_or_name).trim().to_lowercase();
+    if want.is_empty() { return false; }
+    unsafe {
+        let mut pids = [0u32; 2048];
+        let mut bytes = 0u32;
+        if windows::Win32::System::ProcessStatus::EnumProcesses(pids.as_mut_ptr(), size_of_val(&pids) as u32, &mut bytes).is_err() { return false; }
+        let n = (bytes as usize / size_of::<u32>()).min(pids.len());
+        for &pid in &pids[..n] {
+            if pid == 0 { continue; }
+            if let Some(exe) = crate::tasks::exe_of(pid) {
+                let base = exe.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
+                if base == want { return true; }
+            }
+        }
+        false
+    }
+}
+
+pub fn parse_key_combo(combo: &str) -> Vec<VIRTUAL_KEY> {
+    let mut out = vec![];
+    for part in combo.split('+').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
+        let vk = match part.as_str() {
+            "ctrl" | "control" => Some(VK_CONTROL),
+            "alt" | "menu" => Some(VK_MENU),
+            "shift" => Some(VK_SHIFT),
+            "win" | "super" => Some(VK_LWIN),
+            "space" => Some(VK_SPACE),
+            "enter" | "return" => Some(VK_RETURN),
+            "esc" | "escape" => Some(VK_ESCAPE),
+            "tab" => Some(VK_TAB),
+            s if s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric() => Some(VIRTUAL_KEY(s.as_bytes()[0].to_ascii_uppercase() as u16)),
+            s if s.starts_with('f') => s[1..].parse::<u16>().ok().filter(|n| (1..=12).contains(n)).map(|n| VIRTUAL_KEY(VK_F1.0 + n - 1)),
+            _ => None,
+        };
+        if let Some(v) = vk { out.push(v); }
+    }
+    out
+}
+
 pub fn prefs_icon(g: &Gfx, r: R) {
     let q = r.inset(r.w * 0.05);
     let rad = q.w * 0.23;

@@ -18,6 +18,7 @@ mod jump;
 mod launcher;
 mod layout;
 mod lens;
+mod mac_icons;
 mod media;
 mod migrate;
 mod monitor;

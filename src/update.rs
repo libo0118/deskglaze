@@ -24,7 +24,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const REPO: &str = "perfree/deskglaze";
+const REPO: &str = "libo0118/deskglaze";
 const DAY: u64 = 86400;
 const MAX_ZIP: usize = 16 << 20;
 const MAX_EXE: usize = 32 << 20;
@@ -631,7 +631,7 @@ mod tests {
     #[test]
     fn mirrors() {
         let g = link("v0.2.0");
-        assert_eq!(g, format!("https://github.com/perfree/deskglaze/releases/download/v0.2.0/DeskGlaze-v0.2.0-{}.zip", ARCH.0));
+        assert_eq!(g, format!("https://github.com/libo0118/deskglaze/releases/download/v0.2.0/DeskGlaze-v0.2.0-{}.zip", ARCH.0));
         for i in 0..store::SOURCES.len() { let v = urls("v0.2.0", i, ""); assert!(v.contains(&g) && v.iter().all(|u| u.starts_with("https://") && u.ends_with(&g)), "{i}"); }
         // 默认先直连，选了加速源就先用它，选 GitHub 则只直连
         assert_eq!((urls("v0.2.0", 0, "")[0].clone(), urls("v0.2.0", 0, "").len(), urls("v0.2.0", 1, "").len()), (g.clone(), 3, 1));

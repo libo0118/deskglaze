@@ -4,6 +4,7 @@ use crate::tasks::Pixels;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 pub static ON: AtomicBool = AtomicBool::new(false);
+pub static CUSTOM: AtomicBool = AtomicBool::new(false);
 /// 图标配色：高 8 位是方式（0 原色 1 黑白 2 染色 3 淡雅），低 24 位是染色用的颜色
 pub static LOOK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// 上传显示前处理；缓存里存的始终是原色，换配色不用重新提取图标
@@ -27,6 +28,73 @@ pub fn tone(px: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     }
     o.into()
 }
+
+/// 判定图片是否为单色模板图标（用于顶栏自动黑白反色，彩色图标保持原色）
+pub fn is_monochrome(px: &[u8]) -> bool {
+    let (mut total, mut neutral) = (0u32, 0u32);
+    for p in px.chunks_exact(4) {
+        let a = p[3] as u32;
+        if a <= 32 { continue; }
+        total += 1;
+        // 像素是预乘 BGRA，反预乘得到真实 RGB 通道
+        let b = (p[0] as u32 * 255 / a).min(255);
+        let g = (p[1] as u32 * 255 / a).min(255);
+        let r = (p[2] as u32 * 255 / a).min(255);
+        let hi = r.max(g).max(b);
+        let lo = r.min(g).min(b);
+        if hi - lo <= 28 { neutral += 1; }
+    }
+    total > 0 && neutral * 100 >= total * 92
+}
+
+/// 按目标前景色对单色模板图标着色（保留原始 alpha 轮廓）
+pub fn tint_template(px: &[u8], c: crate::gfx::C) -> Vec<u8> {
+    let mut o = vec![0u8; px.len()];
+    for (dst, src) in o.chunks_exact_mut(4).zip(px.chunks_exact(4)) {
+        let a = src[3] as f32 * c.a.clamp(0.0, 1.0);
+        dst[0] = (c.b.clamp(0.0, 1.0) * a).clamp(0.0, a) as u8;
+        dst[1] = (c.g.clamp(0.0, 1.0) * a).clamp(0.0, a) as u8;
+        dst[2] = (c.r.clamp(0.0, 1.0) * a).clamp(0.0, a) as u8;
+        dst[3] = a.clamp(0.0, 255.0) as u8;
+    }
+    o
+}
+
+/// 托盘图标 macOS 风格单色化：透明底保留细节亮度层次，纯实心图标转为与前景色协调的柔和灰度
+pub fn mono_tray(px: &[u8], c: crate::gfx::C) -> Vec<u8> {
+    let n = (px.len() / 4).max(1);
+    let transparent = px.chunks_exact(4).filter(|p| p[3] < 200).count();
+    let mut o = vec![0u8; px.len()];
+    if transparent * 5 > n {
+        // 透明底图标：保持 alpha，将前景颜色映射到前景色并保留亮度微层次
+        for (dst, src) in o.chunks_exact_mut(4).zip(px.chunks_exact(4)) {
+            if src[3] == 0 { continue; }
+            let a = src[3] as f32 * c.a.clamp(0.0, 1.0);
+            let lum = ((src[0] as f32 * 0.0722 + src[1] as f32 * 0.7152 + src[2] as f32 * 0.2126) / src[3] as f32).clamp(0.0, 1.0);
+            let k = if c.r + c.g + c.b > 1.5 { 0.45 + 0.55 * lum } else { 1.0 - 0.35 * lum };
+            dst[0] = (c.b * a * k).clamp(0.0, a) as u8;
+            dst[1] = (c.g * a * k).clamp(0.0, a) as u8;
+            dst[2] = (c.r * a * k).clamp(0.0, a) as u8;
+            dst[3] = a.clamp(0.0, 255.0) as u8;
+        }
+    } else {
+        // 实心方块图标：去饱和为柔和灰度，跟随明暗对比
+        let light_fg = c.r + c.g + c.b > 1.5;
+        for (dst, src) in o.chunks_exact_mut(4).zip(px.chunks_exact(4)) {
+            if src[3] == 0 { continue; }
+            let a = src[3] as f32;
+            let lum = ((src[0] as f32 * 0.0722 + src[1] as f32 * 0.7152 + src[2] as f32 * 0.2126) / a).clamp(0.0, 1.0);
+            let v = if light_fg { 0.32 + 0.65 * lum } else { 0.14 + 0.72 * lum };
+            let m = (a * v).clamp(0.0, a) as u8;
+            dst[0] = m;
+            dst[1] = m;
+            dst[2] = m;
+            dst[3] = src[3];
+        }
+    }
+    o
+}
+
 /// 底板四周留白占比
 const PAD: f32 = 0.045;
 /// 图形在底板中的占比
@@ -144,5 +212,21 @@ mod tests {
         assert_eq!(at(&p, 2, 2), [0; 4]);
         // 空图标不处理
         assert!(tile(&make(|_, _| false)).is_none());
+    }
+    #[test]
+    fn template_helpers() {
+        let white = [255u8, 255, 255, 255, 128, 128, 128, 128, 0, 0, 0, 0];
+        assert!(is_monochrome(&white));
+        let red = [0u8, 0, 255, 255, 0, 0, 255, 255];
+        assert!(!is_monochrome(&red));
+        let black = crate::gfx::C { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+        let tinted = tint_template(&white, black);
+        assert_eq!(&tinted[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&tinted[4..8], &[0, 0, 0, 128]);
+        assert_eq!(&tinted[8..12], &[0, 0, 0, 0]);
+        let mono = mono_tray(&red, crate::gfx::C { r: 1.0, g: 1.0, b: 1.0, a: 1.0 });
+        assert_eq!(mono[0], mono[1]);
+        assert_eq!(mono[1], mono[2]);
+        assert_eq!(mono[3], 255);
     }
 }

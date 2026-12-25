@@ -21,10 +21,10 @@ const OUT: usize = 64 * 1024;
 const MENU: usize = 30;
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Line { pub text: String, pub icon: u32, pub color: Option<u32>, pub open: String, pub args: String, pub refresh: bool, pub sep: bool, /** 0..100 */ pub value: Option<u8> }
+pub struct Line { pub text: String, pub icon: u32, pub mac_icon: String, pub color: Option<u32>, pub open: String, pub args: String, pub refresh: bool, pub sep: bool, /** 0..100 */ pub value: Option<u8> }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
-pub enum Place { #[default] Bar, Dock, Island }
+pub enum Place { #[default] Bar, Dock, Island, Clock }
 
 /// 设置控件；plugin.ini 里写 set=键 | 名称 | 类型 参数…
 #[derive(Clone, Debug, PartialEq)]
@@ -72,7 +72,7 @@ pub fn line(s: &str) -> Line {
     let mut l = Line { text: clean(t), ..Default::default() };
     for (k, v) in v {
         match k.as_str() {
-            "icon" => l.icon = hex(v).unwrap_or(0),
+            "icon" => if let Some(n) = v.strip_prefix("mac:") { l.mac_icon = n.trim().into(); l.icon = 0; } else { l.icon = hex(v).unwrap_or(0); l.mac_icon.clear(); },
             "color" => l.color = hex(v),
             "open" => l.open = v.into(),
             "args" => l.args = v.into(),
@@ -132,6 +132,8 @@ pub struct Plugin {
     pub name: String,
     pub desc: String,
     icon: u32,
+    mac_icon: String,
+    pub click: String,
     text: String,
     sub_t: String,
     value: String,
@@ -185,7 +187,8 @@ impl Plugin {
             match k {
                 "name" => p.name = v.chars().take(40).collect(),
                 "desc" => p.desc = v.into(),
-                "icon" => p.icon = hex(v).unwrap_or(0),
+                "icon" => if let Some(n) = v.strip_prefix("mac:") { p.mac_icon = n.trim().into(); p.icon = 0; } else { p.icon = hex(v).unwrap_or(0); p.mac_icon.clear(); },
+                "click" => p.click = v.into(),
                 "text" => p.text = v.into(),
                 "sub" => p.sub_t = v.into(),
                 "value" => p.value = v.into(),
@@ -195,7 +198,7 @@ impl Plugin {
                 "anim" => p.anim = v == "bars" || v == "1",
                 "cover" => p.cover = v == "1",
                 "lyrics" => p.online = v == "online" || v == "1",
-                "place" => p.place = match v { "dock" => Place::Dock, "island" => Place::Island, _ => Place::Bar },
+                "place" => p.place = match v { "dock" => Place::Dock, "island" => Place::Island, "clock" => Place::Clock, _ => Place::Bar },
                 "run" => p.run = v.into(),
                 "panel" => p.panel = v.into(),
                 "width" => p.width = (n as f32).clamp(220.0, 520.0),
@@ -214,7 +217,7 @@ impl Plugin {
     }
     /// 内容来自正在播放的音乐：由媒体事件驱动，没有音乐时隐藏
     pub fn music(&self) -> bool { self.cover || self.anim || MUSIC.iter().any(|m| self.text.contains(m) || self.sub_t.contains(m) || self.value.contains(m)) }
-    pub fn visible(&self) -> bool { self.on && (!self.bar.text.is_empty() || self.bar.icon != 0) }
+    pub fn visible(&self) -> bool { self.on && (!self.bar.text.is_empty() || self.bar.icon != 0 || !self.bar.mac_icon.is_empty()) }
     pub fn menu(&self) -> Vec<Line> {
         let d = self.dir.to_string_lossy();
         self.menu.iter().chain(&self.base).map(|l| Line { open: l.open.replace("{dir}", &d), args: l.args.replace("{dir}", &d), ..l.clone() }).collect()
@@ -247,7 +250,7 @@ impl Plugin {
 // ---------- 内置变量 ----------
 
 #[derive(Default)]
-struct Sampler { cpu: Option<(u64, u64)>, load: u32, cpu_at: Option<Instant>, net: Option<(u32, u64, u64, Instant)>, rate: (f64, f64) }
+struct Sampler { cpu: Option<(u64, u64)>, load: u32, cpu_at: Option<Instant>, net: Option<(u32, u64, u64, Instant)>, rate: (f64, f64), as_hwnd: isize, as_probe: Option<Instant>, as_snap: Option<(Instant, Option<(String, String)>)> }
 
 fn speed(b: f64) -> String {
     match b { b if b >= 1e6 => format!("{:.1}M/s", b / 1e6), b if b >= 1e3 => format!("{:.0}K/s", b / 1e3), _ => "0K/s".into() }
@@ -310,11 +313,48 @@ impl Sampler {
             "progress" => crate::media::get(|n| if n.dur > 0.0 { (n.position() * 100.0 / n.dur) as u32 } else { 0 }).unwrap_or(0).to_string(),
             "played" => crate::media::get(|n| crate::media::mmss(n.position())).unwrap_or_default(),
             _ if k.starts_with("time:") => crate::config::fmt_time(&k[5..], &unsafe { GetLocalTime() }),
+            "agentspeed" => self.agentspeed().map(|(n, _)| format!("{n} tok/s")).unwrap_or_default(),
+            "agentspeed_num" => self.agentspeed().map(|(n, _)| n).unwrap_or_default(),
+            "agentspeed_tier" => self.agentspeed().map(|(_, t)| t).unwrap_or_default(),
+            "agentspeed_live" => self.agentspeed().filter(|(n, _)| n != "0" && n != "0.0").map(|(n, _)| format!("{n} tok/s")).unwrap_or_default(),
             "uptime" => { let m = unsafe { GetTickCount64() } / 60_000; format!("{}h{:02}m", m / 60, m % 60) }
             // Dock 自己的私有内存（MB），方便主人监督
             "self" => (private_bytes() >> 20).to_string(),
             _ => return None,
         })
+    }
+    fn agentspeed(&mut self) -> Option<(String, String)> {
+        if let Some((at, ref cached)) = self.as_snap {
+            if at.elapsed() < Duration::from_millis(800) { return cached.clone(); }
+        }
+        use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowTextW, IsWindow};
+        let valid = |h: isize| -> bool {
+            if h == 0 { return false; }
+            unsafe {
+                if !IsWindow(Some(HWND(h as _))).as_bool() { return false; }
+                let mut cls = [0u16; 64];
+                let n = GetClassNameW(HWND(h as _), &mut cls);
+                n > 0 && String::from_utf16_lossy(&cls[..n as usize]) == "AgentSpeed.TaskbarWidget"
+            }
+        };
+        if !valid(self.as_hwnd) {
+            let can_probe = self.as_probe.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+            if can_probe {
+                self.as_probe = Some(Instant::now());
+                self.as_hwnd = find_agentspeed_hwnd();
+            } else {
+                self.as_hwnd = 0;
+            }
+        }
+        let parsed = if self.as_hwnd != 0 {
+            let mut buf = [0u16; 256];
+            let n = unsafe { GetWindowTextW(HWND(self.as_hwnd as _), &mut buf) };
+            if n > 0 { parse_agentspeed(&String::from_utf16_lossy(&buf[..n as usize])) } else { None }
+        } else {
+            None
+        };
+        self.as_snap = Some((Instant::now(), parsed.clone()));
+        parsed
     }
     fn expand(&mut self, t: &str) -> String {
         // 大多数文字没有变量
@@ -331,6 +371,64 @@ impl Sampler {
         }
         o + r
     }
+}
+
+/// 查找 AgentSpeed 隐藏任务栏子窗口（类名为 AgentSpeed.TaskbarWidget）
+fn find_agentspeed_hwnd() -> isize {
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, EnumWindows, FindWindowExW, GetClassNameW};
+    unsafe {
+        if let Some(ex) = crate::taskbar::explorer_tray() {
+            if let Ok(h) = FindWindowExW(Some(ex), None, w!("AgentSpeed.TaskbarWidget"), None) {
+                if !h.0.is_null() { return h.0 as isize; }
+            }
+        }
+        unsafe extern "system" fn cb_child(h: HWND, lp: LPARAM) -> windows::core::BOOL {
+            let mut cls = [0u16; 64];
+            let n = GetClassNameW(h, &mut cls);
+            if n > 0 && String::from_utf16_lossy(&cls[..n as usize]) == "AgentSpeed.TaskbarWidget" {
+                *(lp.0 as *mut isize) = h.0 as isize;
+                return false.into();
+            }
+            true.into()
+        }
+        unsafe extern "system" fn cb_top(h: HWND, lp: LPARAM) -> windows::core::BOOL {
+            let mut cls = [0u16; 64];
+            let n = GetClassNameW(h, &mut cls);
+            if n > 0 && String::from_utf16_lossy(&cls[..n as usize]) == "AgentSpeed.TaskbarWidget" {
+                *(lp.0 as *mut isize) = h.0 as isize;
+                return false.into();
+            }
+            let _ = EnumChildWindows(Some(h), Some(cb_child), lp);
+            (*(lp.0 as *const isize) == 0).into()
+        }
+        let mut found: isize = 0;
+        let _ = EnumWindows(Some(cb_top), LPARAM(&mut found as *mut _ as isize));
+        found
+    }
+}
+
+/// 解析 AgentSpeed 标题：支持中英文速率与空闲文案，返回 (数值字符串, 等级文案)
+pub fn parse_agentspeed(title: &str) -> Option<(String, String)> {
+    let t = title.trim();
+    if t.is_empty() { return None; }
+    let body = t.split_once(':').or_else(|| t.split_once('：')).map(|x| x.1.trim()).unwrap_or(t);
+    let low = body.to_lowercase();
+    if low == "idle" || body == "空闲" || body.contains("未运行") {
+        return Some(("0".into(), String::new()));
+    }
+    let chars: Vec<char> = body.chars().collect();
+    let mut i = 0;
+    while i < chars.len() && !chars[i].is_ascii_digit() { i += 1; }
+    if i >= chars.len() { return None; }
+    let mut j = i;
+    while j < chars.len() && (chars[j].is_ascii_digit() || chars[j] == '.' || chars[j] == ',') { j += 1; }
+    let mut num: String = chars[i..j].iter().filter(|c| **c != ',').collect();
+    if j < chars.len() && matches!(chars[j], 'K' | 'k' | 'M' | 'm' | 'B' | 'b') {
+        num.push(chars[j].to_ascii_uppercase());
+    }
+    let tier = body.split(['，', ',']).nth(1).map(|s| s.trim().to_string()).unwrap_or_default();
+    Some((num, tier))
 }
 
 pub fn private_bytes() -> usize {
@@ -552,7 +650,7 @@ impl Host {
         let due = Instant::now() + Duration::from_millis(250);
         let mut changed = [false; 3];
         // 顶栏没放「插件」模块时，顶栏类插件不运行
-        for p in self.list.iter_mut().filter(|p| p.on && (bar || p.place != Place::Bar)) {
+        for p in self.list.iter_mut().filter(|p| p.on && (bar || !matches!(p.place, Place::Bar | Place::Clock))) {
             if p.next.is_none_or(|t| t > due) { continue; }
             // 上一次还没结束：稍后再来，不丢掉这次刷新
             if p.busy { p.next = Some(Instant::now() + Duration::from_secs(1)); continue; }
@@ -566,7 +664,15 @@ impl Host {
                 let (mut b, mut sub) = (Line::default(), String::new());
                 if !music || crate::media::get(|_| ()).is_some() {
                     // 变量内容（歌名、歌词）是外部文字，不按参数语法解析
-                    b = Line { text: self.s.expand(&p.text).chars().filter(|c| !c.is_control()).take(80).collect(), icon: p.icon, color: p.color, ..Default::default() };
+                    let txt: String = self.s.expand(&p.text).chars().filter(|c| !c.is_control()).take(80).collect();
+                    let hide_icon = p.text.contains("{agentspeed") && txt.trim().is_empty();
+                    b = Line {
+                        text: txt,
+                        icon: if hide_icon { 0 } else { p.icon },
+                        mac_icon: if hide_icon { String::new() } else { p.mac_icon.clone() },
+                        color: p.color,
+                        ..Default::default()
+                    };
                     if !p.value.is_empty() { b.value = self.s.expand(&p.value).parse::<f32>().ok().map(|v| v.clamp(0.0, 100.0) as u8); }
                     sub = self.s.expand(&p.sub_t);
                 }
@@ -580,7 +686,7 @@ impl Host {
                         }
                     }
                 }
-                if b != p.bar || sub != p.sub { (p.bar, p.sub) = (b, sub); changed[p.place as usize] = true; }
+                if b != p.bar || sub != p.sub { (p.bar, p.sub) = (b, sub); changed[match p.place { Place::Dock => 1, Place::Island => 2, _ => 0 }] = true; }
             } else {
                 p.busy = true;
                 enqueue(p.task("", ""), ui.0 as isize);
@@ -590,7 +696,7 @@ impl Host {
     }
     /// 距离下次到期的毫秒数
     pub fn wait(&self, bar: bool) -> Option<u32> {
-        self.list.iter().filter(|p| p.on && (bar || p.place != Place::Bar)).filter_map(|p| p.next).min().map(|t| t.saturating_duration_since(Instant::now()).as_millis().clamp(20, 86_400_000) as u32)
+        self.list.iter().filter(|p| p.on && (bar || !matches!(p.place, Place::Bar | Place::Clock))).filter_map(|p| p.next).min().map(|t| t.saturating_duration_since(Instant::now()).as_millis().clamp(20, 86_400_000) as u32)
     }
     pub fn drain(&mut self, ui: HWND) -> bool {
         let mut changed = false;
@@ -603,7 +709,7 @@ impl Host {
                 Ok(s) => {
                     let (mut b, m, u) = parse_out(&s);
                     (p.ui, p.ran) = (u, Some(Instant::now()));
-                    if b.icon == 0 && !b.text.is_empty() { b.icon = p.icon; }
+                    if b.icon == 0 && b.mac_icon.is_empty() && !b.text.is_empty() { b.icon = p.icon; b.mac_icon = p.mac_icon.clone(); }
                     (p.bar, p.menu, p.fails) = (b, m, 0);
                     p.err.clear();
                 }
@@ -702,4 +808,22 @@ mod tests {
     }
     #[test]
     fn gbk() { assert_eq!(from_cp(&[0xC4, 0xE3, 0xBA, 0xC3], 936), "你好"); }
+    #[test]
+    fn agentspeed_parse_and_manifest() {
+        assert_eq!(parse_agentspeed("Agent Speed: 每秒 420 个 token，赛车"), Some(("420".into(), "赛车".into())));
+        assert_eq!(parse_agentspeed("Agent Speed: 每秒 1.5K 个 token，火箭"), Some(("1.5K".into(), "火箭".into())));
+        assert_eq!(parse_agentspeed("Agent Speed: 每秒 0 个 token"), Some(("0".into(), "".into())));
+        assert_eq!(parse_agentspeed("Agent Speed: 空闲"), Some(("0".into(), "".into())));
+        assert_eq!(parse_agentspeed("Agent Speed: 156 tok/s"), Some(("156".into(), "".into())));
+        assert_eq!(parse_agentspeed("Agent Speed: 156 tokens/s, Car"), Some(("156".into(), "Car".into())));
+        assert_eq!(parse_agentspeed("Agent Speed: Idle"), Some(("0".into(), "".into())));
+        assert_eq!(parse_agentspeed(""), None);
+        let p = Plugin::parse("agent-speed", "C:\\p".into(), "name=AS\nicon=mac:gauge\nclick=tray:agentspeed.exe\ntext={agentspeed}\nevery=1".into(), &[]);
+        assert_eq!(p.mac_icon, "gauge");
+        assert_eq!(p.click, "tray:agentspeed.exe");
+        assert_eq!(p.every, 1);
+        let c = Plugin::parse("youxiao-calendar", "C:\\p".into(), "name=YX\nplace=clock\nclick=keys:ctrl+alt+x".into(), &[]);
+        assert_eq!(c.place, Place::Clock);
+        assert_eq!(c.click, "keys:ctrl+alt+x");
+    }
 }

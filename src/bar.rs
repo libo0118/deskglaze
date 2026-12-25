@@ -68,12 +68,13 @@ pub struct Bar {
     /// 自动隐藏时已经收起
     pub tucked: bool,
     pub tray: RefCell<HashMap<u64, Option<ID2D1Bitmap>>>,
+    pub tray_mono: RefCell<HashMap<(u64, u32), Option<ID2D1Bitmap>>>,
 }
 
 impl Bar {
     pub fn new(g: &Gfx, scale: f32) -> windows::core::Result<Bar> {
         Ok(Bar {
-            surf: Surface::new(g, SURF_CLASS, false, scale)?, hits: vec![], hover: None, eq: None, over: None, ink: 0, minute: 99, hold: None, on_tray: None, plate: false, tucked: false, tray: Default::default(),
+            surf: Surface::new(g, SURF_CLASS, false, scale)?, hits: vec![], hover: None, eq: None, over: None, ink: 0, minute: 99, hold: None, on_tray: None, plate: false, tucked: false, tray: Default::default(), tray_mono: Default::default(),
         })
     }
     pub fn minute_changed(&mut self) -> bool {
@@ -122,7 +123,7 @@ pub fn vol_glyph(v: Option<(f32, bool)>) -> u32 {
 
 /// 顶栏上的一小块：宽度、点击目标、画法
 struct Piece { w: f32, hit: Hit, d: D }
-enum D { Logo, User, Start, Task(usize), Win(usize, isize), Line, Clock(String, String), Text(String, bool, Al), Status, Desks, Tray(usize), Glyph(u32), Plug(usize), Bell(usize), Gap }
+enum D { Logo, User, Start, Task(usize), Win(usize, isize), Line, Clock(String, String), Text(String, bool, Al), Status, Desks, Tray(usize), More, Plug(usize), Bell(usize), Gap }
 
 /// 三个区域各自的起点与放得下的块。右侧优先，中间其次，左侧用剩余空间；返回 [(起点, 起始下标, 结束下标); 3]
 fn arrange(w: [&[f32]; 3], x0: f32, x1: f32) -> [(f32, usize, usize); 3] {
@@ -161,7 +162,7 @@ impl App {
                 v.into_iter().map(|(i, s)| text(s, false, 260.0, Hit::Native(i))).collect()
             }
             "plugins" => self.plugins.list.iter().enumerate().filter(|p| p.1.visible() && p.1.place == plugin::Place::Bar).map(|(i, p)| {
-                let ic = if p.bar.icon != 0 { c.bar_icon + 5.0 } else { 0.0 };
+                let ic = if p.bar.icon != 0 || !p.bar.mac_icon.is_empty() { c.bar_icon + 5.0 } else { 0.0 };
                 // 宽度取整到 8，数字跳动时相邻内容不跟着抖
                 let tw = if p.bar.text.is_empty() { 0.0 } else { (g.width(&p.bar.text, f, false) / 8.0).ceil() * 8.0 };
                 Piece { w: tw.min(320.0) + ic + 14.0 + if p.anim && !self.away() { 24.0 } else { 0.0 }, hit: Hit::Plug(i), d: D::Plug(i) }
@@ -171,11 +172,11 @@ impl App {
             "tray" => {
                 let (show, rest) = c.tray_view(tray);
                 let mut v: Vec<Piece> = show.into_iter().map(|k| { let i = &tray[k]; Piece { w: c.bar_icon + 12.0, hit: Hit::Tray(i.hwnd, i.uid), d: D::Tray(k) } }).collect();
-                if !rest.is_empty() { v.insert(0, Piece { w: 24.0, hit: Hit::More, d: D::Glyph(0xE70D) }); }
+                if !rest.is_empty() { v.insert(0, Piece { w: 24.0, hit: Hit::More, d: D::More }); }
                 v
             }
             "desks" if st.desks.0 > 1 => vec![Piece { w: st.desks.0.min(9) as f32 * 11.0 + 12.0, hit: Hit::Desk, d: D::Desks }],
-            "ime" if !st.ime.is_empty() => vec![Piece { w: g.width(&st.ime, f - 1.0, true).max(12.0) + 16.0, hit: Hit::Ime, d: D::Text(st.ime.clone(), true, Al::C) }],
+            "ime" if !st.ime.is_empty() => vec![Piece { w: g.width(&st.ime, f - 1.0, true).max(12.0) + if c.mac_icons { 18.0 } else { 16.0 }, hit: Hit::Ime, d: D::Text(st.ime.clone(), true, Al::C) }],
             "status" => {
                 let n = c.st_net as u8 as f32 + c.st_volume as u8 as f32 + c.st_control as u8 as f32;
                 let bat = st.battery.filter(|_| c.st_battery).map(|p| 40.0 + if c.st_percent { g.width(&format!("{}%", p.0), f - 1.0, false) + 6.0 } else { 0.0 }).unwrap_or(0.0);
@@ -202,12 +203,22 @@ impl App {
             }
             // 够高时分两行：时间在上，日期在下
             "clock" if c.bar_h >= 40.0 && c.clock.contains("  ") => {
+                if let Some(p) = self.plugins.list.iter().find(|p| p.on && p.place == plugin::Place::Clock && !p.bar.text.is_empty()) {
+                    if let Some((d, h)) = p.bar.text.split_once("  ") {
+                        let (d, h) = (d.trim().to_string(), h.trim().to_string());
+                        return vec![Piece { w: g.width(&d, f - 1.0, false).max(g.width(&h, f - 1.0, false)) + 22.0, hit: Hit::Clock, d: D::Clock(h, d) }];
+                    }
+                    return vec![text(p.bar.text.clone(), false, 500.0, Hit::Clock)];
+                }
                 let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
                 let (d, h) = c.clock.split_once("  ").unwrap();
                 let (d, h) = (crate::config::fmt_time(d.trim(), &t), crate::config::fmt_time(h.trim(), &t));
                 vec![Piece { w: g.width(&d, f - 1.0, false).max(g.width(&h, f - 1.0, false)) + 22.0, hit: Hit::Clock, d: D::Clock(h, d) }]
             }
             "clock" => {
+                if let Some(p) = self.plugins.list.iter().find(|p| p.on && p.place == plugin::Place::Clock && !p.bar.text.is_empty()) {
+                    return vec![text(p.bar.text.clone(), false, 500.0, Hit::Clock)];
+                }
                 let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
                 vec![text(crate::config::fmt_time(&c.clock, &t), false, 500.0, Hit::Clock)]
             }
@@ -256,14 +267,27 @@ impl App {
         self.bar.surf.liquid.set(look.0 == crate::config::LIQUID);
         self.bar.surf.glass((look.0 < crate::config::CLEAR && solid.is_none()).then_some(plate), rad, c.blur);
 
+        self.g.ink.set(self.bar.ink);
+        let fg_now = self.g.fg();
+        let fg_key = (((fg_now.a * 255.0) as u32) << 24) | (((fg_now.r * 255.0) as u32) << 16) | (((fg_now.g * 255.0) as u32) << 8) | ((fg_now.b * 255.0) as u32);
         // 只在取快照时占锁：绘制可能被显示系统拖住（如睡眠唤醒），占着锁会堵死托盘线程，进而卡住所有应用
-        let mut tray = tray::snap(|rev| self.bar.tray.borrow().contains_key(&rev));
+        // bar.tray 始终按 rev 存彩色位图，供托盘溢出面板与设置页共用；单色位图独立存 bar.tray_mono
+        let mut tray = tray::snap(|rev| {
+            let have_color = self.bar.tray.borrow().contains_key(&rev);
+            have_color && (!c.tray_mono || self.bar.tray_mono.borrow().contains_key(&(rev, fg_key)))
+        });
         {
-            // 图标位图按版本号缓存，旧的丢弃
             let mut m = self.bar.tray.borrow_mut();
             m.retain(|r, _| tray.iter().any(|i| i.rev == *r));
+            let mut mm = self.bar.tray_mono.borrow_mut();
+            mm.retain(|(r, fk), _| *fk == fg_key && tray.iter().any(|i| i.rev == *r));
             for i in tray.iter() {
-                if let Some((n, px)) = &i.px { m.entry(i.rev).or_insert_with(|| self.g.bitmap(*n, px)); }
+                if let Some((n, px)) = &i.px {
+                    m.entry(i.rev).or_insert_with(|| self.g.bitmap(*n, px));
+                    if c.tray_mono {
+                        mm.entry((i.rev, fg_key)).or_insert_with(|| self.g.bitmap(*n, &crate::tile::mono_tray(px, fg_now)));
+                    }
+                }
             }
         }
         let mut zones: [Vec<Piece>; 3] = std::array::from_fn(|z| self.cfg.zones[z].iter().flat_map(|m| self.pieces(crate::config::MODS[*m as usize].0, &tray)).collect());
@@ -273,7 +297,20 @@ impl App {
             let mid = std::mem::replace(&mut zones[1], vec![Piece { w: gap, hit: Hit::Gap, d: D::Gap }]);
             zones[2].splice(0..0, mid);
         }
-        let pics = ["#logo", "#apps", "#control", "#bell"].map(|k| self.builtin(k));
+        let net_slot = match self.st.net { sys::Net::Off => "#wifi_off", sys::Net::Wifi => "#wifi", sys::Net::Wired => "#wired" };
+        let vol_slot = match self.st.vol {
+            None | Some((_, true)) => "#vol_mute",
+            Some((v, _)) if v < 0.34 => "#vol_low",
+            Some((v, _)) if v < 0.67 => "#vol_mid",
+            _ => "#vol_high",
+        };
+        let p_logo = self.builtin_tpl("#logo", fg_now);
+        let p_apps = self.builtin("#apps");
+        let p_ctrl = self.builtin_tpl("#control", fg_now);
+        let p_bell = self.builtin_tpl("#bell", fg_now);
+        let p_net = self.builtin_tpl(net_slot, fg_now);
+        let p_vol = self.builtin_tpl(vol_slot, fg_now);
+        let p_more = self.builtin_tpl("#more", fg_now);
         let tk = tray::TASKS.lock().unwrap().clone();
         let mut eq = None;
         let away = self.away();
@@ -326,7 +363,7 @@ impl App {
                     if b.hover.as_ref() == Some(&p.hit) { g.fill(R::new(r.x, y + 3.0, r.w, bh - 6.0), 5.0f32.max(rad - 3.0), g.hover()); }
                     match &p.d {
                         D::Gap | D::Line => { x += p.w; continue; }
-                        D::Logo => match &pics[0] { Some(b) => { let n = bh.min(22.0) - 2.0; g.image(b, R::new(x + 18.0 - n / 2.0, mid - n / 2.0, n, n), 1.0) } None => logo(g, c.logo, x + 18.0, mid, fg, 1.0) },
+                        D::Logo => match &p_logo { Some(b) => { let n = bh.min(22.0) - 2.0; g.image(b, R::new(x + 18.0 - n / 2.0, mid - n / 2.0, n, n), 1.0) } None => logo(g, c.logo, x + 18.0, mid, fg, 1.0) },
                         D::User => {
                             let (name, pic) = crate::user::get();
                             let mut x = x + 7.0;
@@ -343,7 +380,7 @@ impl App {
                         }
                         D::Start => {
                             let n = (bh - 16.0).clamp(16.0, 30.0);
-                            match &pics[1] { Some(b) => g.image(b, R::new(x + (p.w - n) / 2.0, mid - n / 2.0, n, n), 1.0), None => logo(g, c.logo, x + p.w / 2.0, mid, g.accent, n / 15.0) }
+                            match &p_apps { Some(b) => g.image(b, R::new(x + (p.w - n) / 2.0, mid - n / 2.0, n, n), 1.0), None => logo(g, c.logo, x + p.w / 2.0, mid, g.accent, n / 15.0) }
                         }
                         D::Clock(a, d) => for (i, s) in [a, d].into_iter().enumerate() { g.text(s, R::new(x, mid - 17.0 + i as f32 * 17.0, p.w - 11.0, 17.0), f - 1.0, false, Al::R, fg); },
                         D::Task(i) => {
@@ -380,15 +417,22 @@ impl App {
                             if let Some(t) = tk.get(hw).filter(|t| t.state != 0) { gauge(g, q, t); }
                             else if on { mark(g, &c, if c.dot_style == 0 { 3 } else { c.dot_style }, (x + p.w / 2.0, y + bh - 3.4), p.w - 14.0, true, false, true); }
                         }
-                        D::Text(s, bold, Al::C) => g.text(s, r, f - 1.0, *bold, Al::C, fg),
+                        D::Text(s, bold, Al::C) => if p.hit == Hit::Ime && c.mac_icons { crate::mac_icons::ime_badge(g, s, r, f - 1.5, fg) } else { g.text(s, r, f - 1.0, *bold, Al::C, fg) },
                         D::Text(s, bold, _) => g.text(s, R::new(x + 10.0, y, p.w - 19.0, bh), f, *bold, Al::L, fg),
-                        D::Glyph(k) => {
-                            if p.hit == Hit::More && drag.is_some_and(|d| d.drop == TrayDrop::Collapse || d.over_more) {
+                        D::More => {
+                            if drag.is_some_and(|d| d.drop == TrayDrop::Collapse || d.over_more) {
                                 let q = R::new(r.x + 1.0, y + 3.0, r.w - 2.0, bh - 6.0);
                                 g.fill(q, 6.0, C { a: 0.22, ..g.accent });
                                 g.stroke(q.inset(0.5), 6.0, g.accent, 1.2);
                             }
-                            g.glyph(*k, r, 10.0, fg);
+                            if let Some(bm) = &p_more {
+                                let n = (c.bar_icon - 1.0).max(12.0);
+                                g.image(bm, R::new(x + (p.w - n) / 2.0, mid - n / 2.0, n, n), 1.0);
+                            } else if c.mac_icons {
+                                crate::mac_icons::more(g, r, fg);
+                            } else {
+                                g.glyph(0xE70D, r, 10.0, fg);
+                            }
                         }
                         D::Desks => for i in 0..st.desks.0.min(9) {
                             let on = i == st.desks.1;
@@ -398,7 +442,11 @@ impl App {
                             let ic = &mut tray[*i];
                             let n = c.bar_icon + 1.0;
                             let op = if drag.is_some_and(|d| (d.hwnd, d.uid) == (ic.hwnd, ic.uid)) { 0.35 } else { 1.0 };
-                            if let Some(Some(bm)) = b.tray.borrow().get(&ic.rev) { g.image(bm, R::new(x + (p.w - n) / 2.0, mid - n / 2.0, n, n), op); }
+                            let ir = R::new(x + (p.w - n) / 2.0, mid - n / 2.0, n, n);
+                            if c.tray_mono {
+                                if let Some(Some(bm)) = b.tray_mono.borrow().get(&(ic.rev, fg_key)) { g.image(bm, ir, op); }
+                                else if let Some(Some(bm)) = b.tray.borrow().get(&ic.rev) { g.image(bm, ir, op); }
+                            } else if let Some(Some(bm)) = b.tray.borrow().get(&ic.rev) { g.image(bm, ir, op); }
                             let (l, t) = (self.screen.left, b.surf.y);
                             ic.rect = RECT { left: l + (x * s) as i32, top: t + (y * s) as i32, right: l + ((x + p.w) * s) as i32, bottom: t + (h * s) as i32 };
                         }
@@ -406,12 +454,25 @@ impl App {
                             let l = &plugins[*i].bar;
                             let col = l.color.map(|k| rgba(k, 1.0)).unwrap_or(fg);
                             let mut x = x + 7.0;
-                            if l.icon != 0 { g.glyph(l.icon, R::new(x, y, c.bar_icon, bh), c.bar_icon - 1.0, col); x += c.bar_icon + 5.0; }
+                            if !l.mac_icon.is_empty() {
+                                if !crate::mac_icons::draw_named(g, &l.mac_icon, R::new(x, mid - c.bar_icon / 2.0, c.bar_icon, c.bar_icon), col) && l.icon != 0 {
+                                    g.glyph(l.icon, R::new(x, y, c.bar_icon, bh), c.bar_icon - 1.0, col);
+                                }
+                                x += c.bar_icon + 5.0;
+                            } else if l.icon != 0 {
+                                g.glyph(l.icon, R::new(x, y, c.bar_icon, bh), c.bar_icon - 1.0, col);
+                                x += c.bar_icon + 5.0;
+                            }
                             g.text(&l.text, R::new(x, y, r.x + p.w - 6.0 - x - if plugins[*i].anim && !away { 24.0 } else { 0.0 }, bh), f, false, Al::L, col);
                             if plugins[*i].anim && !away && eq.is_none() { eq = Some(R::new(r.x + p.w - 26.0, y, 20.0, bh)); }
                         }
                         D::Bell(n) => {
-                            match &pics[3] { Some(b) => g.image(b, R::new(x + (p.w - c.bar_icon) / 2.0, mid - c.bar_icon / 2.0, c.bar_icon, c.bar_icon), if c.dnd { 0.45 } else { 1.0 }), None => g.glyph(if c.dnd { 0xE7ED } else { 0xEA8F }, r, c.bar_icon, fg) }
+                            let ir = R::new(x + (p.w - c.bar_icon) / 2.0, mid - c.bar_icon / 2.0, c.bar_icon, c.bar_icon);
+                            match &p_bell {
+                                Some(b) => g.image(b, ir, if c.dnd { 0.45 } else { 1.0 }),
+                                None if c.mac_icons => crate::mac_icons::bell(g, ir, c.dnd, fg),
+                                None => g.glyph(if c.dnd { 0xE7ED } else { 0xEA8F }, r, c.bar_icon, fg),
+                            }
                             if *n > 0 && !c.dnd { g.circle(x + p.w / 2.0 + c.bar_icon * 0.32, mid - c.bar_icon * 0.30, 3.2, rgba(0xFF3B30, 1.0)); }
                         }
                         D::Status => {
@@ -423,13 +484,35 @@ impl App {
                                     g.text(&t, R::new(k + 4.0, y, w + 1.0, bh), f - 1.0, false, Al::L, fg);
                                     k += w + 6.0;
                                 }
-                                battery(g, k + 6.0, mid, p, ac);
+                                if c.mac_icons { crate::mac_icons::battery(g, k + 6.0, mid, p, ac); } else { battery(g, k + 6.0, mid, p, ac); }
                                 k += 40.0;
                             }
-                            for (on, gl) in [(c.st_net, wifi_glyph(st.net)), (c.st_volume, vol_glyph(st.vol)), (c.st_control, 0xE9E9)] {
-                                if !on { continue; }
-                                if let (0xE9E9, Some(b)) = (gl, &pics[2]) { g.image(b, R::new(k + 5.5, mid - c.bar_icon / 2.0, c.bar_icon, c.bar_icon), 1.0); } else { g.glyph(gl, R::new(k, y, c.bar_icon + 11.0, bh), c.bar_icon, fg); }
-                                k += c.bar_icon + 11.0;
+                            let slot_w = c.bar_icon + 11.0;
+                            if c.st_net {
+                                let ir = R::new(k + 5.5, mid - c.bar_icon / 2.0, c.bar_icon, c.bar_icon);
+                                match &p_net {
+                                    Some(b) => g.image(b, ir, 1.0),
+                                    None if c.mac_icons => crate::mac_icons::wifi(g, ir, st.net, fg),
+                                    None => g.glyph(wifi_glyph(st.net), R::new(k, y, slot_w, bh), c.bar_icon, fg),
+                                }
+                                k += slot_w;
+                            }
+                            if c.st_volume {
+                                let ir = R::new(k + 5.5, mid - c.bar_icon / 2.0, c.bar_icon, c.bar_icon);
+                                match &p_vol {
+                                    Some(b) => g.image(b, ir, 1.0),
+                                    None if c.mac_icons => crate::mac_icons::volume(g, ir, st.vol, fg),
+                                    None => g.glyph(vol_glyph(st.vol), R::new(k, y, slot_w, bh), c.bar_icon, fg),
+                                }
+                                k += slot_w;
+                            }
+                            if c.st_control {
+                                let ir = R::new(k + 5.5, mid - c.bar_icon / 2.0, c.bar_icon, c.bar_icon);
+                                match &p_ctrl {
+                                    Some(b) => g.image(b, ir, 1.0),
+                                    None if c.mac_icons => crate::mac_icons::control(g, ir, fg),
+                                    None => g.glyph(0xE9E9, R::new(k, y, slot_w, bh), c.bar_icon, fg),
+                                }
                             }
                         }
                     }
@@ -559,7 +642,30 @@ impl App {
             return match btn { 1 => { let m = self.dock_menu(i); self.open(Kind::Menu(m), At::Mid(r.x + r.w / 2.0)) } 2 => self.dock_middle(i), _ => self.dock_click(i) };
         }
         if btn == 1 && h == Hit::Start { let m = self.system_menu(); return self.toggle(Kind::Menu(m), At::Below(r.x)); }
-        if btn == 1 && h == Hit::Clock { return self.open_notes(); }
+        if h == Hit::Clock {
+            if let Some((pi, _)) = self.plugins.list.iter().enumerate().find(|(_, p)| p.on && p.place == plugin::Place::Clock) {
+                if btn == 1 {
+                    let m = self.plugin_menu(pi);
+                    return self.toggle(Kind::Menu(m), At::BelowRight(r.x + r.w));
+                }
+                let click = self.plugins.list[pi].click.clone();
+                if !click.is_empty() {
+                    let s = self.scale;
+                    let sr = RECT {
+                        left: self.screen.left + (r.x * s) as i32,
+                        top: self.bar.surf.y,
+                        right: self.screen.left + ((r.x + r.w) * s) as i32,
+                        bottom: self.bar.surf.y + self.bar.surf.h,
+                    };
+                    if !self.trigger_custom_action(&click, Some(sr)) {
+                        self.close_pop();
+                        tasks::launch(click.strip_prefix("open:").unwrap_or(&click).trim(), "");
+                    }
+                    return;
+                }
+            }
+            if btn == 1 { return self.open_notes(); }
+        }
         if btn == 1 && h == Hit::More {
             let mut m = vec![mi("允许拖动托盘图标", Act::Toggle("tray_drag")).check(self.cfg.tray_drag)];
             if !self.cfg.trays.is_empty() || !self.cfg.tray_order.is_empty() { m.push(mi("恢复默认排列", Act::TrayAuto)); }
@@ -586,6 +692,20 @@ impl App {
             Hit::Control => self.open_control(At::BelowRight(r.x + r.w)),
             Hit::Clock => self.toggle(Kind::Clock, At::BelowRight(r.x + r.w)),
             Hit::Bell => self.open_notes(),
+            Hit::Plug(i) if btn != 1 && self.plugins.list.get(i).is_some_and(|p| !p.click.is_empty()) => {
+                let click = self.plugins.list[i].click.clone();
+                let s = self.scale;
+                let sr = RECT {
+                    left: self.screen.left + (r.x * s) as i32,
+                    top: self.bar.surf.y,
+                    right: self.screen.left + ((r.x + r.w) * s) as i32,
+                    bottom: self.bar.surf.y + self.bar.surf.h,
+                };
+                if !self.trigger_custom_action(&click, Some(sr)) {
+                    self.close_pop();
+                    tasks::launch(click.strip_prefix("open:").unwrap_or(&click).trim(), "");
+                }
+            }
             Hit::Plug(i) if btn != 1 && self.plugins.list.get(i).is_some_and(|p| p.panel == "monitor") => self.open_monitor(At::BelowRight(r.x + r.w)),
             Hit::Plug(i) if btn != 1 && self.plugins.list.get(i).is_some_and(|p| p.panel == "custom") => { let id = self.plugins.list[i].id.clone(); self.open_panel(&id, At::Mid(r.x + r.w / 2.0)) }
             Hit::Plug(i) => { let m = self.plugin_menu(i); self.toggle(Kind::Menu(m), At::Below(r.x)) }
@@ -597,6 +717,7 @@ impl App {
     pub fn start_at(&self) -> At {
         let w = (self.screen.right - self.screen.left) as f32 / self.scale;
         let r = self.bar.rect(&Hit::Start);
+        if r.w <= 0.0 { return At::Mid(w / 2.0); }
         if r.x < w * 0.22 { At::Below(r.x.max(8.0)) } else { At::Mid(w / 2.0) }
     }
 
@@ -939,6 +1060,7 @@ pub fn logo(g: &Gfx, kind: u8, cx: f32, cy: f32, c: C, k: f32) {
         3 => return g.glyph(0xE735, R::new(cx - 10.0 * k, cy - 10.0 * k, 20.0 * k, 20.0 * k), 15.0 * k, c),
         4 => { for i in 0..9 { g.circle(cx + ((i % 3) as f32 - 1.0) * 5.4 * k, cy + ((i / 3) as f32 - 1.0) * 5.4 * k, 1.7 * k, c); } return; }
         5 => { g.stroke(R::new(cx - 6.6 * k, cy - 6.6 * k, 13.2 * k, 13.2 * k), 6.6 * k, c, 1.7 * k); return; }
+        6 => return crate::mac_icons::apple(g, cx, cy, 15.0 * k, c),
         _ => {}
     }
     for (i, j) in [(-1.0, -1.0), (0.0, -1.0), (-1.0, 0.0), (0.0, 0.0)] {

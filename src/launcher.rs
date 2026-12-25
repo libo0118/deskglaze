@@ -398,8 +398,10 @@ impl App {
         let (mx, my) = p.mouse;
         let f = if big { 18.0 } else { 13.0 };
         if !big {
-            g.fill(s, g.soft(11.0), g.track());
-            g.stroke(s.inset(0.5), g.soft(11.0), g.accent, 1.2);
+            let rad = g.soft(11.0).min(s.h / 2.0);
+            g.fill(s, rad, g.track());
+            let rim = if g.now_style_is_liquid() { C { a: 0.42, ..g.accent } } else { g.accent };
+            g.stroke(s.inset(0.5), rad, rim, 1.1);
         }
         g.glyph(0xE721, R::new(s.x + 6.0, s.y, f * 2.0, s.h), f, g.fg2());
         hits.push((s, Act::AppsFocus));

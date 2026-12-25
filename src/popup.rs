@@ -206,6 +206,17 @@ impl App {
                     else if it.exe.is_empty() && !it.target.starts_with("shell:") { (it.target.clone(), String::new()) }
                     else { (it.exe.clone(), if it.aumid.is_empty() { it.target.strip_prefix("shell:AppsFolder\\").unwrap_or("").into() } else { it.aumid.clone() }) };
                 let (rec, tk) = jump::lists(&exe, &id);
+                let trays = if !exe.is_empty() { crate::tray::find_all_for_app(&exe) } else { vec![] };
+                if it.wins.is_empty() && !trays.is_empty() {
+                    if trays.len() == 1 {
+                        v.push(mi("显示主窗口", Act::Tray(trays[0].0, trays[0].1)));
+                    } else {
+                        for (hw, uid, lbl) in &trays {
+                            v.push(mi(&shorten(&format!("显示 {lbl}"), 38), Act::Tray(*hw, *uid)));
+                        }
+                    }
+                    v.push(sep());
+                }
                 let mut push = |t: &str, js: Vec<Jump>| if !js.is_empty() {
                     v.push(head(t));
                     v.extend(js.into_iter().map(|j| mi(&shorten(&j.title, 38), Act::Launch(j.target, j.args))));
@@ -213,7 +224,7 @@ impl App {
                 };
                 push("最近使用", rec);
                 push("任务", tk);
-                v.push(mi(if it.wins.is_empty() { "打开" } else { "新建窗口" }, l(&it.target)));
+                v.push(mi(if it.wins.is_empty() && trays.is_empty() { "打开" } else { "新建窗口" }, l(&it.target)));
                 v.push(if it.pinned { mi("从 Dock 移除", Act::Unpin(it.key.clone())) } else { mi("在 Dock 中保留", Act::Pin(it.key.clone())) });
                 v.push(mi("更换图标…", Act::PickIcon(it.key.clone())));
                 if !it.icon.is_empty() { v.push(mi("恢复默认图标", Act::ClearIcon(it.key.clone()))); }
@@ -453,6 +464,7 @@ impl App {
         match k {
             Kind::Apps if self.cfg.apps_view == 2 => 0.0,
             Kind::Apps if self.cfg.apps_radius > 0.0 => self.cfg.apps_radius,
+            Kind::Apps if soft => 28.0,
             Kind::Settings => if soft { 18.0 } else { 11.0 },
             Kind::Menu(_) if own > 0.0 => own.min(14.0),
             _ if own > 0.0 => own,
@@ -751,7 +763,11 @@ impl App {
                     if at { g.circle(r.x + 26.0, r.y + 26.0, 18.5, g.hover()); }
                     if more.is_some() { g.glyph(0xE76C, R::new(r.x + r.w - 18.0, r.y, 12.0, r.h), 8.0, g.fg2()); }
                     g.circle(r.x + 26.0, r.y + 26.0, 15.0, if on { g.accent } else { g.hover() });
-                    g.glyph(ic, R::new(r.x + 11.0, r.y + 11.0, 30.0, 30.0), 14.0, if on { rgba(0xFFFFFF, 1.0) } else { g.fg() });
+                    let ic_c = if on { rgba(0xFFFFFF, 1.0) } else { g.fg() };
+                    let ir = R::new(r.x + 18.0, r.y + 18.0, 16.0, 16.0);
+                    if !(self.cfg.mac_icons && crate::mac_icons::draw_ctl(g, id, ir, ic_c)) {
+                        g.glyph(ic, R::new(r.x + 11.0, r.y + 11.0, 30.0, 30.0), 14.0, ic_c);
+                    }
                     g.text(name, R::new(r.x + 49.0, r.y + 8.0, r.w - 54.0, 18.0), 12.5, true, Al::L, g.fg());
                     g.text(&s, R::new(r.x + 49.0, r.y + 26.0, r.w - 54.0, 16.0), 11.0, false, Al::L, g.fg2());
                     match more { Some(m) => { hits.push((r, m)); hits.push((dot, a)); } None => hits.push((r, a)) }
@@ -768,7 +784,10 @@ impl App {
                     };
                     g.fill(b, g.soft(13.0), g.card());
                     if b.has(mx, my) { g.fill(b, g.soft(13.0), g.hover()); }
-                    g.glyph(ic, R::new(b.x, b.y + 5.0, bw, 26.0), 16.0, g.fg());
+                    let ir = R::new(b.x + (bw - 18.0) / 2.0, b.y + 9.0, 18.0, 18.0);
+                    if !(self.cfg.mac_icons && crate::mac_icons::draw_ctl(g, id, ir, g.fg())) {
+                        g.glyph(ic, R::new(b.x, b.y + 5.0, bw, 26.0), 16.0, g.fg());
+                    }
                     g.text(name, R::new(b.x, b.y + 31.0, bw, 16.0), 10.5, false, Al::C, g.fg2());
                     hits.push((b, a));
                 }
@@ -807,7 +826,7 @@ impl App {
                 let Some(b) = inf.bright else { return 0.0 };
                 g.fill(R { h: 62.0, ..r }, g.soft(14.0), g.card());
                 g.text("显示器", R::new(r.x + 14.0, y + 6.0, 200.0, 18.0), 12.0, true, Al::L, g.fg());
-                slider(g, hits, r.x + 12.0, y + 28.0, cw - 24.0, b, 0xE706, Act::Bright);
+                if self.cfg.mac_icons { crate::mac_icons::draw_ctl(g, "bright", R::new(r.x + 14.0, y + 32.0, 18.0, 18.0), g.fg()); slider(g, hits, r.x + 40.0, y + 28.0, cw - 52.0, b, 0, Act::Bright); } else { slider(g, hits, r.x + 12.0, y + 28.0, cw - 24.0, b, 0xE706, Act::Bright); }
                 70.0
             }
             "battery" => self.battery_card(g, r),
@@ -837,7 +856,7 @@ impl App {
                 let mr = R::new(r.x + cw - 60.0, y + 5.0, 48.0, 19.0);
                 g.text(if m { "取消静音" } else { "静音" }, mr, 11.0, false, Al::R, g.accent);
                 hits.push((mr, Act::Mute));
-                slider(g, hits, r.x + 12.0, y + 28.0, cw - 24.0, v, vol_glyph(self.st.vol), Act::Vol);
+                if self.cfg.mac_icons { crate::mac_icons::volume(g, R::new(r.x + 14.0, y + 32.0, 18.0, 18.0), self.st.vol, g.fg()); slider(g, hits, r.x + 40.0, y + 28.0, cw - 52.0, v, 0, Act::Vol); } else { slider(g, hits, r.x + 12.0, y + 28.0, cw - 24.0, v, vol_glyph(self.st.vol), Act::Vol); }
                 if extra > 0.0 {
                     for (k, (id, n, on)) in outs.iter().take(6).enumerate() {
                         let q = R::new(r.x + 8.0, y + 60.0 + k as f32 * 26.0, cw - 16.0, 25.0);
@@ -1180,7 +1199,7 @@ impl App {
         // 设置是独立窗口，执行其他操作时不关闭
         if !matches!(self.pop, Some(Popup { kind: Kind::Settings, .. })) { self.close_pop(); }
         match a {
-            Act::Launch(t, x) => { self.leave = self.sub.is_some(); tasks::launch(&t, &x) }
+            Act::Launch(t, x) => { self.leave = self.sub.is_some(); if !self.trigger_custom_action(&t, None) { tasks::launch(&t, &x); } }
             Act::App(t) => { self.leave = self.sub.is_some(); crate::launcher::record(&t); tasks::launch(&t, "") }
             Act::NoteDel(i) => notify::send(notify::Cmd::Remove(i)),
             Act::NoteDelMany(v) => notify::send(notify::Cmd::RemoveMany(v)),

@@ -96,6 +96,42 @@ pub fn set_rects(v: &[Icon]) {
         if let Some(n) = v.iter().find(|n| (n.hwnd, n.uid, n.guid) == (i.hwnd, i.uid, i.guid)) { i.rect = n.rect; }
     }
 }
+/// 按程序名（如 agentspeed.exe）查找托盘图标，可选临时覆盖其屏幕坐标以引导原生弹窗贴近插件
+pub fn find_by_exe(exe: &str, rect: Option<RECT>) -> Option<(isize, u32)> {
+    let mut l = ICONS.lock().unwrap();
+    let i = l.iter_mut().find(|i| i.key().eq_ignore_ascii_case(exe))?;
+    if let Some(r) = rect { i.rect = r; }
+    Some((i.hwnd, i.uid))
+}
+/// 查找某个应用在托盘中的全部可见驻留图标（支持微信/飞书多开），按 seat.n 排序返回 (hwnd, uid, label)
+pub fn find_all_for_app(exe_or_target: &str) -> Vec<(isize, u32, String)> {
+    let base = exe_or_target.rsplit(['\\', '/']).next().unwrap_or("").trim();
+    if exe_or_target.trim().is_empty() && base.is_empty() { return vec![]; }
+    let l = ICONS.lock().unwrap();
+    let mut hits: Vec<&Icon> = l.iter().filter(|i| {
+        !i.hidden && (
+            (!i.exe.is_empty() && i.exe.eq_ignore_ascii_case(exe_or_target))
+            || (!base.is_empty() && i.key().eq_ignore_ascii_case(base))
+        )
+    }).collect();
+    hits.sort_by_key(|i| (i.seat.n, i.seat.start));
+    let multi = hits.len() > 1;
+    hits.into_iter().map(|i| {
+        let lbl = if multi { format!("{}（{}）", i.name(), i.seat.n.max(1)) } else { i.name() };
+        (i.hwnd, i.uid, lbl)
+    }).collect()
+}
+pub fn has_for_app(exe_or_target: &str) -> bool {
+    let base = exe_or_target.rsplit(['\\', '/']).next().unwrap_or("").trim();
+    if exe_or_target.trim().is_empty() && base.is_empty() { return false; }
+    let l = ICONS.lock().unwrap();
+    l.iter().any(|i| {
+        !i.hidden && (
+            (!i.exe.is_empty() && i.exe.eq_ignore_ascii_case(exe_or_target))
+            || (!base.is_empty() && i.key().eq_ignore_ascii_case(base))
+        )
+    })
+}
 
 /// Explorer 没有回应时暂停转发。所有应用的托盘调用都排队经过这里，逐条等它超时会让整个桌面卡住
 struct Gate { until: Option<Instant>, missed: bool }

@@ -48,6 +48,7 @@ impl Preset {
         (o.icon_look, o.bar_pill) = (self.look, self.pill);
         if o.palette != self.pal { o.set_pal(self.pal); }
         ((o.bar_style, o.bar_alpha), o.bar_gap, o.bar_radius, o.bar_w) = (self.bar, 0.0, 0.0, 100.0);
+        if self.name == "液态玻璃" || self.name == "清透玻璃" { o.mac_icons = true; o.logo = 6; }
     }
     fn on(&self, o: &Opts) -> bool { let mut n = *o; self.put(&mut n); n == *o }
 }
@@ -438,19 +439,62 @@ impl App {
 
     fn tab_icons(&self, r: &mut Rows) {
         let g = r.g;
+        r.head("风格与行为");
+        r.flip("使用 macOS 27 顶栏与系统图标", "mac_icons");
+        r.flip("对自定义图片也套圆角方块", "tile_custom");
         r.head("内置图标");
         let bin = |t: &str| self.icons.get(t, t, 0, 96);
-        for (k, name) in [("#prefs", "DeskGlaze 设置"), ("#apps", "应用程序按钮、开始按钮"), ("#logo", "顶栏左上角标志"), ("#control", "控制中心"), ("#bell", "通知铃铛"), ("#bin", "回收站（空）"), ("#bin1", "回收站（有内容）")] {
+        let mac = self.cfg.mac_icons;
+        let slots = [
+            ("#prefs", "DeskGlaze 设置"),
+            ("#apps", "应用程序按钮、开始按钮"),
+            ("#bin", "回收站（空）"),
+            ("#bin1", "回收站（有内容）"),
+            ("#logo", "顶栏左上角标志"),
+            ("#control", "顶栏控制中心"),
+            ("#bell", "顶栏通知铃铛"),
+            ("#wifi", "顶栏 Wi-Fi"),
+            ("#wifi_off", "顶栏无网络"),
+            ("#wired", "顶栏有线网络"),
+            ("#vol_high", "顶栏音量（高）"),
+            ("#vol_mid", "顶栏音量（中）"),
+            ("#vol_low", "顶栏音量（低）"),
+            ("#vol_mute", "顶栏音量（静音）"),
+            ("#more", "顶栏托盘折叠箭头"),
+        ];
+        for (k, name) in slots {
             let set = self.cfg.image(k).is_some();
             let y = r.y;
+            let bar_tpl = matches!(k, "#logo" | "#control" | "#bell" | "#wifi" | "#wifi_off" | "#wired" | "#vol_high" | "#vol_mid" | "#vol_low" | "#vol_mute" | "#more");
             r.icon(name, k, set, |g, q| {
-                if let Some(b) = self.builtin(k) { return g.image(&b, q, 1.0); }
+                let bm = if bar_tpl { self.builtin_tpl(k, g.fg()) } else { self.builtin(k) };
+                if let Some(b) = bm { return g.image(&b, q, 1.0); }
+                let fg = g.fg();
+                let ir = q.inset(6.0);
                 match k {
                     "#prefs" => crate::dock::prefs_icon(g, q),
                     "#apps" => crate::dock::apps_icon(g, q),
-                    "#logo" => crate::bar::logo(g, self.cfg.logo, q.x + q.w / 2.0, q.y + q.h / 2.0, g.fg(), 1.3),
-                    "#control" => g.glyph(0xE9E9, q, 18.0, g.fg()),
-                    "#bell" => g.glyph(0xEA8F, q, 18.0, g.fg()),
+                    "#logo" => crate::bar::logo(g, self.cfg.logo, q.x + q.w / 2.0, q.y + q.h / 2.0, fg, 1.3),
+                    "#control" if mac => crate::mac_icons::control(g, ir, fg),
+                    "#control" => g.glyph(0xE9E9, q, 18.0, fg),
+                    "#bell" if mac => crate::mac_icons::bell(g, ir, false, fg),
+                    "#bell" => g.glyph(0xEA8F, q, 18.0, fg),
+                    "#wifi" if mac => crate::mac_icons::wifi(g, ir, crate::sys::Net::Wifi, fg),
+                    "#wifi" => g.glyph(crate::bar::wifi_glyph(crate::sys::Net::Wifi), q, 18.0, fg),
+                    "#wifi_off" if mac => crate::mac_icons::wifi(g, ir, crate::sys::Net::Off, fg),
+                    "#wifi_off" => g.glyph(crate::bar::wifi_glyph(crate::sys::Net::Off), q, 18.0, fg),
+                    "#wired" if mac => crate::mac_icons::wifi(g, ir, crate::sys::Net::Wired, fg),
+                    "#wired" => g.glyph(crate::bar::wifi_glyph(crate::sys::Net::Wired), q, 18.0, fg),
+                    "#vol_high" if mac => crate::mac_icons::volume(g, ir, Some((1.0, false)), fg),
+                    "#vol_high" => g.glyph(crate::bar::vol_glyph(Some((1.0, false))), q, 18.0, fg),
+                    "#vol_mid" if mac => crate::mac_icons::volume(g, ir, Some((0.5, false)), fg),
+                    "#vol_mid" => g.glyph(crate::bar::vol_glyph(Some((0.5, false))), q, 18.0, fg),
+                    "#vol_low" if mac => crate::mac_icons::volume(g, ir, Some((0.2, false)), fg),
+                    "#vol_low" => g.glyph(crate::bar::vol_glyph(Some((0.2, false))), q, 18.0, fg),
+                    "#vol_mute" if mac => crate::mac_icons::volume(g, ir, Some((0.0, true)), fg),
+                    "#vol_mute" => g.glyph(crate::bar::vol_glyph(Some((0.0, true))), q, 18.0, fg),
+                    "#more" if mac => crate::mac_icons::more(g, ir, fg),
+                    "#more" => g.glyph(0xE70D, q, 14.0, fg),
                     _ => if let Some(b) = bin(if k == "#bin" { "bin:0" } else { "bin:1" }) { g.image(&b, q, 1.0) },
                 }
             });
@@ -620,13 +664,14 @@ impl App {
         r.note("想把顶栏分成几块胶囊，见「风格 → 边缘」");
         r.note("想要别的格式：在配置文件里改 clock=，例如 yyyy/MM/dd ddd HH:mm");
         r.head("图标");
-        r.pick("左上角标志", "logo", &["四格", "圆环", "横线", "星星", "九点", "圆圈"]);
+        r.pick("左上角标志", "logo", &["四格", "圆环", "横线", "星星", "九点", "圆圈", "苹果"]);
         r.flip("电池", "st_battery");
         if self.cfg.st_battery { r.flip("在电池旁显示电量百分比", "st_percent"); }
         r.flip("网络", "st_net");
         r.flip("音量", "st_volume");
         r.flip("控制中心", "st_control");
         r.head("托盘图标");
+        r.flip("托盘图标单色化（macOS 风格）", "tray_mono");
         r.switch("允许拖动托盘图标", "按住拖动可排序，或在顶栏与「更多」之间拖入拖出", self.cfg.tray_drag, Act::Toggle("tray_drag"));
         let ic = tray::snap(|_| true);
         let (show, rest) = self.cfg.tray_split(&ic);
