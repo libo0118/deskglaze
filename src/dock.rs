@@ -26,6 +26,8 @@ pub struct Drag { pub key: String, start: (f32, f32), pos: (f32, f32), on: bool 
 pub struct Dock {
     pub surf: Surface,
     pub sensor: Surface,
+    pub desk_l: Surface,
+    pub desk_r: Surface,
     pub items: Vec<Item>,
     /// 运行中但按设置不显示的应用（顶栏仍要用到名称）
     pub others: Vec<Item>,
@@ -66,10 +68,11 @@ impl Dock {
             for m in [WM_DROPFILES, 0x49] { let _ = ChangeWindowMessageFilterEx(surf.hwnd, m, MSGFLT_ALLOW, None); }
         }
         Ok(Dock {
-            surf, sensor: Surface::bare(SURF_CLASS, false, scale)?, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
+            surf, sensor: Surface::bare(SURF_CLASS, false, scale)?, desk_l: Surface::bare(SURF_CLASS, false, scale)?, desk_r: Surface::bare(SURF_CLASS, false, scale)?, items: vec![], others: vec![], mouse: None, last_x: 0.0, amp: 0.0, hide: 0.0, dirty: true,
             bounce: HashMap::new(), drag: None, rects: vec![], plate: R::default(), last: Instant::now(), bin_full: false, icon: 48.0, gap: 6.0, armed: false, cover: None, wheel: Instant::now(), blocked: false, pos: 0,
         })
     }
+    pub fn hide_desk(&self) { for s in [&self.desk_l, &self.desk_r] { if s.shown.get() { s.show(false); } } }
     fn plate_h(c: &Opts) -> f32 { c.icon + PAD + FOOT + c.dock_h }
     /// 需要向系统申请保留的高度
     pub fn reserve(&self, c: &Opts) -> f32 { Self::plate_h(c) + c.margin + c.margin.min(6.0) }
@@ -282,7 +285,7 @@ impl App {
         self.dock.dirty = false;
         if self.full { return; }
         if !self.cfg.dock_on() {
-            for s in [&self.dock.surf, &self.dock.sensor] { if s.shown.get() { s.show(false); } }
+            for s in [&self.dock.surf, &self.dock.sensor, &self.dock.desk_l, &self.dock.desk_r] { if s.shown.get() { s.show(false); } }
             return;
         }
         let mut c = self.cfg.o;
@@ -431,6 +434,56 @@ impl App {
                 g.text(&t, R::new(b.x + 11.0, b.y, tw + 1.0, b.h), 13.0, false, Al::L, g.fg());
             }
         });
+        self.sync_dock_desk();
+    }
+
+    /// 同步 Dock 两侧透明点击热区（单击切换显示桌面/返回，右键打开 Dock 菜单）
+    pub fn sync_dock_desk(&mut self) {
+        let c = &self.cfg;
+        if self.full || !c.dock_on() || c.autohide || !c.dock_desk || self.dock.plate.w <= 0.0 {
+            self.dock.hide_desk();
+            return;
+        }
+        if self.dock.moving(c) { return; }
+        let (s, q) = (self.scale, self.screen);
+        let rects = match c.dock_pos {
+            0 => {
+                let low = q.bottom - (c.bar_bot() * s).round() as i32;
+                let band_h = (self.dock.reserve(c) * s).round() as i32;
+                let band_y = low - band_h;
+                let dl = self.dock.surf.x + (self.dock.plate.x * s).floor() as i32;
+                let dr = self.dock.surf.x + ((self.dock.plate.x + self.dock.plate.w) * s).ceil() as i32;
+                [
+                    (q.left, band_y, (dl - 6 - q.left).max(0), band_h),
+                    (dr + 6, band_y, (q.right - (dr + 6)).max(0), band_h),
+                ]
+            }
+            p => {
+                let band_w = (self.dock.reserve(c) * s).round() as i32;
+                let band_x = if p == 1 { q.left } else { q.right - band_w };
+                let top_b = q.top + (c.bar_top() * s).round() as i32;
+                let bot_b = q.bottom - (c.bar_bot() * s).round() as i32;
+                let dt = self.dock.surf.y + (self.dock.plate.x * s).floor() as i32;
+                let db = self.dock.surf.y + ((self.dock.plate.x + self.dock.plate.w) * s).ceil() as i32;
+                [
+                    (band_x, top_b, band_w, (dt - 6 - top_b).max(0)),
+                    (band_x, db + 6, band_w, (bot_b - (db + 6)).max(0)),
+                ]
+            }
+        };
+        let mut raised = false;
+        for (surf, (x, y, w, h)) in [(&mut self.dock.desk_l, rects[0]), (&mut self.dock.desk_r, rects[1])] {
+            if w > 4 && h > 4 {
+                if (surf.x, surf.y, surf.w, surf.h) != (x, y, w, h) || !surf.shown.get() {
+                    surf.place(x, y, w, h);
+                    surf.draw(&self.g, |g| g.fill(R::new(0.0, 0.0, 9999.0, 9999.0), 0.0, rgba(0, 0.006)));
+                    raised = true;
+                }
+            } else if surf.shown.get() {
+                surf.show(false);
+            }
+        }
+        if raised { self.dock.surf.raise(); }
     }
 
     // ---------- 交互 ----------

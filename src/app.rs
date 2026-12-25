@@ -880,6 +880,7 @@ impl App {
             if full { a.close_pop(); }
             a.bar.surf.show(!full && a.cfg.bar_on() && !a.bar.tucked);
             a.dock.surf.show(!full && a.cfg.dock_on());
+            if full { a.dock.hide_desk(); }
             if !full { a.draw_bar(); a.dock.dirty = true; }
         });
         if !any { return; }
@@ -1178,6 +1179,8 @@ impl App {
                 self.bar.surf = b.surf;
                 self.dock.surf = d.surf;
                 self.dock.sensor = d.sensor;
+                self.dock.desk_l = d.desk_l;
+                self.dock.desk_r = d.desk_r;
             }
             self.icons.retain(|_| false);
             (self.eq, self.eq2) = (None, None);
@@ -1191,6 +1194,8 @@ impl App {
                 self.bar.surf = b.surf;
                 self.dock.surf = d.surf;
                 self.dock.sensor = d.sensor;
+                self.dock.desk_l = d.desk_l;
+                self.dock.desk_r = d.desk_r;
             }
         }
         (self.screen, self.id, self.mon) = (s, i.id, i.mon);
@@ -1219,6 +1224,8 @@ impl App {
             self.bar.surf = b.surf;
             self.dock.surf = d.surf;
             self.dock.sensor = d.sensor;
+            self.dock.desk_l = d.desk_l;
+            self.dock.desk_r = d.desk_r;
         }
     }
     fn isle_top(&self) { if let Some(i) = self.island.as_ref().filter(|i| i.surf.shown.get()) { i.surf.raise(); if let Some(q) = &self.eq2 { q.raise(); } } }

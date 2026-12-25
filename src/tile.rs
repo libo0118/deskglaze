@@ -60,36 +60,103 @@ pub fn tint_template(px: &[u8], c: crate::gfx::C) -> Vec<u8> {
     o
 }
 
-/// 托盘图标 macOS 风格单色化：透明底保留细节亮度层次，纯实心图标转为与前景色协调的柔和灰度
+/// 托盘图标 macOS 风格单色化（模拟 NSImage.isTemplate）：
+/// 统一用顶栏前景色 `c` 着色，仅靠 alpha 表达图形与底色层次，深浅顶栏都不会出现纯黑/发灰方块。
 pub fn mono_tray(px: &[u8], c: crate::gfx::C) -> Vec<u8> {
     let n = (px.len() / 4).max(1);
-    let transparent = px.chunks_exact(4).filter(|p| p[3] < 200).count();
+    let side = (n as f32).sqrt().round().max(1.0) as usize;
+    let ca = c.a.clamp(0.0, 1.0);
+    let (cr, cg, cb) = (c.r.clamp(0.0, 1.0), c.g.clamp(0.0, 1.0), c.b.clamp(0.0, 1.0));
+    let unpre = |p: &[u8]| -> (f32, f32, f32) {
+        let a = p[3] as f32;
+        if a <= 0.0 { return (0.0, 0.0, 0.0); }
+        let k = 255.0 / a;
+        ((p[2] as f32 * k).clamp(0.0, 255.0), (p[1] as f32 * k).clamp(0.0, 255.0), (p[0] as f32 * k).clamp(0.0, 255.0))
+    };
+
+    let (mut opaque, mut min_x, mut min_y, mut max_x, mut max_y) = (0usize, side, side, 0usize, 0usize);
+    for (idx, p) in px.chunks_exact(4).enumerate() {
+        if p[3] >= 128 {
+            opaque += 1;
+            let (x, y) = (idx % side, idx / side);
+            if x < min_x { min_x = x; }
+            if y < min_y { min_y = y; }
+            if x > max_x { max_x = x; }
+            if y > max_y { max_y = y; }
+        }
+    }
+
     let mut o = vec![0u8; px.len()];
-    if transparent * 5 > n {
-        // 透明底图标：保持 alpha，将前景颜色映射到前景色并保留亮度微层次
+    let write = |dst: &mut [u8], out_a: f32| {
+        let a = out_a.clamp(0.0, 1.0);
+        let a_u8 = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+        dst[0] = (cb * a * 255.0).round().clamp(0.0, a_u8 as f32) as u8;
+        dst[1] = (cg * a * 255.0).round().clamp(0.0, a_u8 as f32) as u8;
+        dst[2] = (cr * a * 255.0).round().clamp(0.0, a_u8 as f32) as u8;
+        dst[3] = a_u8;
+    };
+
+    if opaque == 0 { return o; }
+
+    if opaque * 100 > n * 58 && side >= 4 && max_x >= min_x && max_y >= min_y {
+        // Case A：实心底板/徽章类图标（微信、Argus、rustyfiles、飞书等）
+        // 采样外圈底色，按感知色差把内部符号提亮为实心、底板淡化为半透明轮廓
+        let (mut er, mut eg, mut eb, mut ec) = (0.0f32, 0.0f32, 0.0f32, 0usize);
+        for (idx, p) in px.chunks_exact(4).enumerate() {
+            if p[3] < 128 { continue; }
+            let (x, y) = (idx % side, idx / side);
+            if x <= min_x + 1 || x + 1 >= max_x || y <= min_y + 1 || y + 1 >= max_y {
+                let (r, g, b) = unpre(p);
+                er += r; eg += g; eb += b; ec += 1;
+            }
+        }
+        let (er, eg, eb) = if ec > 0 { (er / ec as f32, eg / ec as f32, eb / ec as f32) } else { (128.0, 128.0, 128.0) };
+        let dist = |p: &[u8]| -> f32 {
+            let (r, g, b) = unpre(p);
+            let (dr, dg, db) = ((r - er) / 255.0, (g - eg) / 255.0, (b - eb) / 255.0);
+            (0.299 * dr * dr + 0.587 * dg * dg + 0.114 * db * db).sqrt()
+        };
+        let mut max_d = 0.0f32;
+        for p in px.chunks_exact(4) {
+            if p[3] >= 128 { max_d = max_d.max(dist(p)); }
+        }
         for (dst, src) in o.chunks_exact_mut(4).zip(px.chunks_exact(4)) {
             if src[3] == 0 { continue; }
-            let a = src[3] as f32 * c.a.clamp(0.0, 1.0);
-            let lum = ((src[0] as f32 * 0.0722 + src[1] as f32 * 0.7152 + src[2] as f32 * 0.2126) / src[3] as f32).clamp(0.0, 1.0);
-            let k = if c.r + c.g + c.b > 1.5 { 0.45 + 0.55 * lum } else { 1.0 - 0.35 * lum };
-            dst[0] = (c.b * a * k).clamp(0.0, a) as u8;
-            dst[1] = (c.g * a * k).clamp(0.0, a) as u8;
-            dst[2] = (c.r * a * k).clamp(0.0, a) as u8;
-            dst[3] = a.clamp(0.0, 255.0) as u8;
+            let k = if max_d > 0.16 {
+                let u = ((dist(src) - 0.10) / (max_d - 0.10).max(0.20)).clamp(0.0, 1.0);
+                let s = u * u * (3.0 - 2.0 * u);
+                0.22 + 0.78 * s
+            } else {
+                0.85
+            };
+            write(dst, (src[3] as f32 / 255.0) * k * ca);
         }
     } else {
-        // 实心方块图标：去饱和为柔和灰度，跟随明暗对比
-        let light_fg = c.r + c.g + c.b > 1.5;
+        // Case B：透明底自由图形（AgentSpeed、火绒、Win顺等）
+        let mut colored_or_dark = 0usize;
+        for p in px.chunks_exact(4) {
+            if p[3] < 128 { continue; }
+            let (r, g, b) = unpre(p);
+            let hi = r.max(g).max(b);
+            let lo = r.min(g).min(b);
+            let sat = if hi > 0.0 { (hi - lo) / hi } else { 0.0 };
+            let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
+            if sat > 0.25 || lum < 0.70 { colored_or_dark += 1; }
+        }
+        let has_colored_body = colored_or_dark * 100 >= opaque * 25;
         for (dst, src) in o.chunks_exact_mut(4).zip(px.chunks_exact(4)) {
             if src[3] == 0 { continue; }
-            let a = src[3] as f32;
-            let lum = ((src[0] as f32 * 0.0722 + src[1] as f32 * 0.7152 + src[2] as f32 * 0.2126) / a).clamp(0.0, 1.0);
-            let v = if light_fg { 0.32 + 0.65 * lum } else { 0.14 + 0.72 * lum };
-            let m = (a * v).clamp(0.0, a) as u8;
-            dst[0] = m;
-            dst[1] = m;
-            dst[2] = m;
-            dst[3] = src[3];
+            let k = if has_colored_body {
+                let (r, g, b) = unpre(src);
+                let hi = r.max(g).max(b);
+                let lo = r.min(g).min(b);
+                let sat = if hi > 0.0 { (hi - lo) / hi } else { 0.0 };
+                let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
+                if lum > 0.90 && sat < 0.14 { 0.20 } else { 0.94 }
+            } else {
+                0.94
+            };
+            write(dst, (src[3] as f32 / 255.0) * k * ca);
         }
     }
     o
@@ -224,9 +291,28 @@ mod tests {
         assert_eq!(&tinted[0..4], &[0, 0, 0, 255]);
         assert_eq!(&tinted[4..8], &[0, 0, 0, 128]);
         assert_eq!(&tinted[8..12], &[0, 0, 0, 0]);
-        let mono = mono_tray(&red, crate::gfx::C { r: 1.0, g: 1.0, b: 1.0, a: 1.0 });
-        assert_eq!(mono[0], mono[1]);
-        assert_eq!(mono[1], mono[2]);
-        assert_eq!(mono[3], 255);
+        // 16x16 绿色徽章 + 白色中心符号：深/浅顶栏下均应为底色低 alpha、符号高 alpha，且保持预乘
+        let mut badge = vec![0u8; 16 * 16 * 4];
+        for y in 0..16 {
+            for x in 0..16 {
+                let i = (y * 16 + x) * 4;
+                if (5..11).contains(&x) && (5..11).contains(&y) {
+                    badge[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+                } else {
+                    badge[i..i + 4].copy_from_slice(&[90, 200, 7, 255]);
+                }
+            }
+        }
+        for fg in [
+            crate::gfx::C { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+            crate::gfx::C { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+        ] {
+            let mono = mono_tray(&badge, fg);
+            let outer_a = mono[(1 * 16 + 1) * 4 + 3];
+            let inner_a = mono[(8 * 16 + 8) * 4 + 3];
+            assert!(outer_a < 90, "outer_a={outer_a}");
+            assert!(inner_a > 210, "inner_a={inner_a}");
+            assert!(mono.chunks_exact(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));
+        }
     }
 }

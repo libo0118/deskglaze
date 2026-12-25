@@ -978,6 +978,16 @@ impl App {
 
     pub fn on_up(&mut self, h: isize, b: u8, x: i32, y: i32) {
         if !self.away() && self.tray_drag_up(h, b, x, y) { return; }
+        if h == self.dock.desk_l.hwnd.0 as isize || h == self.dock.desk_r.hwnd.0 as isize {
+            if b == 0 { self.close_pop(); tasks::keys(&[VK_LWIN, VK_D]); }
+            else if b == 1 {
+                let mut pt = POINT::default();
+                unsafe { let _ = GetCursorPos(&mut pt); }
+                let at = At::Point((pt.x - self.screen.left) as f32 / self.scale, (pt.y - self.screen.top) as f32 / self.scale);
+                self.open(Kind::Menu(self.dock_self_menu()), at);
+            }
+            return;
+        }
         if h == self.dock.surf.hwnd.0 as isize { return self.dock_up(b, x, y); }
         if h == self.bar.surf.hwnd.0 as isize { return self.bar_up(b, x, y); }
         if self.is_isle(h) { return self.island_up(b, x, y); }

@@ -176,9 +176,9 @@ impl App {
                 v
             }
             "desks" if st.desks.0 > 1 => vec![Piece { w: st.desks.0.min(9) as f32 * 11.0 + 12.0, hit: Hit::Desk, d: D::Desks }],
-            "ime" if !st.ime.is_empty() => vec![Piece { w: g.width(&st.ime, f - 1.0, true).max(12.0) + if c.mac_icons { 18.0 } else { 16.0 }, hit: Hit::Ime, d: D::Text(st.ime.clone(), true, Al::C) }],
+            "ime" if !st.ime.is_empty() => vec![Piece { w: g.width(&st.ime, if c.mac_icons { (f - 3.0).clamp(9.0, 10.5) } else { f - 1.0 }, true).max(10.0) + if c.mac_icons { 14.0 } else { 16.0 }, hit: Hit::Ime, d: D::Text(st.ime.clone(), true, Al::C) }],
             "status" => {
-                let n = c.st_net as u8 as f32 + c.st_volume as u8 as f32 + c.st_control as u8 as f32;
+                let n = c.st_net as u8 as f32 + self.show_volume() as u8 as f32 + c.st_control as u8 as f32;
                 let bat = st.battery.filter(|_| c.st_battery).map(|p| 40.0 + if c.st_percent { g.width(&format!("{}%", p.0), f - 1.0, false) + 6.0 } else { 0.0 }).unwrap_or(0.0);
                 if n + bat == 0.0 { vec![] } else { vec![Piece { w: n * (c.bar_icon + 11.0) + bat + 6.0, hit: Hit::Control, d: D::Status }] }
             }
@@ -224,6 +224,12 @@ impl App {
             }
             _ => vec![],
         }
+    }
+
+    fn show_volume(&self) -> bool {
+        if !self.cfg.st_volume { return false; }
+        if !self.cfg.hide_mute { return true; }
+        !matches!(self.st.vol, None | Some((_, true))) && self.st.vol.is_some_and(|(v, _)| v > 0.001)
     }
 
     pub fn draw_bar(&mut self) {
@@ -314,6 +320,7 @@ impl App {
         let tk = tray::TASKS.lock().unwrap().clone();
         let mut eq = None;
         let away = self.away();
+        let show_vol = self.show_volume();
         let ws: [Vec<f32>; 3] = std::array::from_fn(|z| zones[z].iter().map(|p| p.w).collect());
         let pad = 8.0 + rad * 0.3;
         let pos = arrange([&ws[0], &ws[1], &ws[2]], plate.x + pad, plate.x + plate.w - pad);
@@ -497,7 +504,7 @@ impl App {
                                 }
                                 k += slot_w;
                             }
-                            if c.st_volume {
+                            if show_vol {
                                 let ir = R::new(k + 5.5, mid - c.bar_icon / 2.0, c.bar_icon, c.bar_icon);
                                 match &p_vol {
                                     Some(b) => g.image(b, ir, 1.0),
@@ -675,7 +682,7 @@ impl App {
         if btn == 1 && h == Hit::Control {
             let f = |t: &str, k: &'static str, on: bool| mi(t, Act::Toggle(k)).check(on);
             let c = &self.cfg;
-            let m = vec![f("显示电池", "st_battery", c.st_battery), f("显示电量百分比", "st_percent", c.st_percent), f("显示网络", "st_net", c.st_net), f("显示音量", "st_volume", c.st_volume), mi("控制中心显示什么…", Act::Goto(6)), mi("DeskGlaze 设置…", Act::Settings)];
+            let m = vec![f("显示电池", "st_battery", c.st_battery), f("显示电量百分比", "st_percent", c.st_percent), f("显示网络", "st_net", c.st_net), f("显示音量", "st_volume", c.st_volume), f("静音时隐藏音量", "hide_mute", c.hide_mute), mi("控制中心显示什么…", Act::Goto(6)), mi("DeskGlaze 设置…", Act::Settings)];
             return self.toggle(Kind::Menu(m), At::Below(r.x));
         }
         match h {

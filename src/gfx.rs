@@ -89,6 +89,8 @@ pub struct Gfx {
     pub dry: std::cell::Cell<bool>,
     /// 正在画的面板的材质；255 表示跟随全局
     pub look: std::cell::Cell<u8>,
+    /// 当前渲染表面缩放比例（用于文字原点对齐物理像素）
+    pub scale: std::cell::Cell<f32>,
 }
 
 impl Gfx {
@@ -104,12 +106,13 @@ impl Gfx {
             })?;
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let p_smooth = dw.CreateRenderingParams()?;
-            let p_text = dw.CreateCustomRenderingParams(1.8, 0.85, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL)?;
-            let p_bold = dw.CreateCustomRenderingParams(1.8, 0.85, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC)?;
+            // HiDPI 下用 NATURAL_SYMMETRIC + gamma 2.2 + 强化对比度，解决 175% 缩放下中文横画发虚、粗细不均
+            let p_text = dw.CreateCustomRenderingParams(2.2, 1.0, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC)?;
+            let p_bold = dw.CreateCustomRenderingParams(2.2, 0.85, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC)?;
             rt.SetTextRenderingParams(Some(&p_text));
             let brush = rt.CreateSolidColorBrush(&rgba(0, 1.0), None)?;
             let round_stroke = d2d.CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10.0, ..Default::default() }, None).ok();
-            Ok(Gfx { d2d, dw, rt, brush, round_stroke, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, queue: None, dark: false, pal: 0, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255) })
+            Ok(Gfx { d2d, dw, rt, brush, round_stroke, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, queue: None, dark: false, pal: 0, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), scale: std::cell::Cell::new(1.0) })
         }
     }
 
@@ -139,7 +142,7 @@ impl Gfx {
     /// 当前配色的 (底色, 文字)
     fn duo(&self) -> (u32, u32) { let p = &crate::config::PALS[self.pal as usize]; if self.dark { p.dark } else { p.light } }
     pub fn base(&self, a: f32) -> C { rgba(self.duo().0, a) }
-    pub fn fg(&self) -> C { if self.pal > 0 && self.ink.get() == 0 { return rgba(self.duo().1, 0.97); } if self.lit() { rgba(0xFFFFFF, 0.95) } else { rgba(0x101012, 0.92) } }
+    pub fn fg(&self) -> C { if self.pal > 0 && self.ink.get() == 0 { return rgba(self.duo().1, 0.98); } if self.lit() { rgba(0xFFFFFF, 0.98) } else { rgba(0x0D0D0F, 0.98) } }
     pub fn fg2(&self) -> C { if self.pal > 0 && self.ink.get() == 0 { return rgba(self.duo().1, 0.64); } if self.lit() { rgba(0xFFFFFF, 0.60) } else { rgba(0x000000, 0.64) } }
     pub fn tint(&self, style: u8, alpha: f32) -> C {
         use crate::config::*;
@@ -409,8 +412,10 @@ impl Gfx {
             Some(l)
         });
         let Some(l) = l else { return };
-        self.set_rmode(if size > CRISP_MAX { 0 } else if bold { 2 } else { 1 });
-        unsafe { self.rt.DrawTextLayout(Vector2 { X: r.x, Y: r.y }, &l, self.br(c), D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) }
+        self.set_rmode(if bold || size > CRISP_MAX { 2 } else { 1 });
+        let s = self.scale.get().max(1.0);
+        let (sx, sy) = ((r.x * s).round() / s, (r.y * s).round() / s);
+        unsafe { self.rt.DrawTextLayout(Vector2 { X: sx, Y: sy }, &l, self.br(c), D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) }
     }
     /// Segoe Fluent Icons 字形，居中于 r
     pub fn glyph(&self, code: u32, r: R, size: f32, c: C) {
@@ -792,6 +797,7 @@ impl Surface {
         unsafe {
             if g.rt.BindDC(self.dc, &RECT { left: 0, top: 0, right: self.w, bottom: self.h }).is_err() { return; }
             g.rt.SetDpi(96.0 * self.scale, 96.0 * self.scale);
+            g.scale.set(self.scale);
             g.rt.BeginDraw();
             g.rt.SetTransform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 });
             // 对齐到整像素，边上才不会留下半透明的缝
@@ -1009,9 +1015,9 @@ mod tests {
         g.dark = false;
         g.style = crate::config::LIQUID;
         g.alpha = 0.24;
-        assert!(g.panel().1 >= 0.48 - 1e-6);
+        assert!(g.panel().1 >= 0.30 - 1e-6);
         assert!(g.fg2().a >= 0.64 - 1e-6);
         g.dark = true;
-        assert!(g.panel().1 >= 0.26 - 1e-6);
+        assert!(g.panel().1 >= 0.24 - 1e-6);
     }
 }

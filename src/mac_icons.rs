@@ -243,20 +243,22 @@ pub fn bolt(g: &Gfx, cx: f32, cy: f32, h: f32, c: C) {
     fill_poly(g, &pts, c);
 }
 
-/// macOS 26/27 圆润电池 + 矢量闪电
+/// macOS 顶栏单色电池（仅低电量未充电时变红，充电闪电用对比镂空描边）
 pub fn battery(g: &Gfx, x: f32, cy: f32, p: u8, ac: bool) {
     if g.dry.get() { return; }
-    let r = R::new(x, cy - 6.3, 25.0, 12.6);
-    g.stroke(r.inset(0.5), 3.6, g.fg2(), 1.1);
-    g.fill(R::new(x + 26.2, cy - 2.2, 1.8, 4.4), 0.9, g.fg2());
-    let fill_w = (20.8 * (p.min(100) as f32 / 100.0)).max(if p > 0 { 2.0 } else { 0.0 });
-    let c = if ac { rgba(0x30D158, 1.0) } else if p <= 20 { rgba(0xFF453A, 1.0) } else { g.fg() };
-    g.fill(R::new(x + 2.1, cy - 4.2, fill_w, 8.4), 2.0, c);
+    let fg = g.fg();
+    let rim = C { a: fg.a * 0.48, ..fg };
+    let r = R::new(x, cy - 6.0, 24.5, 12.0);
+    g.stroke(r.inset(0.5), 3.4, rim, 1.1);
+    g.fill(R::new(x + 25.4, cy - 2.0, 1.7, 4.0), 0.85, rim);
+    let fill_w = (20.5 * (p.min(100) as f32 / 100.0)).max(if p > 0 { 2.0 } else { 0.0 });
+    let fill_col = if !ac && p <= 20 { rgba(0xFF453A, 1.0) } else { fg };
+    g.fill(R::new(x + 2.0, cy - 4.0, fill_w, 8.0), 1.8, fill_col);
     if ac {
-        let bx = x + 12.5;
-        let outline = if g.lit() { rgba(0x000000, 0.55) } else { rgba(0xFFFFFF, 0.65) };
-        bolt(g, bx, cy, 10.6, outline);
-        bolt(g, bx, cy, 9.0, rgba(0xFFFFFF, 0.98));
+        let bx = x + 12.25;
+        let halo = if g.lit() { rgba(0x000000, 0.78) } else { rgba(0xFFFFFF, 0.88) };
+        bolt(g, bx, cy, 11.4, halo);
+        bolt(g, bx, cy, 9.2, fg);
     }
 }
 
@@ -269,15 +271,16 @@ pub fn more(g: &Gfx, r: R, c: C) {
     stroke_poly_round(g, &[(cx - dx, cy - dy * 0.7), (cx, cy + dy), (cx + dx, cy - dy * 0.7)], false, c, 1.35);
 }
 
-/// macOS 输入法圆角边框键帽
+/// macOS 输入法紧凑圆角边框键帽（高度对齐电池与 Wi-Fi）
 pub fn ime_badge(g: &Gfx, s: &str, r: R, size: f32, c: C) {
     if g.dry.get() { return; }
-    let tw = g.width(s, size, true);
-    let bw = (tw + 9.0).max(20.0).min(r.w - 4.0);
-    let bh = (size + 5.5).max(16.0).min(r.h - 8.0);
+    let fs = (size - 1.5).clamp(9.0, 10.5);
+    let tw = g.width(s, fs, true);
+    let bw = (tw + 6.5).max(16.0).min(r.w - 4.0);
+    let bh = 13.5f32.min(r.h - 10.0);
     let q = R::new(r.x + (r.w - bw) / 2.0, r.y + (r.h - bh) / 2.0, bw, bh);
-    g.stroke(q.inset(0.5), 3.8, C { a: c.a * 0.85, ..c }, 1.1);
-    g.text(s, q, size, true, Al::C, c);
+    g.stroke(q.inset(0.5), 3.0, C { a: c.a * 0.78, ..c }, 1.0);
+    g.text(s, R::new(q.x, q.y - 0.3, q.w, q.h), fs, true, Al::C, c);
 }
 
 /// macOS SF Symbols `gauge` 速率仪表盘（用于 AgentSpeed tok/s 插件）

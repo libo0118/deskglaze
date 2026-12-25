@@ -595,6 +595,7 @@ impl App {
         r.flip("启动时弹跳", "bounce");
         r.switch("点固定的文件夹时列出里面的内容", "关闭时直接打开文件夹", self.cfg.stack, Act::Toggle("stack"));
         r.flip("点击当前应用时最小化", "click_min");
+        r.flip("点击 Dock 两侧空白区域显示桌面", "dock_desk");
         r.flip("滚轮切换同一应用的窗口", "wheel");
         r.pick("鼠标中键", "middle", &["新建窗口", "关闭窗口", "无"]);
         r.head("显示内容");
@@ -669,6 +670,7 @@ impl App {
         if self.cfg.st_battery { r.flip("在电池旁显示电量百分比", "st_percent"); }
         r.flip("网络", "st_net");
         r.flip("音量", "st_volume");
+        if self.cfg.st_volume { r.flip("静音时隐藏音量图标", "hide_mute"); }
         r.flip("控制中心", "st_control");
         r.head("托盘图标");
         r.flip("托盘图标单色化（macOS 风格）", "tray_mono");
