@@ -447,7 +447,7 @@ impl App {
     pub fn apps(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
         // 这一遍没画到的格子（翻页、滚走了）自动放下
         if !g.dry.get() { self.lift.borrow_mut().iter_mut().for_each(|l| l.hot = false); }
-        match self.cfg.apps_view { 3 => self.apps_start(g, p, hits), 4 => self.apps_split(g, p, hits), 6 => self.apps_spot(g, p, hits), _ => self.apps_plain(g, p, hits) }
+        match self.cfg.apps_view { 2 => self.apps_launchpad(g, p, hits), 3 => self.apps_start(g, p, hits), 4 => self.apps_split(g, p, hits), 6 => self.apps_spot(g, p, hits), _ => self.apps_plain(g, p, hits) }
     }
     fn app_room(&self) -> (f32, f32) {
         let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / self.scale, (self.screen.bottom - self.screen.top) as f32 / self.scale);
@@ -599,6 +599,145 @@ impl App {
         let max = (ids.len().div_ceil(cols) as f32 * ch - (bot - top)).max(0.0);
         scrollbar(g, M + w - 9.0, top, bot, p.scroll, max);
         (w, h, max)
+    }
+
+    /// macOS 15 启动台（Launchpad）：全屏模糊深色磨砂 + 顶部居中极简搜索框 + 7列大图标分页 + 底部圆点指示器
+    fn apps_launchpad(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
+        let (mx, my) = p.mouse;
+        let c = self.cfg.o;
+        let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / self.scale, (self.screen.bottom - self.screen.top) as f32 / self.scale);
+        // 点空白处关闭启动台
+        hits.push((R::new(0.0, 0.0, sw, sh), Act::Keys(vec![])));
+
+        // 顶部居中极简透明磨砂搜索框
+        let sb_w = 264.0f32.min(sw * 0.45);
+        let sb_h = 30.0;
+        let s = R::new((sw - sb_w) / 2.0, (sh * 0.052).max(c.bar_top() + 18.0), sb_w, sb_h);
+        g.fill(s, 7.0, rgba(0xFFFFFF, 0.14));
+        g.stroke(s.inset(0.5), 7.0, rgba(0xFFFFFF, if p.query.is_empty() { 0.28 } else { 0.48 }), 1.0);
+        hits.push((s, Act::AppsFocus));
+        let f = 13.0;
+        if p.query.is_empty() {
+            let ph = "搜索";
+            let pw = g.width(ph, f, false);
+            let total = 18.0 + pw;
+            let sx = s.x + (s.w - total) / 2.0;
+            g.glyph(0xE721, R::new(sx, s.y, 16.0, s.h), 12.0, rgba(0xFFFFFF, 0.72));
+            g.text(ph, R::new(sx + 18.0, s.y, pw + 2.0, s.h), f, false, Al::L, rgba(0xFFFFFF, 0.72));
+            self.caret.set((sx + 18.0, s.y + 7.0));
+        } else {
+            g.glyph(0xE721, R::new(s.x + 8.0, s.y, 18.0, s.h), 12.0, rgba(0xFFFFFF, 0.78));
+            let lead = 30.0;
+            let mut q = &p.query[..];
+            while g.width(q, f, false) > s.w - lead - 30.0 {
+                let mut ch = q.chars();
+                ch.next();
+                q = ch.as_str();
+            }
+            let qw = g.width(q, f, false);
+            g.text(q, R::new(s.x + lead, s.y, s.w - lead - 28.0, s.h), f, false, Al::L, rgba(0xFFFFFF, 0.96));
+            let cx = s.x + lead + qw + 1.0;
+            g.fill(R::new(cx, s.y + 7.0, 1.4, s.h - 14.0), 0.0, rgba(0xFFFFFF, 0.90));
+            self.caret.set((cx, s.y + 7.0));
+            let clr = R::new(s.x + s.w - 25.0, s.y + (s.h - 18.0) / 2.0, 18.0, 18.0);
+            g.circle(clr.x + 9.0, clr.y + 9.0, 7.5, rgba(0xFFFFFF, if clr.has(mx, my) { 0.36 } else { 0.22 }));
+            g.glyph(0xE711, clr, 8.0, rgba(0xFFFFFF, 0.95));
+            hits.push((clr, Act::AppsClear));
+        }
+
+        // 右上角低调切换样式按钮
+        let sw_btn = R::new(sw - (sw * 0.055).max(24.0) - 28.0, s.y + 1.0, 28.0, 28.0);
+        g.fill(sw_btn, 7.0, rgba(0xFFFFFF, if sw_btn.has(mx, my) { 0.22 } else { 0.08 }));
+        g.glyph(0xF0E2, sw_btn, 13.0, rgba(0xFFFFFF, if sw_btn.has(mx, my) { 0.95 } else { 0.65 }));
+        hits.push((sw_btn, Act::AppsViews));
+
+        // 扁平应用列表（全部应用 / 搜索过滤）
+        let all = APPS.lock().unwrap();
+        let secs = sections(&all, &p.query, 1, &self.cfg, &self.used, now());
+        let ids: Vec<usize> = secs.into_iter().flat_map(|(_, v)| v).collect();
+
+        let pad_x = (sw * 0.115).max(68.0);
+        let gw = (sw - 2.0 * pad_x).max(320.0);
+        let top = s.y + s.h + (sh * 0.042).max(26.0);
+        let bot = sh - self.floor(false) - 56.0;
+        let vh = (bot - top).max(200.0);
+
+        if ids.is_empty() {
+            let msg = if all.is_empty() { "正在载入…" } else if !p.query.is_empty() { "没有找到应用" } else { "没有应用" };
+            g.text(msg, R::new(0.0, top, sw, vh * 0.6), 14.0, false, Al::C, rgba(0xFFFFFF, 0.72));
+            return (sw - 2.0 * M, sh - 2.0 * M, 0.0);
+        }
+
+        let cols: usize = if gw >= 960.0 { 7 } else if gw >= 680.0 { 6 } else { 5 };
+        let ic = c.apps_icon.clamp(68.0, 88.0).max(74.0);
+        let max_rows = (vh / (ic + 56.0)).floor().clamp(3.0, 5.0) as usize;
+        let per_page = (cols * max_rows).max(1);
+        let pages = ids.len().div_ceil(per_page).max(1);
+        let page = if !p.query.is_empty() { 0 } else { p.tab.min(pages - 1) };
+        let start = (page * per_page).min(ids.len());
+        let end = (start + per_page).min(ids.len());
+        let slice = &ids[start..end];
+
+        let cw = gw / cols as f32;
+        let ch = (vh / max_rows as f32).min(ic + 78.0);
+
+        for (i, &idx) in slice.iter().enumerate() {
+            let a = &all[idx];
+            let r = R::new(pad_x + (i % cols) as f32 * cw, top + (i / cols) as f32 * ch, cw, ch);
+            let hot = my >= top && my < bot && r.has(mx, my);
+            let first_hit = i == 0 && !p.query.is_empty();
+            let q = R::new(r.x + (r.w - ic) / 2.0, r.y + 8.0, ic, ic);
+
+            // macOS 启动台无丑陋灰框，仅在搜索首项给柔和半透明高光，悬停时图标轻盈微放大
+            if first_hit {
+                g.fill(r.inset(6.0), 16.0, rgba(0xFFFFFF, 0.14));
+            }
+            let iq = if g.dry.get() {
+                q
+            } else {
+                let at = (r.x as i32, r.y as i32);
+                let mut v = self.lift.borrow_mut();
+                let k = match v.iter().position(|l| l.at == at && l.name == a.target) {
+                    Some(j) => { v[j].hot = hot; v[j].x }
+                    None if hot => { let x = crate::sys::saver() as u8 as f32; v.push(Lift { at, name: a.target.clone(), x, v: 0.0, hot }); x }
+                    None => 0.0,
+                };
+                let w = q.w * (1.0 + 0.07 * k);
+                R::new(q.x + (q.w - w) / 2.0, q.y + (q.h - w) / 2.0 - 2.0 * k, w, w)
+            };
+            self.app_icon(g, a, iq);
+
+            if c.apps_names {
+                let lr = R::new(r.x + 6.0, q.y + ic + 10.0, r.w - 12.0, 22.0);
+                // 柔和深色投影保证任意壁纸上纯白名称都锐利可读
+                g.text(&a.name, R::new(lr.x, lr.y + 1.0, lr.w, lr.h), 12.5, false, Al::C, rgba(0x000000, 0.55));
+                g.text(&a.name, lr, 12.5, false, Al::C, rgba(0xFFFFFF, 0.96));
+            }
+            hits.push((r, Act::App(a.target.clone())));
+        }
+
+        // 底部居中 macOS 分页圆点（点圆点直达，滚轮/左右方向键翻页）
+        if p.query.is_empty() && pages >= 1 {
+            let dot_y = bot + 22.0;
+            let gap = 18.0;
+            let dx0 = (sw - (pages as f32 - 1.0) * gap) / 2.0;
+            for k in 0..pages {
+                let cx = dx0 + k as f32 * gap;
+                let on = k == page;
+                let hr = R::new(cx - 9.0, dot_y - 10.0, 18.0, 20.0);
+                let col = if on {
+                    rgba(0xFFFFFF, 0.96)
+                } else if hr.has(mx, my) {
+                    rgba(0xFFFFFF, 0.68)
+                } else {
+                    rgba(0xFFFFFF, 0.34)
+                };
+                g.circle(cx, dot_y, if on { 4.2 } else { 3.5 }, col);
+                hits.push((hr, Act::Tab(k)));
+            }
+        }
+
+        (sw - 2.0 * M, sh - 2.0 * M, (pages.saturating_sub(1)) as f32)
     }
 
     /// 网格、列表、全屏、紧凑列表

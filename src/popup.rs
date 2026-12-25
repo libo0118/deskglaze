@@ -329,6 +329,7 @@ impl App {
         self.pop = Some(p);
         self.draw_pop();
         if !passive && !cfg!(feature = "shot") && self.tray_drag.is_none() { unsafe { let _ = SetForegroundWindow(h); } }
+        if matches!(self.pop, Some(Popup { kind: Kind::Apps, .. })) && self.cfg.apps_view == 2 && self.cfg.dock_on() { self.dock.surf.raise(); }
         self.apps_focus();
         self.dock.dirty = true;
     }
@@ -530,7 +531,7 @@ impl App {
             At::Point(x, y) => (if x + w > sw - 6.0 { x - w - M } else { x - M }, if y + h > sh - 6.0 { (y - h - M).max(6.0 - M) } else { y - M }),
             At::Center => ((sw - fw) / 2.0, (sh - fh) / 2.0),
         };
-        let (x, y) = if matches!(p.at, At::Free(..)) { (x.clamp(90.0 - fw, sw - 90.0), y.clamp(top - M, sh - 60.0)) } else { (x.clamp(-M + 6.0, (sw - fw + M - 6.0).max(-M + 6.0)), y.max(0.0)) };
+        let (x, y) = if full { (0.0, 0.0) } else if matches!(p.at, At::Free(..)) { (x.clamp(90.0 - fw, sw - 90.0), y.clamp(top - M, sh - 60.0)) } else { (x.clamp(-M + 6.0, (sw - fw + M - 6.0).max(-M + 6.0)), y.max(0.0)) };
         let was = (p.surf.w, p.surf.h);
         p.surf.place(self.screen.left + (x * s).round() as i32, self.screen.top + (y * s).round() as i32, (fw * s).round() as i32, (fh * s).round() as i32);
         // 大小变了是一张新的空画布，必须整个画
@@ -547,9 +548,18 @@ impl App {
         hits.clear();
         thumbs.clear();
         p.surf.draw_in(&self.g, 255, part, |g| {
-            if !loose { g.plate(plate, rad, look); }
-            self.content(g, p, &mut hits, &mut thumbs);
+            if full {
+                // macOS 15 启动台：透出模糊壁纸的深色磨砂全屏遮罩 + 纯白高对比文字
+                g.fill(plate, 0.0, rgba(0x0A0E1A, 0.46));
+                g.ink.set(1);
+                self.content(g, p, &mut hits, &mut thumbs);
+                g.ink.set(0);
+            } else {
+                if !loose { g.plate(plate, rad, look); }
+                self.content(g, p, &mut hits, &mut thumbs);
+            }
         });
+        if full && self.cfg.dock_on() { self.dock.surf.raise(); }
         if loose { let c = self.cards.borrow(); p.surf.glass_cards(if blur { &c } else { &[] }, op); }
         self.g.look.set(255);
         p.hits = hits;
@@ -1080,6 +1090,15 @@ impl App {
         if let Some(p) = &mut self.pop {
             // 日历：滚轮翻月
             if matches!(p.kind, Kind::Clock) { p.month -= d.signum(); return self.draw_pop(); }
+            // macOS 15 全屏启动台：滚轮整页翻页
+            if matches!(p.kind, Kind::Apps) && self.cfg.apps_view == 2 {
+                let mp = p.max as usize;
+                if mp > 0 {
+                    if d < 0 { p.tab = (p.tab + 1).min(mp); } else if d > 0 { p.tab = p.tab.saturating_sub(1); }
+                }
+                p.scroll = 0.0;
+                return self.draw_pop();
+            }
             let step = 80.0;
             // 设置窗口平滑滚过去
             if matches!(p.kind, Kind::Settings) {
@@ -1096,14 +1115,16 @@ impl App {
         match (VIRTUAL_KEY(k), &p.kind) {
             (VK_BACK, Kind::Settings) => self.edit(|s| { s.pop(); }),
             (VK_RETURN | VK_ESCAPE, Kind::Settings) => self.commit(),
-            (VK_ESCAPE, Kind::Apps) if !p.query.is_empty() => { p.query.clear(); p.scroll = 0.0; self.draw_pop(); }
+            (VK_ESCAPE, Kind::Apps) if !p.query.is_empty() => { p.query.clear(); p.tab = 0; p.scroll = 0.0; self.draw_pop(); }
+            (VK_LEFT, Kind::Apps) if self.cfg.apps_view == 2 && p.query.is_empty() => { p.tab = p.tab.saturating_sub(1); self.draw_pop(); }
+            (VK_RIGHT, Kind::Apps) if self.cfg.apps_view == 2 && p.query.is_empty() => { let mp = p.max as usize; p.tab = (p.tab + 1).min(mp); self.draw_pop(); }
             (VK_BACK, Kind::Panel(_)) => { p.query.pop(); self.draw_pop(); }
             (VK_RETURN, Kind::Panel(_)) => if !p.query.trim().is_empty() { if let Some(a) = self.panel_input() { self.panel_act(&a); } },
             (VK_ESCAPE, Kind::Wifi) if p.page.is_some() => { p.page = None; p.query.clear(); self.draw_pop(); }
             (VK_BACK, Kind::Wifi) => { p.query.pop(); self.draw_pop(); }
             (VK_RETURN, Kind::Wifi) => self.wifi_do(&crate::wifi::Do::Join),
             (VK_ESCAPE, _) => self.close_pop(),
-            (VK_BACK, Kind::Apps) => { p.query.pop(); p.scroll = 0.0; self.draw_pop(); }
+            (VK_BACK, Kind::Apps) => { p.query.pop(); p.tab = 0; p.scroll = 0.0; self.draw_pop(); }
             (VK_RETURN, Kind::Apps) => { let q = p.query.clone(); if let Some(t) = self.apps_first(&q) { self.run(Act::App(t)); } }
             (VK_DOWN | VK_UP, Kind::Menu(v)) => {
                 let ok: Vec<usize> = v.iter().enumerate().filter(|i| i.1.kind == 0 && i.1.on).map(|i| i.0 + 1).collect();
@@ -1131,7 +1152,7 @@ impl App {
         if let Some(p) = &mut self.pop {
             if matches!(p.kind, Kind::Apps) || typing {
                 if c == 22 { p.query += &tasks::clip_text(); } else if let Some(c) = char::from_u32(c as u32) { p.query.push(c); }
-                if !typing { p.scroll = 0.0; }
+                if !typing { p.tab = 0; p.scroll = 0.0; }
                 self.draw_pop();
                 self.apps_focus();
             }
