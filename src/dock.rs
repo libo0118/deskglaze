@@ -377,7 +377,7 @@ impl App {
                 else if let Some(b) = &imgs[i] { g.image(b, r, op); }
                 else {
                     // 图标还在加载或缺失：首字占位
-                    g.fill(r.inset(r.w * 0.08), r.w * 0.22, rgba(0x8E8E93, 0.9));
+                    g.fill(r.inset(r.w * 0.098), r.w * 0.22, rgba(0x8E8E93, 0.9));
                     let ch: String = it.name.chars().take(1).collect();
                     g.text(&ch, r, r.h * 0.45, true, Al::C, rgba(0xFFFFFF, 1.0));
                 }
@@ -850,7 +850,7 @@ pub fn parse_key_combo(combo: &str) -> Vec<VIRTUAL_KEY> {
 }
 
 pub fn prefs_icon(g: &Gfx, r: R) {
-    let q = r.inset(r.w * 0.05);
+    let q = r.inset(r.w * 0.098);
     let rad = q.w * 0.23;
     let n = 14;
     let mix = |t: f32| { let f = |a: f32, b: f32| a + (b - a) * t; C { r: f(0.27, 0.49), g: f(0.75, 0.30), b: f(0.98, 0.96), a: 1.0 } };
@@ -870,7 +870,7 @@ pub fn prefs_icon(g: &Gfx, r: R) {
 }
 
 pub fn apps_icon(g: &Gfx, r: R) {
-    let q = r.inset(r.w * 0.06);
+    let q = r.inset(r.w * 0.098);
     g.fill(q, q.w * 0.23, rgba(0xDADDE3, 1.0));
     g.fill(R::new(q.x, q.y, q.w, q.h * 0.5), q.w * 0.23, rgba(0xF1F3F6, 0.7));
     let c = [0xFF5F57, 0xFEBC2E, 0x28C840, 0x0A84FF, 0xBF5AF2, 0xFF9F0A, 0x64D2FF, 0xFF375F, 0x30D158];

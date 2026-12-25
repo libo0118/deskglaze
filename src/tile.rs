@@ -95,8 +95,8 @@ pub fn mono_tray(px: &[u8], c: crate::gfx::C) -> Vec<u8> {
     o
 }
 
-/// 底板四周留白占比
-const PAD: f32 = 0.045;
+/// 底板四周留白占比（对齐 Apple macOS HIG 图标网格 100/1024，与 macOS 原版及 App Store 图标严格等大）
+const PAD: f32 = 100.0 / 1024.0;
 /// 图形在底板中的占比
 const LOGO: f32 = 0.74;
 
@@ -203,7 +203,7 @@ mod tests {
         // 圆形图标放上白色底板；中心仍是原色，四角透明
         let p = tile(&make(|x, y| x * x + y * y < 900.0)).unwrap();
         assert_eq!(at(&p, 32, 32), [0, 0, 255, 255]);
-        assert!(at(&p, 32, 6).iter().all(|c| *c > 220), "{:?}", at(&p, 32, 6));
+        assert!(at(&p, 32, 9).iter().all(|c| *c > 220), "{:?}", at(&p, 32, 9));
         assert_eq!(at(&p, 1, 1), [0; 4]);
         // 方块图标铺满底板，不加白边
         let p = tile(&make(|x, y| x.abs() < 28.0 && y.abs() < 28.0)).unwrap();
