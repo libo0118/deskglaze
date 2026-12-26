@@ -1261,7 +1261,7 @@ impl App {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let (wifi, bt) = sys::radios();
             let ssid = if wifi == Some(false) { None } else { crate::wifi::connected_ssid() };
-            *INFO.lock().unwrap() = Some(Info { wifi, ssid, bt, media: sys::media(), bright: sys::brightness(), gear: if bt == Some(false) { vec![] } else { crate::gear::list() } });
+            *INFO.lock().unwrap() = Some(Info { wifi, ssid, bt, media: sys::media(), bright: sys::brightness(), gear: crate::gear::list(bt != Some(false)) });
             let _ = PostMessageW(Some(HWND(ui as _)), WM_NOTE, WPARAM(NOTE_INFO), LPARAM(0));
             CoUninitialize();
         });

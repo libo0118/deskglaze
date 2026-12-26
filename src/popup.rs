@@ -1261,11 +1261,12 @@ impl App {
                 g.fill(c, g.soft(14.0), g.card());
                 for (i, d) in inf.gear.iter().enumerate() {
                     let t = c.y + 6.0 + i as f32 * 28.0;
-                    g.glyph(crate::gear::icon(&d.name), R::new(c.x + 14.0, t, 28.0, 28.0), 15.0, g.fg());
-                    g.text(&d.name, R::new(c.x + 54.0, t, cw - 170.0, 28.0), 12.5, false, Al::L, g.fg());
+                    g.glyph(crate::gear::icon_of(d), R::new(c.x + 14.0, t, 28.0, 28.0), 15.0, g.fg());
+                    g.text(&d.name, R::new(c.x + 54.0, t, if d.charging { cw - 182.0 } else { cw - 170.0 }, 28.0), 12.5, false, Al::L, g.fg());
+                    if d.charging { g.glyph(0xE945, R::new(c.x + cw - 122.0, t, 14.0, 28.0), 10.5, rgba(0x30D158, 1.0)); }
                     let b = R::new(c.x + cw - 104.0, t + 12.0, 44.0, 4.0);
                     g.fill(b, 2.0, g.track());
-                    g.fill(R { w: (b.w * d.pct as f32 / 100.0).max(4.0), ..b }, 2.0, if d.pct <= 20 { rgba(0xFF453A, 1.0) } else { rgba(0x30D158, 1.0) });
+                    g.fill(R { w: (b.w * d.pct as f32 / 100.0).max(4.0), ..b }, 2.0, if d.pct <= 20 && !d.charging { rgba(0xFF453A, 1.0) } else { rgba(0x30D158, 1.0) });
                     g.text(&format!("{}%", d.pct), R::new(c.x + cw - 58.0, t, 44.0, 28.0), 12.0, false, Al::R, g.fg2());
                 }
                 h + c.h + 8.0

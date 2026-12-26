@@ -21,6 +21,7 @@ mod end;
 mod fan;
 mod fx;
 mod gear;
+mod hid_gear;
 mod glance;
 mod gfx;
 mod glide;
