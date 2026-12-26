@@ -131,17 +131,27 @@ fn set_banner(app: &str, v: Option<u32>) {
     }
 }
 /// 发过通知的应用：系统在应用第一次发通知时建它的键，键名由系统决定，所以只枚举、不自己拼
-fn apps() -> Vec<String> {
-    let (mut root, mut v) = (HKEY::default(), vec![]);
-    unsafe {
-        if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(SETTINGS), None, KEY_READ, &mut root).is_err() { return v; }
-        for i in 0..5000 {
-            let mut name = [0u16; 256];
-            let mut n = name.len() as u32;
-            if RegEnumKeyExW(root, i, Some(PWSTR(name.as_mut_ptr())), &mut n, None, None, None, None).is_err() { break; }
-            v.push(String::from_utf16_lossy(&name[..n as usize]));
+fn apps() -> Vec<String> { apps_in(SETTINGS) }
+/// 标识里带反斜杠的（{已知文件夹}\a\b.exe）会被系统建成一层套一层的键，设置在最里面那层；中间几层是空的，不算应用
+fn apps_in(base: &str) -> Vec<String> {
+    let (mut todo, mut v) = (vec![String::new()], vec![]);
+    while let Some(at) = todo.pop() {
+        let path = if at.is_empty() { base.to_string() } else { format!("{base}\\{at}") };
+        let (mut k, mut values, mut subs) = (HKEY::default(), 0u32, vec![]);
+        unsafe {
+            if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(path), None, KEY_READ, &mut k).is_err() { continue; }
+            let _ = RegQueryInfoKeyW(k, None, None, None, None, None, None, Some(&mut values), None, None, None, None);
+            for i in 0..5000 {
+                let mut name = [0u16; 256];
+                let mut n = name.len() as u32;
+                if RegEnumKeyExW(k, i, Some(PWSTR(name.as_mut_ptr())), &mut n, None, None, None, None).is_err() { break; }
+                let name = String::from_utf16_lossy(&name[..n as usize]);
+                subs.push(if at.is_empty() { name } else { format!("{at}\\{name}") });
+            }
+            let _ = RegCloseKey(k);
         }
-        let _ = RegCloseKey(root);
+        if !at.is_empty() && (subs.is_empty() || values > 0) { v.push(at); }
+        todo.extend(subs);
     }
     v
 }
@@ -406,6 +416,18 @@ pub fn start(ui: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_apps() {
+        let base = format!("Software\\DeskGlazeTest{}", std::process::id());
+        let put = |k: &str| unsafe { let _ = RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(format!("{base}\\{k}")), w!("T"), REG_DWORD.0, Some(&1u32 as *const _ as _), 4); };
+        for k in ["MSEdge", "{1AC1}\\WindowsPowerShell\\v1.0\\powershell.exe", "{1AC1}\\charmap.exe"] { put(k); }
+        let mut v = apps_in(&base);
+        unsafe { let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(&base)); }
+        v.sort();
+        assert_eq!(v, ["MSEdge", "{1AC1}\\WindowsPowerShell\\v1.0\\powershell.exe", "{1AC1}\\charmap.exe"]);
+        assert!(apps_in(&base).is_empty());
+    }
 
     #[test]
     fn links() {

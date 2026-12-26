@@ -39,7 +39,7 @@ pub fn run() -> bool {
     if let Err(e) = copy_config(&new.with_file_name("PerfreeDock"), &new) {
         crate::config::log(&format!("迁移旧配置失败: {e}"));
     }
-    crate::sys::migrate_autostart();
+    crate::autostart::migrate();
     true
 }
 

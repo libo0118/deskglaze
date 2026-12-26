@@ -1,0 +1,25 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit 自动审核 PR 的设置
+language: zh-CN
+reviews:
+  profile: chill
+  high_level_summary: true
+  poem: false
+  auto_review:
+    enabled: true
+    drafts: false
+  path_filters:
+    - "!assets/**"
+    - "!Cargo.lock"
+  path_instructions:
+    - path: "src/**/*.rs"
+      instructions: |
+        这是用 Rust 和 windows crate 写的 Windows 11 桌面外壳（Dock + 顶栏），请重点检查：
+        - 隐私：窗口截图、剪贴板、通知、Wi-Fi 密码等内容不能在用户关闭对应功能后继续采集，也不能明文长期留在磁盘或写进日志。
+        - 界面线程不能被阻塞：截图、网络、枚举设备等耗时操作要放到后台线程；停稳后不应继续逐帧重画。
+        - unsafe 和 Win32 调用：句柄、GDI 对象、钩子、COM 对象要释放；检查返回值、缓冲区长度和窗口失效的情况。
+        - 退出、崩溃或 Explorer 重启后，任务栏、窗口透明度等系统状态要能恢复。
+        - 多显示器、不同缩放比例、Dock 在左右两侧时是否正常。
+        代码风格偏紧凑，不必提格式和换行方面的意见。
+    - path: "lang/*.ini"
+      instructions: 检查中英文两个文件的键是否一致，{0} 这类占位符是否对应。

@@ -377,6 +377,15 @@ fn black(px: &[u8]) -> bool {
     for p in px.chunks_exact(4).step_by(61) { n += 1; k += (p[0] < 4 && p[1] < 4 && p[2] < 4) as usize; }
     n > 0 && k * 2 >= n
 }
+/// 和上一帧相比，有没有整行或整列突然变成纯黑：只有一条取坏时，玻璃边上会闪一道黑
+fn striped(now: &[u8], old: &[u8], w: usize) -> bool {
+    if w == 0 || now.len() != old.len() { return false; }
+    let h = now.len() / 4 / w;
+    let dark = |px: &[u8], x: usize, y: usize| { let p = &px[(y * w + x) * 4..][..3]; p[0] < 4 && p[1] < 4 && p[2] < 4 };
+    let row = |px: &[u8], y: usize| (0..w).step_by(7).all(|x| dark(px, x, y));
+    let col = |px: &[u8], x: usize| (0..h).step_by(7).all(|y| dark(px, x, y));
+    (0..h).filter(|y| row(now, *y) && !row(old, *y)).take(4).count() == 4 || (0..w).filter(|x| col(now, *x) && !col(old, *x)).take(4).count() == 4
+}
 /// 取景范围：玻璃外扩一圈，给模糊采样留余地；不超出所在的屏 b
 fn reach(q: &Slot, b: &RECT) -> RECT {
     let f = |i: usize, far: bool| q.shapes.iter().map(move |(r, _)| if far { r[i] + r[i + 2] } else { r[i] });
@@ -529,7 +538,11 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                         None => (need, Duration::ZERO),
                     };
                     let ok = fi.take(r)?;
-                    if ok && VIEW.with(|v| black(&v.borrow().2)) && !seen.get(&q.id).is_some_and(|s| black(&s.px)) {
+                    let bad = |s: Option<&Seen>| VIEW.with(|v| {
+                        let v = v.borrow();
+                        black(&v.2) && !s.is_some_and(|s| black(&s.px)) || s.is_some_and(|s| s.r == r && striped(&v.2, &s.px, v.0 as usize))
+                    });
+                    if ok && bad(seen.get(&q.id)) {
                         if doubt.entry(q.id).or_insert_with(Instant::now).elapsed() < DOUBT {
                             // 留着上一帧，马上再取；新面板还没有上一帧，就先不画玻璃
                             if let Some(s) = seen.get_mut(&q.id) { (s.at, s.wait, s.due) = (Instant::now(), Duration::from_millis(16), true); }
@@ -659,6 +672,23 @@ mod tests {
         assert_eq!(frame.presented(false), Some(crate::NOTE_GLASS));
         frame.resize();
         assert!(!frame.pending);
+    }
+    #[test]
+    fn spots_black_stripes() {
+        let (w, h) = (90, 60);
+        let make = |f: &dyn Fn(usize, usize) -> u8| -> Vec<u8> { (0..w * h).flat_map(|i| { let c = f(i % w, i / w); [c, c, c, 255] }).collect() };
+        let old = make(&|x, y| (40 + x + y) as u8);
+        let cut = |f: &dyn Fn(usize, usize) -> bool| make(&|x, y| if f(x, y) { 0 } else { (40 + x + y) as u8 });
+        // 上、下、左、右少一条
+        for bad in [cut(&|_, y| y < 8), cut(&|_, y| y >= h - 8), cut(&|x, _| x < 8), cut(&|x, _| x >= w - 8)] {
+            assert!(striped(&bad, &old, w));
+            // 本来就黑的不算；恢复正常也不算
+            assert!(!striped(&bad, &bad, w) && !striped(&old, &bad, w));
+        }
+        // 没变、一根细线、没有贯穿的黑块（普通的黑窗口）、深色但不是纯黑
+        assert!(!striped(&old, &old, w) && !striped(&cut(&|_, y| y == 5), &old, w));
+        assert!(!striped(&cut(&|x, y| x < 60 && y < 40), &old, w) && !striped(&make(&|_, _| 18), &old, w));
+        assert!(!striped(&old[4..], &old, w) && !striped(&[], &[], 0));
     }
     #[test]
     fn spots_black_frames() {

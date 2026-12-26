@@ -316,7 +316,7 @@ fn tile((n, px): &Pixels) -> Option<Pixels> {
             for c in 0..3 {
                 let mut q = s[c] + base[c] * (1.0 - s[3] / 255.0);
                 q += if near > 0.0 { -q * near * 0.10 } else { (255.0 - q) * -near * 0.35 };
-                o[i + c] = (q * a).clamp(0.0, 255.0) as u8;
+                o[i + c] = (q.clamp(0.0, 255.0) * a) as u8;
             }
             o[i + 3] = (255.0 * a) as u8;
         }
@@ -358,6 +358,10 @@ mod tests {
         assert_eq!(at(&p, 2, 2), [0; 4]);
         // 空图标不处理
         assert!(tile(&make(|_, _| false)).is_none());
+        // 即使源像素存在 rgb > a，底板输出也必须保持合法预乘（rgb <= a）
+        let bad = (64, (0..64 * 64).flat_map(|i| { let (x, y) = ((i % 64) as f32 - 31.5, (i / 64) as f32 - 31.5); if x * x + y * y < 400.0 { [255, 200, 150, 80] } else { [0; 4] } }).collect());
+        let p = tile(&bad).unwrap();
+        assert!(p.1.chunks_exact(4).all(|px| px[..3].iter().all(|c| *c <= px[3])));
     }
     #[test]
     fn template_helpers() {

@@ -9,13 +9,27 @@ use crate::gfx::Gfx;
 use crate::popup::Popup;
 use crate::taskbar::AppBar;
 use crate::*;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::*;
 
 /// 一块显示器
 #[derive(Clone, Debug, PartialEq)]
-pub struct Info { /** 设备接口路径：插拔、重启后不变，用来记住设置 */ pub id: String, pub mon: isize, pub rect: RECT, pub scale: f32, pub primary: bool }
+pub struct Info { /** 设备接口路径：插拔、重启后不变，用来记住设置 */ pub id: String, pub mon: isize, pub rect: RECT, /** 界面的缩放：系统缩放再乘上设置里的界面缩放 */ pub scale: f32, /** 系统缩放 */ pub dpi: f32, /** 刷新率 */ pub hz: u32, pub primary: bool }
+
+/// 设置里的界面缩放（百分比），以及要不要再乘上 Windows 的「文本大小」
+static UI: AtomicU32 = AtomicU32::new(100);
+static FOLLOW: AtomicBool = AtomicBool::new(false);
+pub fn set_ui(k: f32, follow: bool) { UI.store((k * 100.0).round() as u32, SeqCst); FOLLOW.store(follow, SeqCst); }
+pub fn follows() -> bool { FOLLOW.load(SeqCst) }
+/// 界面在系统缩放之外再放大多少
+pub fn ui() -> f32 { UI.load(SeqCst) as f32 / 100.0 * if follows() { crate::sys::text_scale() } else { 1.0 } }
+/// 放得再大，屏幕也要容得下设置窗口，否则没法再调回来；本来就小的屏幕不额外放大
+fn fit_ui(dpi: f32, ui: f32, w: i32, h: i32) -> f32 {
+    let most = (w as f32 / dpi / 740.0).min(h as f32 / dpi / 480.0).max(1.0);
+    dpi * ui.min(most)
+}
 
 /// 所有显示器，主屏在最前，其余从左到右
 pub fn displays() -> Vec<Info> {
@@ -50,8 +64,18 @@ fn info(m: HMONITOR) -> Option<Info> {
         // 1 = EDD_GET_DEVICE_INTERFACE_NAME
         let got = EnumDisplayDevicesW(PCWSTR(i.szDevice.as_ptr()), 0, &mut d, 1).as_bool();
         let id = Some(text(&d.DeviceID)).filter(|s| got && !s.is_empty()).unwrap_or_else(|| text(&i.szDevice));
+        #[cfg(feature = "shot")]
+        let hz = 60;
+        #[cfg(not(feature = "shot"))]
+        let hz = {
+            let mut dm = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+            if EnumDisplaySettingsW(PCWSTR(i.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm).as_bool() && dm.dmDisplayFrequency > 1 {
+                dm.dmDisplayFrequency.clamp(30, 360)
+            } else { 60 }
+        };
         // 1 = MONITORINFOF_PRIMARY
-        Some(Info { id, mon: m.0 as isize, rect: i.monitorInfo.rcMonitor, scale: dx as f32 / 96.0, primary: i.monitorInfo.dwFlags & 1 != 0 })
+        let (r, dpi) = (i.monitorInfo.rcMonitor, dx as f32 / 96.0);
+        Some(Info { id, mon: m.0 as isize, rect: r, scale: fit_ui(dpi, ui(), r.right - r.left, r.bottom - r.top), dpi, hz, primary: i.monitorInfo.dwFlags & 1 != 0 })
     }
 }
 
@@ -101,11 +125,38 @@ pub fn mine(w: isize, me: isize, listers: &[isize]) -> bool { if listers.contain
 /// 窗口是否铺满整块屏（包含我们占用的区域）
 pub fn covers(r: RECT, s: RECT, zoomed: bool) -> bool { r == s || !zoomed && r.left <= s.left && r.top <= s.top && r.right >= s.right && r.bottom >= s.bottom }
 
+/// 开始菜单、搜索开着时系统不让别的程序切换前台窗口，点了 Dock 也出不来：先按 Esc 收起它。返回是否收起过
+fn close_start() -> bool {
+    let open = || tasks::class_of(unsafe { GetForegroundWindow() }) == "Windows.UI.Core.CoreWindow";
+    if !open() { return false; }
+    // 搜索框里有字时，第一下只清空文字
+    for _ in 0..2 {
+        tasks::keys(&[windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE]);
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(250) {
+            if !open() { return true; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    true
+}
+/// 桌面、开始菜单这类系统界面：本来就铺满整块屏，不算全屏或最大化的窗口
+pub fn is_shell(class: &str) -> bool { matches!(class, "Progman" | "WorkerW" | "Windows.UI.Core.CoreWindow" | "XamlExplorerHostIslandWindow" | "ForegroundStaging") }
+/// 窗口正铺满它所在的整块屏
+fn fills(h: HWND) -> bool {
+    let (mut r, mut i) = (RECT::default(), MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() });
+    unsafe {
+        IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && GetWindowRect(h, &mut r).is_ok()
+            && GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut i).as_bool() && covers(r, i.rcMonitor, IsZoomed(h).as_bool())
+    }
+}
+
 pub struct View {
     pub id: String,
     pub mon: isize,
     pub screen: RECT,
     pub scale: f32,
+    pub hz: u32,
     pub bar: Bar,
     pub dock: Dock,
     pub top: AppBar,
@@ -127,14 +178,15 @@ impl View {
         // 占位窗口从不显示，挪过去只是让系统知道它属于哪块屏
         for h in edge { unsafe { let _ = SetWindowPos(h, None, i.rect.left, i.rect.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); } }
         Ok(View {
-            id: i.id.clone(), mon: i.mon, screen: i.rect, scale: i.scale, bar, dock, top: AppBar::new(edge[0], ABE_TOP), bot: AppBar::new(edge[1], ABE_BOTTOM), edge,
+            id: i.id.clone(), mon: i.mon, screen: i.rect, scale: i.scale, hz: i.hz, bar, dock, top: AppBar::new(edge[0], ABE_TOP), bot: AppBar::new(edge[1], ABE_BOTTOM), edge,
             full: false, full_win: 0, pop: None, sub: None, pop_from: String::new(), pressed: String::new(), closed_at: None,
         })
     }
     fn has(&self, h: isize) -> bool {
-        [&self.bar.surf, &self.dock.surf, &self.dock.sensor, &self.dock.desk_l, &self.dock.desk_r].into_iter().chain([&self.pop, &self.sub].into_iter().flatten().map(|p| &p.surf)).any(|s| s.hwnd.0 as isize == h)
+        [&self.bar.surf, &self.bar.sensor, &self.dock.surf, &self.dock.sensor, &self.dock.desk_l, &self.dock.desk_r].into_iter().any(|s| s.hwnd.0 as isize == h)
+            || [&self.pop, &self.sub].into_iter().flatten().any(|p| p.has_hwnd(h))
     }
-    fn is(&self, i: &Info) -> bool { self.id == i.id && self.mon == i.mon && self.screen == i.rect && self.scale == i.scale }
+    fn is(&self, i: &Info) -> bool { self.id == i.id && self.mon == i.mon && self.screen == i.rect && self.scale == i.scale && self.hz == i.hz }
 }
 impl Drop for View {
     fn drop(&mut self) {
@@ -172,6 +224,7 @@ impl App {
         swap(&mut self.mon, &mut v.mon);
         swap(&mut self.screen, &mut v.screen);
         swap(&mut self.scale, &mut v.scale);
+        swap(&mut self.hz, &mut v.hz);
         swap(&mut self.bar, &mut v.bar);
         swap(&mut self.dock, &mut v.dock);
         swap(&mut self.top, &mut v.top);
@@ -253,11 +306,15 @@ impl App {
             .filter(|(id, _)| { let (b, d) = c.on_screen(id); c.dock && d || c.bar && b && c.in_zones("tasks") }).map(|v| v.1).collect()
     }
     /// 当前这块屏要不要列出这个窗口
-    pub fn lists(&self, w: &tasks::Win) -> bool { self.rest.is_empty() || !self.cfg.wins_here || mine(w.mon, self.mon, &self.listers) }
+    pub fn lists(&self, w: &tasks::Win) -> bool { !w.away && (self.rest.is_empty() || !self.cfg.wins_here || mine(w.mon, self.mon, &self.listers)) }
     /// 当前这块屏上最前面的窗口。只有一块屏时就是前台窗口；没有时为 0
     pub fn front(&self) -> isize {
         if self.rest.is_empty() || self.fg != 0 && mon_of(self.fg) == self.mon { return self.fg; }
-        self.mru.iter().copied().find(|h| self.wins.iter().any(|w| w.hwnd == *h && w.mon == self.mon) && !unsafe { IsIconic(tasks::hw(*h)) }.as_bool()).unwrap_or(0)
+        self.recent()
+    }
+    /// 这块屏上最近用过、还露着的应用窗口；没有时为 0
+    pub fn recent(&self) -> isize {
+        self.mru.iter().copied().find(|h| self.wins.iter().any(|w| w.hwnd == *h && w.mon == self.mon) && !unsafe { IsIconic(tasks::hw(*h)) }.as_bool() && !(self.cfg.desk_here && tasks::cloaked(tasks::hw(*h)) != 0)).unwrap_or(0)
     }
 
     /// 这块屏被全屏窗口占着时是哪个窗口；0 没有
@@ -268,10 +325,12 @@ impl App {
         let h = f.0 as isize;
         let rect = |h: isize| { let mut r = RECT::default(); unsafe { let _ = GetWindowRect(tasks::hw(h), &mut r); } r };
         let own = h != 0 && taskbar::pid_of(f) == std::process::id();
-        let shell = h == 0 || matches!(tasks::class_of(f).as_str(), "Progman" | "WorkerW" | "Windows.UI.Core.CoreWindow" | "XamlExplorerHostIslandWindow" | "ForegroundStaging");
-        // 顶栏自动隐藏时不占地方，最大化的无边框窗口正好铺满整块屏，这不是全屏
+        let shell = h == 0 || is_shell(&tasks::class_of(f));
+        // 顶栏自动隐藏、Dock 悬浮时不占地方，最大化的无边框窗口正好铺满整块屏，这不是全屏
+        let c = &self.cfg;
+        let free = c.bar_on() && c.bar_autohide || c.dock_on() && c.dock_float && !c.autohide;
         let zoomed = unsafe { IsZoomed(f) }.as_bool();
-        if !own && !shell && !(zoomed && self.cfg.bar_on() && self.cfg.bar_autohide) && covers(rect(h), self.screen, zoomed) { return h; }
+        if !own && !shell && !(zoomed && free) && covers(rect(h), self.screen, zoomed) { return h; }
         // 焦点去了别的屏：这里的全屏窗口还在最上面就保持，免得点一下副屏顶栏就盖到视频上
         let k = self.full_win;
         if self.rest.is_empty() || k == 0 || !shell && mon_of(h) == self.mon { return 0; }
@@ -282,11 +341,32 @@ impl App {
         if still { k } else { 0 }
     }
 
+    /// 打开或切到别的应用前调用：收起开始菜单，再从铺满屏幕的游戏手里接过焦点
+    pub fn step_out(&self) {
+        if cfg!(feature = "shot") { return; }
+        if !close_start() { return self.take_front(); }
+        // 开始菜单收起时焦点回到了游戏，等它处理完「激活」再接走，否则它会晚一步置顶
+        std::thread::sleep(Duration::from_millis(60));
+        self.take_front();
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    /// 后面是铺满屏幕的游戏时，先把焦点接到自己手里，和点系统任务栏一样。
+    /// 要在收起面板之前调用：收起时焦点会还给游戏，很多窗口化全屏的游戏一拿到焦点就置顶，把 Dock 和要打开的应用都压在下面
+    pub fn take_front(&self) {
+        if cfg!(feature = "shot") { return; }
+        // 开始菜单、我们的面板不在窗口列表里，这里找到的是它们后面的那个
+        let Some(k) = self.mru.iter().copied().find(|h| self.wins.iter().any(|w| w.hwnd == *h)) else { return };
+        if !fills(tasks::hw(k)) { return; }
+        let (d, b) = (&self.dock.surf, &self.bar.surf);
+        let Some(s) = [(self.cfg.dock_on(), d), (self.cfg.bar_on(), b)].into_iter().find(|(on, s)| *on && s.shown.get()).map(|x| x.1) else { return };
+        unsafe { let _ = SetForegroundWindow(s.hwnd); }
+    }
+
     /// 接上的显示器与现在的界面不一致
     pub fn moved(&self, all: &[Info]) -> bool {
         let n = pick_home(all, &self.cfg.home);
         let i = &all[n];
-        i.id != self.id || i.mon != self.mon || i.rect != self.screen || i.scale != self.scale || self.stale(all)
+        i.id != self.id || i.mon != self.mon || i.rect != self.screen || i.scale != self.scale || i.hz != self.hz || self.stale(all)
     }
     /// 主位以外的屏有没有变
     pub fn stale(&self, all: &[Info]) -> bool {
@@ -309,7 +389,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn at(id: &str, x: i32, primary: bool) -> Info { Info { id: id.into(), mon: x as isize + 1, rect: RECT { left: x, top: 0, right: x + 1920, bottom: 1080 }, scale: 1.0, primary } }
+    fn at(id: &str, x: i32, primary: bool) -> Info { Info { id: id.into(), mon: x as isize + 1, rect: RECT { left: x, top: 0, right: x + 1920, bottom: 1080 }, scale: 1.0, dpi: 1.0, hz: 60, primary } }
     #[test]
     fn home_screen() {
         let v = [at("a", 0, true), at("b", -1920, false)];
@@ -333,6 +413,15 @@ mod tests {
         assert_eq!(kept(None, 2, 2, |_| true), 2);
         assert_eq!(kept(Some((1, 1)), 2, 2, |_| true), 2);
         assert_eq!(kept(Some((1, 2)), 2, 2, |m| m != 1), 2);
+    }
+    #[test]
+    fn ui_scale() {
+        // 14 英寸 2880×1800、系统缩放 250%：能放大到 150%，再大设置窗口就放不下了
+        assert_eq!(fit_ui(2.5, 1.5, 2880, 1800), 3.75);
+        assert_eq!(fit_ui(2.5, 2.25, 2880, 1800), 3.75);
+        assert_eq!((fit_ui(1.0, 0.75, 1920, 1080), fit_ui(1.0, 2.25, 1920, 1080)), (0.75, 2.25));
+        // 屏幕本来就小：不放大，但仍可以缩小
+        assert_eq!((fit_ui(2.0, 1.5, 1280, 800), fit_ui(2.0, 0.75, 1280, 800)), (2.0, 1.5));
     }
     #[test]
     fn full_screen() {

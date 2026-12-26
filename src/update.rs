@@ -1,4 +1,4 @@
-//! 在线更新：每天向 GitHub 问一次最新发布，有新版本时弹横幅；下载、安装都要主人点了才做。
+//! 在线更新：每小时向 GitHub 问一次最新发布，有新版本时弹横幅，同一个版本一天只弹一次；下载、安装都要主人点了才做。
 //!
 //! 安全约束，修改时务必保持：
 //! - exe 没有代码签名，唯一的凭据是 GitHub 接口给出的 SHA-256。它只认直连 api.github.com 取到的，
@@ -25,7 +25,6 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const REPO: &str = "libo0118/deskglaze";
-const DAY: u64 = 86400;
 const MAX_ZIP: usize = 16 << 20;
 const MAX_EXE: usize = 32 << 20;
 const EXE: &str = "deskglaze.exe";
@@ -113,7 +112,7 @@ fn latest(src: usize, own: &str) -> Result<(Rel, bool), String> {
 
 fn tmp_dir() -> PathBuf { crate::config::dir().join("update") }
 fn zip_file() -> PathBuf { tmp_dir().join("update.zip") }
-/// 几个小标记：last 上次查到结果的时间，seen 已经提醒过的版本，failed 上次更新退回了
+/// 几个小标记：last 上次查到结果的时间（只用来显示），seen 最近提醒过的版本和日期，failed 上次更新退回了
 fn state() -> PathBuf { crate::config::dir().join("update.ini") }
 fn recall(k: &str) -> Option<String> { std::fs::read_to_string(state()).ok()?.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=').map(String::from)) }
 fn keep(k: &str, v: &str) {
@@ -126,8 +125,9 @@ fn keep(k: &str, v: &str) {
 }
 fn unix() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 fn last() -> u64 { recall("last").and_then(|v| v.parse().ok()).unwrap_or(0) }
-/// 时钟被往回调过也算到期
-fn due(last: u64, now: u64) -> bool { now < last || now - last >= DAY }
+/// 提醒过的记号：版本加当地日期。换了版本或过了零点就对不上，会再提醒
+fn mark(tag: &str, t: &SYSTEMTIME) -> String { format!("{tag} {:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay) }
+fn today(tag: &str) -> String { mark(tag, &unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }) }
 
 /// 后台执行，结束后通知界面；线程起不来就回到 back
 fn go(ui: isize, back: Stage, f: impl FnOnce() + Send + 'static) {
@@ -155,10 +155,10 @@ fn check(ui: isize, src: usize, own: String, asked: bool) {
             Ok((r, far)) => {
                 u.far = far;
                 let new = r.ver > mine();
-                // 加速站说没有新版本不算数，下个小时再问；有新版本但没拿到校验值也一样
+                // 加速站说没有新版本不算数，不更新检查时间；有新版本但没拿到校验值也一样
                 let sure = !far && (!new || r.file.is_some());
                 // 主人自己点的检查，结果就在眼前，不再弹横幅
-                if new && asked { keep("seen", &r.tag); }
+                if new && asked { keep("seen", &today(&r.tag)); }
                 // 先前拿到过校验值的，不被这次没有的盖掉
                 let better = u.rel.as_ref().is_some_and(|o| o.file.is_some() && (o.ver > r.ver || o.ver == r.ver && r.file.is_none()));
                 if !better { u.rel = new.then_some(r); }
@@ -527,7 +527,7 @@ impl Up {
 }
 
 impl App {
-    /// 启动半分钟后第一次，之后每小时醒一次，看看是否满一天
+    /// 启动半分钟后第一次，之后每小时查一次
     pub fn update_tick(&mut self) {
         self.timer(T_UPDATE, 3_600_000);
         if UP.lock().unwrap().stage == Stage::Idle { tidy(); }
@@ -536,7 +536,7 @@ impl App {
             let mut u = UP.lock().unwrap();
             u.err = t!("update.back", show(mine()));
             u.say = Some((u.err.clone(), t!("update.view").into()));
-        } else if self.cfg.update && due(last(), unix()) { self.update_do(0, false); }
+        } else if self.cfg.update { self.update_do(0, false); }
         self.update_note();
     }
     /// 0 检查 1 下载 2 安装；asked 是主人自己点的
@@ -556,9 +556,10 @@ impl App {
             if open { u.say = None; }
             if !self.cfg.own_toasts || self.cfg.dnd || self.full { return; }
             if let Some((t, b)) = u.say.take() { (NOTE_SEE, t, b) } else {
-                let Some(r) = u.rel.as_ref().filter(|r| u.stage == Stage::Idle && recall("seen").as_deref() != Some(&r.tag)) else { return };
-                // 同一个版本只提醒一次
-                keep("seen", &r.tag);
+                // 关了自动检查就不主动提醒，手动查到的在设置页里看
+                let Some(r) = u.rel.as_ref().filter(|r| self.cfg.update && u.stage == Stage::Idle && recall("seen") != Some(today(&r.tag))) else { return };
+                // 同一个版本一天只提醒一次
+                keep("seen", &today(&r.tag));
                 let ok = r.file.is_some();
                 (if ok { NOTE_GET } else { NOTE_SEE }, t!("update.found", show(r.ver)), if ok { t!("update.found.go") } else { t!("update.view") }.into())
             }
@@ -599,7 +600,15 @@ mod tests {
         assert!(ver("0.10.0") > ver("0.9.9") && ver("1.0.0") > ver("0.99.99") && ver("0.1.0") == Some((0, 1, 0)));
         for s in ["", "1", "1.2", "1.2.3.4", "1.2.x", "1.2.-3", "1.2.3-beta", "+1.2.3", "1..3", "1.2.9999999"] { assert_eq!(ver(s), None, "{s}"); }
         assert!(mine() < (1000, 0, 0), "Cargo.toml 的版本号要能解析");
-        assert!(due(0, DAY) && !due(100, DAY) && due(DAY, DAY - 1));
+    }
+    #[test]
+    fn once_a_day() {
+        let at = |m, d, h| SYSTEMTIME { wYear: 2026, wMonth: m, wDay: d, wHour: h, ..Default::default() };
+        let seen = mark("v0.2.0", &at(1, 11, 0));
+        assert_eq!(seen, mark("v0.2.0", &at(1, 11, 23)), "同一天不再提醒");
+        assert_ne!(seen, mark("v0.2.0", &at(1, 12, 0)), "第二天再提醒");
+        assert_ne!(seen, mark("v0.2.0", &at(11, 1, 0)), "月和日不能混在一起");
+        assert_ne!(seen, mark("v0.2.1", &at(1, 11, 1)), "又出了新版本马上提醒");
     }
     #[test]
     fn release() {

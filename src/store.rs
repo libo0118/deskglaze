@@ -1,4 +1,4 @@
-//! 在线安装插件。
+//! 插件商店。
 //!
 //! 插件在单独的仓库里，合并后自动生成清单 index.txt，记着提交号和每个文件的 SHA-256。
 //! 清单只从 GitHub 或 jsDelivr 取；文件可以走任意加速源，但校验值对不上就丢弃，所以加速源不需要被信任。
@@ -15,21 +15,33 @@ pub const SOURCES: [&str; 6] = ["source.auto", "GitHub", "jsDelivr", "source.mir
 const REPO: &str = "perfree/deskglaze-plugins";
 pub const HOME: &str = "https://github.com/perfree/deskglaze-plugins";
 const FAST: [&str; 2] = ["https://gh-proxy.com/", "https://ghproxy.net/"];
-/// 分类；清单里写的不在其中时归入最后一个
-/// 各分类显示的名称，与 KINDS 一一对应；清单里写的始终是中文
-pub const NAMES: [&str; 6] = ["store.kind.system", "store.kind.music", "store.kind.time", "store.kind.work", "store.kind.life", "store.kind.other"];
-pub const KINDS: [&str; 6] = ["系统", "音乐", "时间", "效率", "生活", "其他"];
-const BIG: usize = 1 << 20;
+/// 有哪些分类由清单决定（开头的 tag= 行，以及插件自己写的）。这里只是旧清单、离线时的先后和译名，新增分类不用改
+const NAMES: [&str; 7] = ["store.kind.system", "store.kind.music", "store.kind.time", "store.kind.work", "store.kind.life", "store.kind.theme", "store.kind.other"];
+const KINDS: [&str; 7] = ["系统", "音乐", "时间", "效率", "生活", "主题", "其他"];
+/// 没写分类的归到这里，始终排在最后
+const OTHER: &str = "其他";
+/// 筛选条里不是分类的那一项：商店里是已安装，插件页是已启用
+pub const HAVE: &str = ":have";
+/// 插件写的分类；没写的是「其他」
+pub fn kind(s: &str) -> String {
+    let s: String = s.trim().trim_start_matches(':').chars().filter(|c| !c.is_control()).take(12).collect();
+    if s.is_empty() { OTHER.into() } else { s }
+}
+/// 清单开头列出的一个分类：插件里写的名字，以及各语言的译名（语言, 名称）
+#[derive(Clone, Debug, PartialEq)]
+pub struct Kind { key: String, names: Vec<(String, String)> }
+/// 单个文件最大多少。插件仓库只收到 1 MB：0.2.2 及更早的版本遇到更大的，整个商店都打不开
+const BIG: usize = 4 << 20;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Have { No, Same, Differs }
 #[derive(Clone, Debug, PartialEq)]
 pub struct File { pub name: String, pub sha: String, pub size: usize }
 #[derive(Clone, Debug, PartialEq)]
-pub struct Entry { pub id: String, pub name: String, pub desc: String, pub by: String, /** KINDS 的序号 */ pub kind: usize, pub run: bool, pub files: Vec<File>, pub icon: Option<File>, pub preview: Option<File>, pub have: Have }
+pub struct Entry { pub id: String, pub name: String, pub desc: String, pub by: String, /** 分类，照清单里写的 */ pub kind: String, pub run: bool, pub version: String, /** 至少需要的能力版本 */ pub api: u32, /** 声明的权限 */ pub perms: Vec<String>, pub files: Vec<File>, pub icon: Option<File>, pub preview: Option<File>, pub have: Have }
 #[derive(Default)]
-pub struct Shop { pub list: Vec<Entry>, pub loading: bool, pub err: String, pub late: bool, /** 已经下载好的图片（校验值） */ pub pics: Vec<String>, /** 没下载到的（下载源 + 校验值），刷新或换源后再试 */ fail: Vec<String>, pub busy: Option<String>, tag: String, when: Option<Instant> }
-pub static SHOP: Mutex<Shop> = Mutex::new(Shop { list: vec![], loading: false, err: String::new(), late: false, pics: vec![], fail: vec![], busy: None, tag: String::new(), when: None });
+pub struct Shop { pub list: Vec<Entry>, pub loading: bool, pub err: String, pub late: bool, /** 已经下载好的图片（校验值） */ pub pics: Vec<String>, /** 没下载到的（下载源 + 校验值，什么时候），过一会儿、刷新或换源后再试 */ fail: Vec<(String, Instant)>, pub busy: Option<String>, tag: String, kinds: Vec<Kind>, /** 清单开头 top= 指定的推荐插件 */ pub top: String, when: Option<Instant> }
+pub static SHOP: Mutex<Shop> = Mutex::new(Shop { list: vec![], loading: false, err: String::new(), late: false, pics: vec![], fail: vec![], busy: None, tag: String::new(), kinds: vec![], top: String::new(), when: None });
 
 fn old_dir() -> PathBuf { crate::config::dir().join("plugins-old") }
 fn pic_dir() -> PathBuf { crate::config::dir().join("store-cache") }
@@ -40,39 +52,65 @@ fn tmp_dir() -> PathBuf { crate::config::dir().join("plugins-tmp") }
 fn plain(s: &str) -> bool { !s.is_empty() && s.len() <= 64 && !s.starts_with('.') && !s.ends_with('.') && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) }
 
 impl Entry {
-    /// 名称、说明、作者、分类里包含每一个搜索词；pick：0 全部，1 已安装，之后是各分类
-    pub fn fits(&self, pick: usize, find: &str) -> bool {
-        let all = format!("{} {} {} {} {} {}", self.name, self.desc, self.by, self.id, KINDS[self.kind], crate::lang::tr(NAMES[self.kind])).to_lowercase();
-        (match pick { 0 => true, 1 => self.have != Have::No, n => self.kind == n - 2 }) && find.to_lowercase().split_whitespace().all(|w| all.contains(w))
+    /// 这个程序太旧，装了也用不了
+    pub fn too_new(&self) -> bool { crate::plugin::above(self.api) }
+}
+impl Shop {
+    /// 分类显示的名称：清单里的译名，其次是程序自带的，都没有就照原样
+    pub fn label(&self, key: &str) -> String { self.label_in(crate::lang::code(), key) }
+    fn label_in(&self, code: &str, key: &str) -> String {
+        if let Some(n) = self.kinds.iter().find(|k| k.key == key).and_then(|k| k.names.iter().find(|n| n.0 == code)) { return n.1.clone(); }
+        KINDS.iter().position(|k| *k == key).map_or(key, |i| crate::lang::tr(NAMES[i])).into()
+    }
+    /// 所有分类 (分类, 显示的名称, 几个插件)。先照清单的顺序，再是自带的，最后是只有插件写了的；「其他」总在末尾
+    pub fn kinds(&self, used: &[&str]) -> Vec<(String, String, usize)> {
+        let mut v: Vec<&str> = vec![];
+        for k in self.kinds.iter().map(|k| k.key.as_str()).chain(KINDS).chain(used.iter().copied()).filter(|k| *k != OTHER) { if !v.contains(&k) { v.push(k); } }
+        v.push(OTHER);
+        v.into_iter().map(|k| (k.into(), self.label(k), used.iter().filter(|u| **u == k).count())).collect()
+    }
+    /// 名称、说明、作者、分类里包含每一个搜索词；pick：空是全部，HAVE 是已安装，其他是分类
+    pub fn fits(&self, e: &Entry, pick: &str, find: &str) -> bool {
+        let all = format!("{} {} {} {} {} {}", e.name, e.desc, e.by, e.id, e.kind, self.label(&e.kind)).to_lowercase();
+        (match pick { "" => true, HAVE => e.have != Have::No, k => e.kind == k }) && find.to_lowercase().split_whitespace().all(|w| all.contains(w))
     }
 }
 
-struct Index { tag: String, time: u64, list: Vec<Entry> }
+struct Index { tag: String, time: u64, top: String, kinds: Vec<Kind>, list: Vec<Entry> }
 fn parse(s: &str) -> Option<Index> { parse_in(crate::lang::code(), s) }
 fn parse_in(code: &str, s: &str) -> Option<Index> {
-    let (mut tag, mut time, mut v) = (String::new(), 0, Vec::<Entry>::new());
+    let (mut tag, mut time, mut top, mut kinds, mut v) = (String::new(), 0, String::new(), Vec::<Kind>::new(), Vec::<Entry>::new());
     for l in s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         if let Some(id) = l.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             if !plain(id) { return None; }
-            v.push(Entry { id: id.into(), name: id.into(), desc: String::new(), by: String::new(), kind: KINDS.len() - 1, run: false, files: vec![], icon: None, preview: None, have: Have::No });
+            v.push(Entry { id: id.into(), name: id.into(), desc: String::new(), by: String::new(), kind: OTHER.into(), run: false, version: String::new(), api: 0, perms: vec![], files: vec![], icon: None, preview: None, have: Have::No });
             continue;
         }
         let (k, x) = l.split_once('=')?;
+        // 开头的 tag= 列出有哪些分类，跟着的 tag.en= 是它的译名；以前的版本会跳过
+        if v.is_empty() {
+            if k == "tag" && kinds.len() < 32 { kinds.push(Kind { key: kind(x), names: vec![] }); }
+            if let (Some(c), Some(k)) = (k.strip_prefix("tag."), kinds.last_mut()) { k.names.push((c.into(), x.trim().chars().take(24).collect())); }
+        }
         // name.en= 这样的行只在对应语言下使用；清单里排在原文后面，直接盖掉
         let k = match k.split_once('.') { Some((k, c)) if c == code => k, Some(_) => continue, None => k };
         match (k, v.last_mut()) {
             ("ref", None) => tag = x.into(),
             ("time", None) => time = x.parse().ok()?,
+            ("top", None) => top = x.into(),
             ("author", Some(e)) => e.by = x.chars().take(24).collect(),
             ("name", Some(e)) => e.name = x.chars().take(24).collect(),
             ("desc", Some(e)) => e.desc = x.into(),
-            ("tag", Some(e)) => e.kind = KINDS.iter().position(|t| *t == x).unwrap_or(KINDS.len() - 1),
+            ("tag", Some(e)) => e.kind = kind(x),
             ("run", Some(e)) => e.run = x == "1",
+            ("version", Some(e)) => e.version = crate::plugin::ver(x),
+            ("api", Some(e)) => e.api = x.parse().unwrap_or(0),
+            ("permissions", Some(e)) => e.perms = crate::plugin::perms(x),
             // 图片只在商店里显示，不随插件安装
             (k @ ("file" | "icon" | "preview"), Some(e)) => {
                 let p: Vec<_> = x.split('|').collect();
                 let [name, sha, size] = p[..] else { return None };
-                let size = size.parse().ok().filter(|n| *n <= BIG)?;
+                let size = size.parse().ok()?;
                 if !plain(name) || sha.len() != 64 { return None; }
                 if !sha.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) { return None; }
                 let f = File { name: name.into(), sha: sha.into(), size };
@@ -88,7 +126,12 @@ fn parse_in(code: &str, s: &str) -> Option<Index> {
         }
     }
     let ok = |e: &Entry| (1..=20).contains(&e.files.len()) && e.files.iter().any(|f| f.name == "plugin.ini");
-    (plain(&tag) && v.iter().all(ok)).then_some(Index { tag, time, list: v })
+    if !plain(&tag) || !v.iter().all(ok) { return None; }
+    // 文件太大的只跳过那一个插件，图片太大就不显示，其他的照常
+    let fits = |f: &File| f.size <= BIG;
+    v.retain(|e| e.files.iter().all(fits));
+    for e in &mut v { e.icon = e.icon.take().filter(fits); e.preview = e.preview.take().filter(fits); }
+    Some(Index { tag, time, top, kinds, list: v })
 }
 
 pub fn sha(b: &[u8]) -> String {
@@ -136,7 +179,9 @@ pub fn mirrors(src: usize, own: &str) -> Vec<String> {
     }
 }
 /// 返回内容和它来自第几个地址
-fn fetch(v: &[String], dir: &Path, good: impl Fn(&[u8]) -> bool) -> Result<(Vec<u8>, usize), String> { grab(v, dir, BIG, 7, "application/vnd.github.raw", good) }
+fn fetch(v: &[String], dir: &Path, good: impl Fn(&[u8]) -> bool) -> Result<(Vec<u8>, usize), String> { load(v, dir, 0, good) }
+/// size 是文件多大：大的多给些时间，按每秒 32 KB 算；连不上、卡住不动的仍然很快换下一个地址
+fn load(v: &[String], dir: &Path, size: usize, good: impl Fn(&[u8]) -> bool) -> Result<(Vec<u8>, usize), String> { grab(v, dir, BIG, 7 + (size >> 15) as u32, "application/vnd.github.raw", good) }
 /// max 是大小上限，secs 是每个地址最多用的秒数，kind 是想要的内容类型
 pub fn grab(v: &[String], dir: &Path, max: usize, secs: u32, kind: &str, good: impl Fn(&[u8]) -> bool) -> Result<(Vec<u8>, usize), String> {
     let mut bad = false;
@@ -156,6 +201,8 @@ pub fn grab(v: &[String], dir: &Path, max: usize, secs: u32, kind: &str, good: i
 fn tell(ui: isize, what: usize) { unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(what), LPARAM(0)); } }
 fn go(ui: isize, f: impl FnOnce() + Send + 'static) -> bool { std::thread::Builder::new().stack_size(256 * 1024).spawn(move || { f(); tell(ui, crate::NOTE_STORE); }).is_ok() }
 
+/// 图片没下载到，隔多久再试：网络只是断了一下的，不用等到重新打开
+const AGAIN: Duration = Duration::from_secs(20);
 /// 一张要显示的图片
 struct Want { id: String, file: File, tag: String, src: usize, own: String }
 /// 等着下载的和正在下载的
@@ -164,7 +211,8 @@ static LINE: Mutex<Line> = Mutex::new(Line { q: vec![], now: vec![], running: 0 
 
 /// 卡片滚动到眼前才调用：排队下载图片。返回是否还在加载（false 表示没有下载到）
 pub fn want(s: &Shop, ui: isize, id: &str, f: &File, src: usize, own: &str) -> bool {
-    if s.fail.contains(&format!("{src}{}", f.sha)) { return false; }
+    let key = format!("{src}{}", f.sha);
+    if s.fail.iter().any(|x| x.0 == key && x.1.elapsed() < AGAIN) { return false; }
     let mut l = LINE.lock().unwrap();
     if l.now.contains(&f.sha) || l.q.iter().any(|w| w.file.sha == f.sha) { return true; }
     l.q.push(Want { id: id.into(), file: f.clone(), tag: s.tag.clone(), src, own: own.into() });
@@ -212,7 +260,9 @@ fn pics(mut left: Vec<Want>) {
         }
         mark(&mut left);
     }
-    SHOP.lock().unwrap().fail.extend(left.iter().map(|w| format!("{}{}", w.src, w.file.sha)));
+    let mut s = SHOP.lock().unwrap();
+    s.fail.retain(|x| x.1.elapsed() < AGAIN);
+    s.fail.extend(left.iter().map(|w| (format!("{}{}", w.src, w.file.sha), Instant::now())));
 }
 /// 删掉清单里已经没有的图片
 fn tidy(list: &[Entry]) {
@@ -223,8 +273,13 @@ fn tidy(list: &[Entry]) {
 const INDEX: &str = "index.txt";
 fn show(x: &Index) {
     let mut s = SHOP.lock().unwrap();
-    (s.tag, s.list) = (x.tag.clone(), x.list.clone());
+    (s.tag, s.top, s.kinds, s.list) = (x.tag.clone(), x.top.clone(), x.kinds.clone(), x.list.clone());
     for e in &mut s.list { e.have = check(e); }
+}
+/// 插件页也要用分类和还有几个没装：商店还没打开过时，先用上次存下的清单，不联网
+pub fn warm() {
+    if !SHOP.lock().unwrap().list.is_empty() { return scan(); }
+    if let Some(x) = std::fs::read_to_string(pic_dir().join(INDEX)).ok().and_then(|t| parse(&t)) { show(&x); }
 }
 /// 最新的清单 (内容, 是否可能过时)。都来自 GitHub 或 jsDelivr
 fn latest() -> Option<(String, bool)> {
@@ -279,13 +334,13 @@ pub fn install(ui: isize, id: &str, src: usize, own: &str) {
     let (e, tag) = {
         let mut s = SHOP.lock().unwrap();
         if s.busy.is_some() { return; }
-        let Some(e) = s.list.iter().find(|e| e.id == id).cloned() else { return };
+        let Some(e) = s.list.iter().find(|e| e.id == id && !e.too_new()).cloned() else { return };
         (s.busy, s.err) = (Some(id.into()), String::new());
         (e, s.tag.clone())
     };
     let own = own.to_string();
     let ok = go(ui, move || {
-        let r = put(&e, |f| fetch(&urls(src, &own, &tag, &format!("plugins/{}/{}", e.id, f.name)), &tmp_dir(), |b| b.len() == f.size && sha(b) == f.sha).map(|x| x.0));
+        let r = put(&e, |f| load(&urls(src, &own, &tag, &format!("plugins/{}/{}", e.id, f.name)), &tmp_dir(), f.size, |b| b.len() == f.size && sha(b) == f.sha).map(|x| x.0));
         let mut s = SHOP.lock().unwrap();
         s.busy = None;
         if let Err(x) = r { s.err = t!("store.err.install", e.name, x); }
@@ -327,9 +382,45 @@ mod tests {
     fn find() {
         let h = "a".repeat(64);
         let x = parse(&format!("ref=v\n[todo]\nname=待办清单\ndesc=记事\ntag=效率\nfile=plugin.ini|{h}|5\n[b]\nname=B\ntag=没见过\nfile=plugin.ini|{h}|5\n")).unwrap().list;
-        let ids = |p, f: &str| x.iter().filter(|e| e.fits(p, f)).map(|e| e.id.as_str()).collect::<Vec<_>>();
-        assert_eq!((ids(0, ""), ids(1, ""), ids(5, ""), ids(7, "")), (vec!["todo", "b"], vec![], vec!["todo"], vec!["b"]));
-        assert_eq!((ids(0, " TODO 记事 "), ids(0, "效率"), ids(0, "待办 没有")), (vec!["todo"], vec!["todo"], vec![]));
+        let s = Shop::default();
+        let ids = |p: &str, f: &str| x.iter().filter(|e| s.fits(e, p, f)).map(|e| e.id.as_str()).collect::<Vec<_>>();
+        assert_eq!((ids("", ""), ids(HAVE, ""), ids("效率", ""), ids("没见过", "")), (vec!["todo", "b"], vec![], vec!["todo"], vec!["b"]));
+        assert_eq!((ids("", " TODO 记事 "), ids("", "效率"), ids("", "待办 没有")), (vec!["todo"], vec!["todo"], vec![]));
+    }
+    #[test]
+    fn kinds() {
+        let f = format!("file=plugin.ini|{}|5\n", "a".repeat(64));
+        // 清单开头列出的分类：先后、译名都听它的
+        let x = parse(&format!("ref=v\ntag=游戏\ntag.en=Games\ntag=其他\ntag=系统\ntag.en=PC\n\n[a]\ntag=游戏\n{f}[b]\ntag=新的\n{f}[c]\n{f}")).unwrap();
+        let s = Shop { kinds: x.kinds, ..Default::default() };
+        let used: Vec<&str> = x.list.iter().map(|e| e.kind.as_str()).collect();
+        let v = s.kinds(&used);
+        assert_eq!(v.iter().map(|k| k.0.as_str()).collect::<Vec<_>>(), ["游戏", "系统", "音乐", "时间", "效率", "生活", "主题", "新的", "其他"]);
+        assert_eq!(v.iter().filter(|k| k.2 > 0).map(|k| (k.0.as_str(), k.2)).collect::<Vec<_>>(), [("游戏", 1), ("新的", 1), ("其他", 1)]);
+        assert_eq!((s.label_in("en", "游戏"), s.label_in("en", "系统"), s.label_in("zh", "游戏"), s.label_in("en", "新的")), ("Games".into(), "PC".into(), "游戏".into(), "新的".into()));
+        // 旧清单没有列：用自带的先后，插件写的新分类照样有
+        let v = Shop::default().kinds(&["新的", "音乐"]);
+        assert_eq!(v.iter().filter(|k| k.2 > 0).map(|k| k.0.as_str()).collect::<Vec<_>>(), ["音乐", "新的"]);
+        assert_eq!((kind(" :have "), kind(""), kind("一二三四五六七八九十一二三四")), ("have".into(), "其他".into(), "一二三四五六七八九十一二".into()));
+    }
+    #[test]
+    fn top() {
+        let p = |s: &str| parse(&format!("ref=v\n{s}[a]\nname=甲\ntop=a\nfile=plugin.ini|{}|5\n", "a".repeat(64))).map(|x| x.top);
+        // 只认清单开头那一行：插件自己写的不算
+        assert_eq!((p("top=a\n"), p("")), (Some("a".into()), Some(String::new())));
+    }
+    #[test]
+    fn meta() {
+        let p = |s: &str| parse(&format!("ref=v\n[a]\n{s}file=plugin.ini|{}|5\n", "a".repeat(64))).unwrap().list.remove(0);
+        let (a, b) = (p("version=1.2\napi=9999\npermissions=net,run,x\n"), p(""));
+        assert_eq!((a.version.as_str(), a.too_new(), a.perms.join(",")), ("1.2", true, "net,run".into()));
+        assert!(b.version.is_empty() && !b.too_new() && b.perms.is_empty());
+    }
+    #[test]
+    fn large() {
+        let h = "a".repeat(64);
+        let v = parse(&format!("ref=v\n[a]\nfile=plugin.ini|{h}|5\nfile=b.png|{h}|3000000\n[b]\nfile=plugin.ini|{h}|5\nfile=b.png|{h}|99000000\n[c]\nicon=icon.png|{h}|99000000\nfile=plugin.ini|{h}|5\n")).unwrap().list;
+        assert_eq!(v.iter().map(|e| (e.id.as_str(), e.icon.is_some())).collect::<Vec<_>>(), [("a", false), ("c", false)]);
     }
     #[test]
     fn hostile() {
@@ -354,6 +445,9 @@ mod tests {
     fn languages() {
         let s = &format!("ref=v\n[a]\nname=待办\nname.en=To-do\nname.fr=x\ndesc=记事\ntag=效率\nfile=plugin.ini|{}|5\n", "0".repeat(64));
         let p = |c: &str| { let x = parse_in(c, s).unwrap().list.remove(0); (x.name, x.desc, x.kind) };
-        assert_eq!((p("zh"), p("en")), (("待办".into(), "记事".into(), 3), ("To-do".into(), "记事".into(), 3)));
+        assert_eq!((p("zh"), p("en")), (("待办".into(), "记事".into(), "效率".into()), ("To-do".into(), "记事".into(), "效率".into())));
+        // 没见过的分类照原样留着，没写的归到「其他」
+        let k = |t: &str| parse(&s.replace("tag=效率", t)).unwrap().list.remove(0).kind;
+        assert_eq!((k("tag=主题"), k("tag=没有"), k("tag=")), ("主题".into(), "没有".into(), "其他".into()));
     }
 }

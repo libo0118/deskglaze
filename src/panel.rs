@@ -6,38 +6,60 @@ use crate::popup::*;
 
 /// 一个面板最多的元素数
 pub const MAX: usize = 200;
-const PAD: f32 = 12.0;
+pub const PAD: f32 = 12.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Tag { Title, Big, Text, Row, Bar, Chart, Button, Cell, Image, Input, Line, Gap }
+pub enum Tag { Title, Big, Text, Row, Bar, Chart, Button, Cell, Image, Input, Line, Gap, Switch, Slider, Select, Canvas, /** 分栏：开始、下一栏、结束 */ Columns, Col, End, /** 灵动岛上的活动，不在面板里 */ Isle }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct El {
     pub tag: Tag, pub text: String, pub right: String, pub sub: String, /** 0..100，可含变量 */ pub value: String,
     pub icon: u32, /** 自绘的天气图标：(天气代码, 白天) */ pub wx: Option<(u32, bool)>, pub color: Option<u32>,
     pub open: String, pub args: String, pub act: String, /** 勾选状态 */ pub on: Option<bool>, pub dim: bool, pub bold: bool, pub fit: bool,
-    pub size: f32, pub cols: usize, pub data: Vec<f32>, pub labels: Vec<String>,
+    pub size: f32, pub cols: usize, pub data: Vec<f32>, pub labels: Vec<String>, /** 只有灵动岛的活动用 */ pub level: crate::plugin::Level,
+    /** 滑块的范围和一格 */ pub lo: f32, pub hi: f32, pub step: f32, /** 画布的逻辑宽度，0 是和实际一样 */ pub w: f32, pub draw: Vec<crate::canvas::Op>,
+    /** 灵动岛展开时不要标题，面板里的画布也放上来 */ pub bare: bool,
 }
 
 fn clean(s: &str, n: usize) -> String { s.trim().chars().filter(|c| !c.is_control()).take(n).collect() }
 /// 图片只能写文件名：先找插件的数据目录，再找插件文件夹
-fn name_ok(s: &str) -> bool { !s.is_empty() && !s.starts_with('.') && !s.contains(['/', '\\', ':']) && crate::tasks::is_image(s) }
+pub(crate) fn name_ok(s: &str) -> bool { !s.is_empty() && !s.starts_with('.') && !s.contains(['/', '\\', ':']) && crate::tasks::is_image(s) }
+pub(crate) fn pic_file(id: &str, dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    name_ok(name).then(|| [crate::plugin::data_dir(id), dir.to_path_buf()].into_iter().map(|d| d.join(name)).find(|f| f.is_file())).flatten()
+}
 
 pub fn el(s: &str) -> Option<El> {
     let s = s.trim();
     let (k, r) = s.split_once(char::is_whitespace).unwrap_or((s, ""));
-    let tag = match k {
+    read(tag(k)?, r)
+}
+pub fn tag(k: &str) -> Option<Tag> {
+    Some(match k {
         "title" => Tag::Title, "big" => Tag::Big, "text" => Tag::Text, "row" => Tag::Row, "bar" => Tag::Bar, "chart" => Tag::Chart, "button" => Tag::Button,
-        "cell" => Tag::Cell, "image" => Tag::Image, "input" => Tag::Input, "line" => Tag::Line, "gap" => Tag::Gap, _ => return None,
-    };
-    let mut e = El { tag, text: clean(r, 300), right: String::new(), sub: String::new(), value: String::new(), icon: 0, wx: None, color: None, open: String::new(), args: String::new(), act: String::new(), on: None, dim: false, bold: false, fit: false, size: 0.0, cols: 0, data: vec![], labels: vec![] };
+        "cell" => Tag::Cell, "image" => Tag::Image, "input" => Tag::Input, "line" => Tag::Line, "gap" => Tag::Gap,
+        "switch" => Tag::Switch, "slider" => Tag::Slider, "select" => Tag::Select, "canvas" => Tag::Canvas, "columns" => Tag::Columns, "col" => Tag::Col, "end" => Tag::End, _ => return None,
+    })
+}
+/// 灵动岛的活动「文字 | icon=E916 level=active value=40」，写法和面板元素一样
+pub fn isle(s: &str) -> Option<El> { read(Tag::Isle, s) }
+/// 只有文字、没有选项的元素
+pub fn blank(tag: Tag, r: &str) -> El {
+    El { tag, text: clean(r, 300), right: String::new(), sub: String::new(), value: String::new(), icon: 0, wx: None, color: None, open: String::new(), args: String::new(), act: String::new(), on: None, dim: false, bold: false, fit: false, size: 0.0, cols: 0, data: vec![], labels: vec![], level: Default::default(), lo: 0.0, hi: 100.0, step: 1.0, w: 0.0, draw: vec![], bare: false }
+}
+fn read(tag: Tag, r: &str) -> Option<El> {
+    let mut e = blank(tag, r);
     let plain = e.clone();
     // 只认最后一个竖线：写在前面的外部文字不会被当成选项
     let Some((t, o)) = r.rsplit_once('|') else { return Some(e) };
     let Some(v) = crate::plugin::opts(o).filter(|v| !v.is_empty()) else { return Some(e) };
     e.text = clean(t, 300);
-    for (k, v) in v {
-        match k.as_str() {
+    // 写错的选项原样显示出来，方便作者发现
+    for (k, v) in v { if !opt(&mut e, &k, v) { return Some(plain); } }
+    Some(e)
+}
+/// 设置一个选项；不认识的返回 false
+pub fn opt(e: &mut El, k: &str, v: &str) -> bool {
+        match k {
             "right" => e.right = clean(v, 60),
             "sub" => e.sub = clean(v, 80),
             "value" => e.value = clean(v, 24),
@@ -54,32 +76,80 @@ pub fn el(s: &str) -> Option<El> {
             "dim" => e.dim = true,
             "bold" => e.bold = true,
             "fit" => e.fit = true,
+            "level" if e.tag == Tag::Isle => e.level = match v { "passive" => crate::plugin::Level::Passive, "urgent" => crate::plugin::Level::Urgent, _ => crate::plugin::Level::Active },
+            "bare" if e.tag == Tag::Isle => e.bare = v != "0",
             "size" => e.size = v.parse().ok().filter(|n: &f32| n.is_finite()).unwrap_or(0.0),
             "cols" => e.cols = v.parse::<usize>().unwrap_or(0).min(8),
             "data" => e.data = v.split(',').filter_map(|x| x.trim().parse::<f32>().ok()).filter(|x| x.is_finite()).take(60).collect(),
             "labels" => e.labels = v.split(',').map(|x| clean(x, 12)).take(60).collect(),
-            // 写错的选项原样显示出来，方便作者发现
-            _ => return Some(plain),
+            // 新元素自己的选项；写在旧元素上还是当作不认识，原来怎么显示就怎么显示
+            "min" | "max" | "step" if e.tag == Tag::Slider => if let Some(n) = v.parse::<f32>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(-1e6, 1e6)) { *(match k { "min" => &mut e.lo, "max" => &mut e.hi, _ => &mut e.step }) = n; },
+            "options" if e.tag == Tag::Select => e.labels = v.split(',').map(|x| clean(x, 24)).filter(|x| !x.is_empty()).take(8).collect(),
+            "w" if matches!(e.tag, Tag::Canvas | Tag::Isle) => e.w = v.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0).map_or(0.0, |n| n.clamp(10.0, 4000.0)),
+            "draw" if matches!(e.tag, Tag::Canvas | Tag::Isle) => e.draw = crate::canvas::parse(v),
+            _ => return false,
         }
-    }
-    Some(e)
+        true
 }
 /// 一段文字 → 元素；不认识的行跳过，以后新增的元素不影响旧版本
-pub fn parse<'a>(l: impl Iterator<Item = &'a str>) -> Vec<El> { l.filter_map(el).take(MAX).collect() }
+pub fn parse<'a>(l: impl Iterator<Item = &'a str>) -> Vec<El> { tidy(l.filter_map(el).take(MAX).collect()) }
+/// 去掉落单的 col、end 和套在里面的 columns（内容留着），排版时只会遇到成对的
+pub fn tidy(v: Vec<El>) -> Vec<El> {
+    let mut deep = 0;
+    v.into_iter().filter(|e| match e.tag {
+        Tag::Columns => { deep += 1; deep == 1 }
+        Tag::Col => deep == 1,
+        Tag::End => { let ok = deep == 1; deep = (deep - 1).max(0); ok }
+        _ => true,
+    }).collect()
+}
 
 impl El {
-    fn pct(&self) -> Option<f32> { self.value.trim_end_matches('%').parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0)) }
-    fn live(&self) -> bool { !self.act.is_empty() || !self.open.is_empty() }
-    fn click(&self) -> Option<Act> {
+    pub fn pct(&self) -> Option<f32> { self.value.trim_end_matches('%').parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0)) }
+    /// 滑块的范围；写反了、一样大的也能用
+    fn range(&self) -> (f32, f32) { (self.lo, if self.hi > self.lo { self.hi } else { self.lo + 1.0 }) }
+    /// 滑块的值，没写就在最左边
+    fn num(&self) -> f32 { let (lo, hi) = self.range(); self.value.trim().trim_end_matches('%').parse::<f32>().ok().filter(|v| v.is_finite()).unwrap_or(lo).clamp(lo, hi) }
+    /// 0..1 的位置对应的值，落在格子上
+    fn snap(&self, k: f32) -> f32 {
+        let ((lo, hi), s) = (self.range(), self.step.abs());
+        let v = lo + k.clamp(0.0, 1.0) * (hi - lo);
+        // 两头总能到：范围不是整数格时，最后一格短一点
+        if s > 0.0 && k < 1.0 { (lo + ((v - lo) / s).round() * s).min(hi) } else { v }
+    }
+    /// 值写成文字：小数位数和一格的大小一致
+    fn show(&self, v: f32) -> String {
+        let n = |x: f32| (0..=4).find(|d| { let y = x * 10f32.powi(*d); (y - y.round()).abs() < 1e-3 * y.abs().max(1.0) }).unwrap_or(4) as usize;
+        let s = format!("{v:.*}", if self.step == 0.0 { 2 } else { n(self.step).max(n(self.lo)) });
+        if s.trim_start_matches('-').chars().all(|c| c == '0' || c == '.') { s.trim_start_matches('-').into() } else { s }
+    }
+    /// 滑块右边的字：「25 分钟」拖到 30 时跟着变成「30 分钟」
+    fn tail(&self, v: f32) -> String {
+        let (new, old) = (self.show(v), self.show(self.num()));
+        if self.right.is_empty() { new } else if self.right.contains(&old) { self.right.replacen(&old, &new, 1) } else if new == old { self.right.clone() } else { new }
+    }
+    pub fn slid(&mut self, v: f32) { (self.right, self.value) = (if self.right.is_empty() { String::new() } else { self.tail(v) }, self.show(v)); }
+    pub fn live(&self) -> bool { !self.act.is_empty() || !self.open.is_empty() }
+    pub fn click(&self) -> Option<Act> {
         let media = [":prev", ":playpause", ":next"].iter().position(|m| *m == self.open);
         if let Some(c) = media { Some(Act::Media(c as u8)) } else if !self.act.is_empty() { Some(Act::Ui(self.act.clone())) } else if !self.open.is_empty() { Some(Act::Launch(self.open.clone(), self.args.clone())) } else { None }
     }
 }
 
 /// 排版结果：每个元素的位置，和各张卡片的位置（y 从 0 开始）
-struct Lay { at: Vec<(usize, R)>, cards: Vec<R>, h: f32 }
-fn lay(v: &[El], x0: f32, cw: f32, lines: impl Fn(&El, f32) -> usize) -> Lay {
-    let (mut at, mut cards, mut y) = (vec![], vec![], 0.0f32);
+pub struct Lay { pub at: Vec<(usize, R)>, cards: Vec<R>, h: f32 }
+pub fn lay(v: &[El], x0: f32, cw: f32, lines: impl Fn(&El, f32) -> usize) -> Lay {
+    let mut l = Lay { at: vec![], cards: vec![], h: 0.0 };
+    let y = flow(v, 0, (x0, 0.0, cw), &lines, &mut l);
+    l.h = (y - 8.0).max(0.0);
+    l
+}
+/// 栏与栏之间
+const GUT: f32 = 8.0;
+/// 从 (x0, y) 往下排，返回排到哪；first 是 v 的第一个元素的序号
+fn flow(v: &[El], first: usize, (x0, y, cw): (f32, f32, f32), lines: &dyn Fn(&El, f32) -> usize, out: &mut Lay) -> f32 {
+    let mut y = y;
+    let Lay { at, cards, .. } = out;
     let (x, w) = (x0 + PAD, cw - 2.0 * PAD);
     let mut top: Option<f32> = None;
     let close = |top: &mut Option<f32>, y: &mut f32, cards: &mut Vec<R>| if let Some(t) = top.take() { *y += 8.0; cards.push(R::new(x0, t, cw, *y - t)); *y += 8.0; };
@@ -87,8 +157,26 @@ fn lay(v: &[El], x0: f32, cw: f32, lines: impl Fn(&El, f32) -> usize) -> Lay {
     while i < v.len() {
         let e = &v[i];
         match e.tag {
-            Tag::Title => { close(&mut top, &mut y, &mut cards); at.push((i, R::new(x0 + 4.0, y, cw - 8.0, 24.0))); y += 30.0; i += 1; continue; }
-            Tag::Gap => { close(&mut top, &mut y, &mut cards); i += 1; continue; }
+            Tag::Title => { close(&mut top, &mut y, cards); at.push((first + i, R::new(x0 + 4.0, y, cw - 8.0, 24.0))); y += 30.0; i += 1; continue; }
+            Tag::Gap => { close(&mut top, &mut y, cards); i += 1; continue; }
+            Tag::Columns => {
+                close(&mut top, &mut y, cards);
+                let end = v[i..].iter().position(|e| e.tag == Tag::End).map_or(v.len(), |k| i + k);
+                let mut parts = vec![];
+                let mut a = i + 1;
+                for k in i + 1..=end { if k == end || v[k].tag == Tag::Col { parts.push((a, k)); a = k + 1; } }
+                // 栏数比 cols 多就换行；没写 cols 就全在一行
+                let n = if e.cols > 0 { e.cols } else { parts.len() }.clamp(1, 4);
+                let w = (cw - GUT * (n - 1) as f32) / n as f32;
+                let inner = &mut Lay { at: std::mem::take(at), cards: std::mem::take(cards), h: 0.0 };
+                for row in parts.chunks(n) {
+                    y = row.iter().enumerate().map(|(k, (a, b))| flow(&v[*a..*b], first + a, (x0 + k as f32 * (w + GUT), y, w), lines, inner)).fold(y, f32::max);
+                }
+                (*at, *cards) = (std::mem::take(&mut inner.at), std::mem::take(&mut inner.cards));
+                i = end + 1;
+                continue;
+            }
+            Tag::Col | Tag::End => { i += 1; continue; }
             _ => {}
         }
         if top.is_none() { top = Some(y); y += 8.0; }
@@ -98,7 +186,7 @@ fn lay(v: &[El], x0: f32, cw: f32, lines: impl Fn(&El, f32) -> usize) -> Lay {
             Tag::Button => {
                 for (r, c) in v[i..i + run].chunks(4).enumerate() {
                     let bw = (w - 8.0 * (c.len() - 1) as f32) / c.len() as f32;
-                    for k in 0..c.len() { at.push((i + r * 4 + k, R::new(x + k as f32 * (bw + 8.0), y + 3.0, bw, 28.0))); }
+                    for k in 0..c.len() { at.push((first + i + r * 4 + k, R::new(x + k as f32 * (bw + 8.0), y + 3.0, bw, 28.0))); }
                     y += 34.0;
                 }
                 i += run;
@@ -108,7 +196,7 @@ fn lay(v: &[El], x0: f32, cw: f32, lines: impl Fn(&El, f32) -> usize) -> Lay {
                 let s = &v[i..i + run];
                 let n = if e.cols > 0 { e.cols } else { run.min(6) };
                 let h = cell_h(s);
-                for (k, _) in s.iter().enumerate() { at.push((i + k, R::new(x + (k % n) as f32 * w / n as f32, y + (k / n) as f32 * h, w / n as f32, h))); }
+                for (k, _) in s.iter().enumerate() { at.push((first + i + k, R::new(x + (k % n) as f32 * w / n as f32, y + (k / n) as f32 * h, w / n as f32, h))); }
                 y += run.div_ceil(n) as f32 * h;
                 i += run;
                 continue;
@@ -127,14 +215,18 @@ fn lay(v: &[El], x0: f32, cw: f32, lines: impl Fn(&El, f32) -> usize) -> Lay {
             }
             Tag::Image => 4.0 + if e.size > 0.0 { e.size.clamp(20.0, 400.0) } else { 140.0 },
             Tag::Input => 36.0,
+            Tag::Switch => if e.sub.is_empty() { 34.0 } else { 44.0 },
+            Tag::Slider => if e.text.is_empty() && e.right.is_empty() { 30.0 } else { 46.0 },
+            Tag::Select => if e.text.is_empty() { 34.0 } else { 54.0 },
+            Tag::Canvas => 4.0 + if e.size > 0.0 { e.size.clamp(20.0, 400.0) } else { 120.0 },
             _ => 9.0,
         };
-        at.push((i, R::new(x, y, w, h)));
+        at.push((first + i, R::new(x, y, w, h)));
         y += h;
         i += 1;
     }
-    close(&mut top, &mut y, &mut cards);
-    Lay { at, cards, h: (y - 8.0).max(0.0) }
+    close(&mut top, &mut y, cards);
+    y
 }
 fn text_size(e: &El) -> f32 { if e.size > 0.0 { e.size.clamp(9.0, 40.0) } else { 12.5 } }
 fn cell_h(s: &[El]) -> f32 {
@@ -182,6 +274,37 @@ impl App {
         self.plugins.act(self.ctl, &id, act, t.trim());
         self.draw_pop();
     }
+    /// 开关、分段、滑块、画布：带着新的值告诉插件，不动输入框里的字
+    pub fn panel_set(&mut self, act: &str, v: &str) {
+        let Some(id) = self.panel_id() else { return };
+        self.plugins.act(self.ctl, &id, act, v);
+        self.draw_pop();
+    }
+    fn panel_slider(&self, act: &str) -> Option<(String, &El)> {
+        let id = self.panel_id()?;
+        let e = self.plugins.list.iter().find(|p| p.id == id)?.els().iter().find(|e| e.tag == Tag::Slider && e.act == act)?;
+        Some((id, e))
+    }
+    /// 拖着滑块：画面马上跟着；JS 插件顺便知道，约 100 毫秒一次
+    pub fn panel_slide(&mut self, act: &str, k: f32) {
+        let Some((id, v, t)) = self.panel_slider(act).map(|(id, e)| { let v = e.snap(k); (id, v, e.show(v)) }) else { return };
+        let quick = self.plugins.quick(&id);
+        let Some(p) = &mut self.pop else { return };
+        p.slid = Some(v);
+        if quick && p.sent.as_ref().is_none_or(|s| s.1 != t && s.0.elapsed().as_millis() >= 100) {
+            p.sent = Some((std::time::Instant::now(), t.clone()));
+            self.plugins.act(self.ctl, &id, act, &t);
+        }
+    }
+    /// 松手：停在这里，把最后的值告诉插件
+    pub fn panel_slid(&mut self, act: &str) {
+        let Some(p) = &mut self.pop else { return };
+        p.sent = None;
+        let Some(v) = p.slid.take() else { return self.draw_pop() };
+        let Some((id, t)) = self.panel_slider(act).map(|(id, e)| (id, e.show(v))) else { return self.draw_pop() };
+        self.plugins.slid(&id, act, v);
+        self.panel_set(act, &t);
+    }
 
     pub fn panel(&self, g: &Gfx, p: &Popup, id: &str, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
         let Some(q) = self.plugins.list.iter().find(|p| p.id == id) else { return (280.0, 60.0, 0.0) };
@@ -209,6 +332,8 @@ impl App {
         let over = |r: R| view.has(p.mouse.0, p.mouse.1) && r.has(p.mouse.0, p.mouse.1);
         g.clip(Some(view));
         for r in &l.cards { let r = shift(*r); if seen(r) { g.fill(r, g.soft(12.0), g.card()); } }
+        // 滚出去的部分点不到
+        let inside = |hits: &mut Vec<(R, Act)>, r: R, a: Act| { let (a0, a1) = (r.y.max(view.y), (r.y + r.h).min(view.y + view.h)); if a1 > a0 { hits.push((R { y: a0, h: a1 - a0, ..r }, a)); } };
         let mut typed = false;
         for (i, r) in &l.at {
             let (e, r) = (&v[*i], shift(*r));
@@ -337,9 +462,61 @@ impl App {
                     self.caret.set((cx, q.y + 6.0));
                 }
                 Tag::Line => g.fill(R::new(r.x, r.y + 4.0, r.w, 1.0), 0.0, g.line()),
-                Tag::Input | Tag::Gap => {}
+                Tag::Switch => {
+                    let mut k = 0.0;
+                    if has { icon(R::new(r.x, r.y + r.h / 2.0 - 10.0, 20.0, 20.0), 14.0, if e.color.is_some() { ink } else { fg }); k = 28.0; }
+                    let (tw, plain) = ((r.w - k - 50.0).max(0.0), e.sub.is_empty());
+                    g.text(&e.text, R::new(r.x + k, if plain { r.y } else { r.y + 4.0 }, tw, if plain { r.h } else { 20.0 }), 12.5, e.bold, Al::L, if e.dim { fg2 } else { fg });
+                    g.text(&e.sub, R::new(r.x + k, r.y + 23.0, tw, 16.0), 11.0, false, Al::L, fg2);
+                    let on = e.on == Some(true);
+                    let b = R::new(r.x + r.w - 38.0, r.y + r.h / 2.0 - 10.0, 38.0, 20.0);
+                    g.fill(b, 10.0, if on { tone } else { g.track() });
+                    g.knob(R::new(b.x + if on { 14.0 } else { 2.0 }, b.y + 2.0, 22.0, 16.0));
+                    if !e.act.is_empty() { inside(hits, r, Act::UiSet(e.act.clone(), if on { "0" } else { "1" }.into())); }
+                }
+                Tag::Slider => {
+                    let held = p.slid.filter(|_| matches!(&p.drag, Some((_, Act::UiSlide(k))) if *k == e.act));
+                    let v = held.unwrap_or_else(|| e.num());
+                    let head = if r.h > 40.0 { 18.0 } else { 0.0 };
+                    if head > 0.0 {
+                        let t = e.tail(v);
+                        let rw = (g.width(&t, 11.5, false) + 4.0).min(r.w * 0.6);
+                        g.text(&e.text, R::new(r.x, r.y + 2.0, r.w - rw - 6.0, 18.0), 12.0, false, Al::L, if e.dim { fg2 } else { fg });
+                        g.text(&t, R::new(r.x + r.w - rw, r.y + 2.0, rw, 18.0), 11.5, false, Al::R, fg2);
+                    }
+                    let ((lo, hi), mut h) = (e.range(), vec![]);
+                    slider(g, &mut h, r.x, r.y + head + 2.0, r.w, (v - lo) / (hi - lo), e.icon, Act::UiSlide(e.act.clone()));
+                    if !e.act.is_empty() { for (q, a) in h { inside(hits, q, a); } }
+                }
+                Tag::Select => {
+                    let head = if e.text.is_empty() { 0.0 } else { 20.0 };
+                    g.text(&e.text, R::new(r.x, r.y + 2.0, r.w, 18.0), 12.0, false, Al::L, if e.dim { fg2 } else { fg });
+                    let q = R::new(r.x, r.y + head + 4.0, r.w, 26.0);
+                    g.fill(q, 13.0, g.track());
+                    // 按文字长短分配宽度，长选项不会被截断；实在放不下就平均分
+                    let mut ws: Vec<f32> = e.labels.iter().map(|t| g.width(t, 12.0, false) + 14.0).collect();
+                    let (n, sum) = (ws.len().max(1) as f32, ws.iter().sum::<f32>());
+                    for w in &mut ws { *w = if sum > q.w { q.w / n } else { *w + (q.w - sum) / n }; }
+                    let mut x = q.x;
+                    for (t, w) in e.labels.iter().zip(ws) {
+                        let b = R::new(x, q.y, w, q.h);
+                        let on = *t == e.value;
+                        if on { g.knob(b.inset(2.0)); } else if over(b) { g.fill(b.inset(2.0), 11.0, g.hover()); }
+                        g.text(t, b.inset(3.0), 12.0, false, Al::C, if on { g.on_knob() } else { fg });
+                        if !e.act.is_empty() { inside(hits, b, Act::UiSet(e.act.clone(), t.clone())); }
+                        x += w;
+                    }
+                }
+                Tag::Canvas => {
+                    let q = R { h: r.h - 4.0, ..r };
+                    let k = if e.w > 0.0 { q.w / e.w } else { 1.0 };
+                    let dir = q_dir(self, id);
+                    crate::canvas::draw(g, q, k, self.scale, &e.draw, |f, sz| pic_file(id, &dir, f).and_then(|p| self.icons.pic(&p.to_string_lossy(), sz)));
+                    if !e.act.is_empty() { inside(hits, q, Act::UiAt(e.act.clone(), q, k)); }
+                }
+                Tag::Input | Tag::Gap | Tag::Isle | Tag::Columns | Tag::Col | Tag::End => {}
             }
-            if let Some(a) = e.click().filter(|_| e.tag != Tag::Input) {
+            if let Some(a) = e.click().filter(|_| !matches!(e.tag, Tag::Input | Tag::Switch | Tag::Slider | Tag::Select | Tag::Canvas | Tag::Columns | Tag::Col | Tag::End)) {
                 let (a0, a1) = (hit.y.max(view.y), (hit.y + hit.h).min(view.y + view.h));
                 hits.push((R { y: a0, h: a1 - a0, ..hit }, a));
             }
@@ -412,8 +589,48 @@ mod tests {
         let e = el("cell 周一 | icon=w63n").unwrap();
         assert_eq!((e.wx, e.icon), (Some((63, false)), 0));
         assert_eq!(el("chart | data=1,x,-2,NaN,3.5").unwrap().data, vec![1.0, -2.0, 3.5]);
-        assert!(el("slider 以后才有").is_none() && el("").is_none());
+        assert!(el("knob 以后才有").is_none() && el("").is_none());
         assert_eq!(parse("text a\n".repeat(500).lines()).len(), MAX);
+    }
+    #[test]
+    fn controls() {
+        let e = el("slider 时长 | min=5 max=60 step=5 value=25 right=\"25 分钟\" act=len").unwrap();
+        assert_eq!((e.num(), e.snap(0.0), e.snap(0.5), e.snap(1.0)), (25.0, 5.0, 35.0, 60.0));
+        assert_eq!((e.tail(25.0).as_str(), e.tail(30.0).as_str()), ("25 分钟", "30 分钟"));
+        let mut e2 = e.clone();
+        e2.slid(30.0);
+        assert_eq!((e2.value.as_str(), e2.right.as_str()), ("30", "30 分钟"));
+        // 小数、写反的范围、不能整除的一格、乱写的值
+        let e = el("slider x | min=-1 max=1 step=0.1 value=abc").unwrap();
+        assert_eq!((e.show(e.snap(0.5)).as_str(), e.show(0.3).as_str(), e.num()), ("0.0", "0.3", -1.0));
+        let e = el("slider x | min=9 max=1 step=0").unwrap();
+        assert!(e.range() == (9.0, 10.0) && e.snap(0.5) == 9.5);
+        let e = el("slider x | max=10 step=4").unwrap();
+        assert_eq!((e.snap(0.9), e.snap(1.0)), (8.0, 10.0));
+        assert_eq!(el("select 单位 | options=\"天, 周,月\" value=周").unwrap().labels, ["天", "周", "月"]);
+        assert_eq!(el("switch 提醒 | check=1 act=n").unwrap().on, Some(true));
+        let e = el("canvas | size=80 w=100 act=hit draw=\"rect 0 0 10 10 4 #FF0000; text 0 0 9 9 9 l fg a, b\"").unwrap();
+        assert_eq!((e.draw.len(), e.w, e.size), (2, 100.0, 80.0));
+        // 新选项写在旧元素上还是原样显示
+        assert_eq!(el("row a | min=3").unwrap().text, "a | min=3");
+    }
+    #[test]
+    fn columns() {
+        let tags = |s: &str| parse(s.lines()).iter().map(|e| e.tag).collect::<Vec<_>>();
+        assert_eq!(tags("col\nend\nbutton a\nend\nbutton b"), [Tag::Button, Tag::Button]);
+        assert_eq!(tags("columns\ntext a\ncolumns\ncol\ntext b\nend\ncol\ntext c\nend"), [Tag::Columns, Tag::Text, Tag::Text, Tag::Col, Tag::Text, Tag::End]);
+        let v = parse("text 前\ncolumns | cols=2\nrow a\nrow b\ncol\ntitle 标题\nbutton c\nend\ntext 后".lines());
+        let l = lay(&v, 10.0, 300.0, |_, _| 1);
+        let at = |i: usize| l.at.iter().find(|a| a.0 == i).unwrap().1;
+        // 两栏从同一高度开始，各占一半；后面的内容在较高的一栏下面
+        assert!(at(2).x < 160.0 && at(5).x > 160.0 && at(6).x > 160.0 && at(2).w == at(6).w);
+        assert!(at(8).y > at(3).y + at(3).h && at(8).y > at(6).y + at(6).h && at(8).w > at(2).w * 2.0);
+        assert_eq!(l.cards.len(), 4);
+        // 没写 end 到结尾；多出来的栏换行；空的也不出错
+        let v = parse("columns | cols=2\nrow a\ncol\nrow b\ncol\nrow c".lines());
+        let l = lay(&v, 0.0, 300.0, |_, _| 1);
+        assert!(l.at[0].1.y == l.at[1].1.y && l.at[2].1.y > l.at[0].1.y && l.at[2].1.x == l.at[0].1.x);
+        assert_eq!(lay(&parse(["columns"].into_iter()), 0.0, 100.0, |_, _| 1).h, 0.0);
     }
     #[test]
     fn images() { assert!(name_ok("a.png") && !name_ok("..\\a.png") && !name_ok("\\\\host\\a.png") && !name_ok("C:a.png") && !name_ok("a.exe")); }

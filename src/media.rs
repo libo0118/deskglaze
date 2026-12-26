@@ -32,6 +32,8 @@ pub struct Now {
     pub tone: u32,
     pub seek: bool,
     pub app: String,
+    /// 播放器说这是视频。浏览器总说是音乐，分不出来
+    pub video: bool,
 }
 
 static NOW: Mutex<Option<Now>> = Mutex::new(None);
@@ -71,7 +73,7 @@ pub fn fake(playing: bool) {
     let px: Vec<u8> = (0..64 * 64).flat_map(|i| { let (x, y) = (i % 64, i / 64); [(200 - x * 2) as u8, (60 + y) as u8, (x * 3 + 40) as u8, 255] }).collect();
     *NOW.lock().unwrap() = Some(Now {
         title: if std::env::var_os("DESKGLAZE_DPI").is_some() { "星光旅行" } else { "星光旅行 | icon=x" }.into(), artist: "示例歌手".into(), playing, pos: 62.0, dur: 269.0, at: Some(Instant::now()), cover: Some((64, px)), rev: 7,
-        lyrics: vec![(60.0, "这里显示正在唱的歌词".into()), (68.0, "下一句歌词会提前出现在这里".into()), (76.0, "再下一句".into())], tone: 0xC85A3C, seek: true, app: "QQMusic.exe".into(),
+        lyrics: vec![(60.0, "这里显示正在唱的歌词".into()), (68.0, "下一句歌词会提前出现在这里".into()), (76.0, "再下一句".into())], tone: 0xC85A3C, seek: true, app: "QQMusic.exe".into(), video: false,
     });
     tell();
 }
@@ -150,7 +152,7 @@ fn work(tx: Sender<Msg>, rx: std::sync::mpsc::Receiver<Msg>) {
         if stop { break; }
         if again { watch = m.GetCurrentSession().ok().map(|s| Watch::new(s, &tx)); song.clear(); }
         // 看得见的状态：很多播放器每秒上报一次进度，进度本来就按时间推算，没有别的变化就不必叫界面重画
-        let face = || NOW.lock().unwrap().as_ref().map(|n| (n.title.clone(), n.artist.clone(), n.playing, n.seek, n.app.clone(), n.dur, n.rev, n.position()));
+        let face = || NOW.lock().unwrap().as_ref().map(|n| (n.title.clone(), n.artist.clone(), n.playing, (n.seek, n.video), n.app.clone(), n.dur, n.rev, n.position()));
         let was = face();
         update(watch.as_ref().map(|w| &w.s), props, &mut song, &tx);
         let now = face();
@@ -174,6 +176,7 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, tx: &Sender<Msg>)
     let mut n = NOW.lock().unwrap().take().unwrap_or_default();
     let info = s.GetPlaybackInfo();
     n.playing = info.as_ref().ok().and_then(|i| i.PlaybackStatus().ok()) == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+    n.video = info.as_ref().ok().and_then(|i| i.PlaybackType().ok()).and_then(|t| t.Value().ok()) == Some(windows::Media::MediaPlaybackType::Video);
     n.seek = info.and_then(|i| i.Controls()).and_then(|c| c.IsPlaybackPositionEnabled()).unwrap_or(false);
     n.app = s.SourceAppUserModelId().map(|s| s.to_string()).unwrap_or_default();
     if let Ok(t) = s.GetTimelineProperties() {

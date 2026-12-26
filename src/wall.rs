@@ -69,6 +69,87 @@ impl Wall {
     }
 }
 
+/// 玻璃边缘折射的几何，单位是物理像素；o 是位图左上角在屏幕上的位置
+struct Edge { hw: f32, hh: f32, rad: f32, cx: f32, cy: f32, band: f32, s: f32, o: (f32, f32) }
+impl Edge {
+    /// 位图里 (x, y) 处的颜色（预乘 BGRA）；不在边缘那一圈里就是透明
+    fn px(&self, w: &Wall, x: i32, y: i32) -> [u8; 4] {
+        let (dx, dy) = (x as f32 + 0.5 - self.cx, y as f32 + 0.5 - self.cy);
+        let (qx, qy) = (dx.abs() - self.hw + self.rad, dy.abs() - self.hh + self.rad);
+        let len = qx.max(0.0).hypot(qy.max(0.0));
+        let d = self.rad - len - qx.max(qy).min(0.0);
+        if d <= -0.5 || d >= self.band { return [0; 4]; }
+        let (nx, ny) = if qx > 0.0 && qy > 0.0 { (qx / len, qy / len) } else if qx > qy { (1.0, 0.0) } else { (0.0, 1.0) };
+        let e = 1.0 - (d / self.band).clamp(0.0, 1.0);
+        let m = 34.0 * self.s * e * e;
+        let p = w.at(x as f32 + self.o.0 - nx * dx.signum() * m, y as f32 + self.o.1 - ny * dy.signum() * m);
+        let l = lum(p[0], p[1], p[2]);
+        let a = (d + 0.5).min(1.0) * e.powf(1.4) * 0.78;
+        let c = |k: usize| (((l + (p[k] - l) * 1.45) * 1.05 + 10.0).clamp(0.0, 255.0) * a) as u8;
+        [c(0), c(1), c(2), (255.0 * a) as u8]
+    }
+}
+
+/// 玻璃边缘的折射。Dock 放大时底板每帧都在变宽变窄，但上下两边除去圆角的部分只跟屏幕位置有关：
+/// 算过的列留着接着用，每帧只重算两端
+#[derive(Default)]
+pub struct Bend {
+    /// 除了左右位置和宽度，其余都没变才能接着用
+    key: [u32; 7],
+    /// 留着的第一列在屏幕上的横坐标
+    from: i32,
+    /// 上下两条边，一行一条
+    rows: Vec<Vec<u8>>,
+}
+impl Bend {
+    /// r 是底板在窗口里的位置和大小，rad 圆角，都是物理像素；org 是窗口在屏幕上的位置。
+    /// 返回的位图从 r 的左上角取整处开始，宽高各多出 1 像素
+    pub fn draw(&mut self, w: &Arc<Wall>, r: [f32; 4], rad: f32, s: f32, org: (i32, i32)) -> Vec<u8> {
+        let (x0, y0) = (r[0].floor(), r[1].floor());
+        let (pw, ph) = (r[2].ceil() as i32 + 1, r[3].ceil() as i32 + 1);
+        let (hw, hh) = (r[2] / 2.0, r[3] / 2.0);
+        let (rad, band) = (rad.min(hh), (10.0 * s).min(hh));
+        let (ox, oy) = (x0 as i32 + org.0, y0 as i32 + org.1);
+        let g = Edge { hw, hh, rad, cx: r[0] - x0 + hw, cy: r[1] - y0 + hh, band, s, o: (ox as f32, oy as f32) };
+        let (bi, ri) = (band.ceil() as i32 + 1, rad.ceil().max(band.ceil()) as i32 + 1);
+        let mut o = vec![0u8; (pw * ph * 4) as usize];
+        let at = |x: i32, y: i32| ((y * pw + x) * 4) as usize;
+        // 上下两条边里不受圆角影响的列：[a, b)
+        let (a, b) = (ri + 1, pw - ri - 1);
+        let edge = |y: i32| y < bi || y >= ph - bi;
+        if a < b { self.grow(w, &g, (0..ph).filter(|y| edge(*y)).collect(), (ox + a, ox + b)); }
+        let mut rows = self.rows.iter();
+        for y in 0..ph {
+            // 左右各要重算多宽；中间一段没有折射，直接跳过
+            let n = if edge(y) { a } else if y >= ri && y < ph - ri { bi } else { ri };
+            for x in if n < pw - n { (0..n).chain(pw - n..pw) } else { (0..pw).chain(0..0) } { o[at(x, y)..][..4].copy_from_slice(&g.px(w, x, y)); }
+            if a < b && edge(y) {
+                let (Some(v), k) = (rows.next(), ((ox + a - self.from) * 4) as usize) else { break };
+                let n = ((b - a) * 4) as usize;
+                o[at(a, y)..][..n].copy_from_slice(&v[k..k + n]);
+            }
+        }
+        o
+    }
+    /// 让留着的列盖住屏幕上的 [a, b)，只算缺的
+    fn grow(&mut self, w: &Arc<Wall>, g: &Edge, ys: Vec<i32>, (a, b): (i32, i32)) {
+        let p = Arc::as_ptr(w) as usize as u64;
+        let key = [g.cy.to_bits(), g.hh.to_bits(), g.rad.to_bits(), g.s.to_bits(), g.o.1.to_bits(), p as u32, (p >> 32) as u32];
+        let end = self.from + self.rows.first().map_or(0, |v| v.len() as i32 / 4);
+        // 换了形状、壁纸，或者离得太远接不上：重来
+        let fresh = self.key != key || self.rows.len() != ys.len() || a > end || b < self.from;
+        if fresh { (self.key, self.from, self.rows) = (key, a, vec![vec![]; ys.len()]); }
+        let end = if fresh { a } else { end };
+        let ox = g.o.0 as i32;
+        for (v, y) in self.rows.iter_mut().zip(ys) {
+            let line = |a: i32, b: i32| (a..b).flat_map(move |x| g.px(w, x - ox, y));
+            if a < self.from { v.splice(0..0, line(a, self.from)); }
+            if b > end { v.extend(line(end, b)); }
+        }
+        self.from = self.from.min(a);
+    }
+}
+
 /// 后台载入，完成后通知界面
 pub fn load(ui: HWND, all: Vec<(isize, RECT, i32)>) {
     let ui = ui.0 as isize;
@@ -180,5 +261,70 @@ mod tests {
         let t = tone(&px);
         assert!(t >> 16 > 220 && (t >> 8 & 255) > (t & 255), "{t:06X}");
         assert_eq!(tone(&[90u8, 90, 90, 255].repeat(20000)), 0x0A84FF);
+    }
+    /// 每个像素都从头算的折射，用来核对 Bend
+    fn slow(w: &Wall, r: [f32; 4], rad: f32, s: f32, org: (i32, i32)) -> Vec<u8> {
+        let (x0, y0) = (r[0].floor(), r[1].floor());
+        let (pw, ph) = (r[2].ceil() as i32 + 1, r[3].ceil() as i32 + 1);
+        let key = [x0 as i32 + org.0, y0 as i32 + org.1];
+        let (hw, hh, rad) = (r[2] / 2.0, r[3] / 2.0, rad.min(r[3] / 2.0));
+        let (cx, cy) = (r[0] - x0 + hw, r[1] - y0 + hh);
+        let band = (10.0 * s).min(hh);
+        let (bi, ri) = (band.ceil() as i32 + 1, rad.ceil().max(band.ceil()) as i32 + 1);
+        let mut o = vec![0u8; (pw * ph * 4) as usize];
+        for y in 0..ph {
+            let mid = y >= bi && y < ph - bi;
+            let skip = if !mid { pw } else if y >= ri && y < ph - ri { bi } else { ri };
+            let mut x = 0;
+            while x < pw {
+                if x == skip && pw - skip > x { x = pw - skip; }
+                let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                let (qx, qy) = (dx.abs() - hw + rad, dy.abs() - hh + rad);
+                let len = qx.max(0.0).hypot(qy.max(0.0));
+                let d = rad - len - qx.max(qy).min(0.0);
+                if d > -0.5 && d < band {
+                    let (nx, ny) = if qx > 0.0 && qy > 0.0 { (qx / len, qy / len) } else if qx > qy { (1.0, 0.0) } else { (0.0, 1.0) };
+                    let e = 1.0 - (d / band).clamp(0.0, 1.0);
+                    let m = 34.0 * s * e * e;
+                    let p = w.at(x as f32 + key[0] as f32 - nx * dx.signum() * m, y as f32 + key[1] as f32 - ny * dy.signum() * m);
+                    let l = lum(p[0], p[1], p[2]);
+                    let a = (d + 0.5).min(1.0) * e.powf(1.4) * 0.78;
+                    let i = ((y * pw + x) * 4) as usize;
+                    for k in 0..3 { o[i + k] = ((l + (p[k] - l) * 1.45) * 1.05 + 10.0).clamp(0.0, 255.0).mul_add(a, 0.0) as u8; }
+                    o[i + 3] = (255.0 * a) as u8;
+                }
+                x += 1;
+            }
+        }
+        o
+    }
+    #[test]
+    fn bend_matches_full_redraw() {
+        let wall = |k: i32| Arc::new(Wall { org: (-1920, 0), w: 1920, h: 200, y0: 880, px: (0..1920 * 200 * 4).map(|i: i32| (i.wrapping_mul(k) >> 7) as u8).collect(), top: 0.0, bot: 0.0, tone: 0 });
+        let (w, w2) = (wall(7919), wall(104729));
+        let mut b = Bend::default();
+        let mut same = |w: &Arc<Wall>, r: [f32; 4], rad: f32, s: f32, org: (i32, i32)| {
+            assert!(b.draw(w, r, rad, s, org) == slow(w, r, rad, s, org), "{r:?} rad={rad} s={s}");
+            (b.from, b.rows.first().map_or(0, |v| v.len() / 4))
+        };
+        let org = (-1500, 1850);
+        // 放大时的样子：左右两边各动各的，带小数，先变宽再变窄
+        let mut n = (0, 0);
+        for i in 0..24 {
+            let k = (i as f32 / 23.0 * std::f32::consts::PI).sin();
+            n = same(&w, [300.0 - 83.7 * k, 120.4, 900.0 + 171.3 * k, 141.2], 42.4, 2.0, org);
+        }
+        // 变窄以后，最宽时算过的列还留着
+        assert!(n.1 > 950, "{n:?}");
+        // 整个移走、换壁纸、换高度、换圆角、换缩放、自动隐藏往下滑、窗口挪了，都不能用旧的
+        same(&w, [1600.3, 120.4, 300.0, 141.2], 42.4, 2.0, org);
+        same(&w2, [1600.3, 120.4, 300.0, 141.2], 42.4, 2.0, org);
+        same(&w2, [1600.3, 120.4, 300.0, 120.0], 42.4, 2.0, org);
+        same(&w2, [1600.3, 120.4, 300.0, 120.0], 10.0, 2.0, org);
+        same(&w2, [1600.3, 120.4, 300.0, 120.0], 10.0, 1.5, org);
+        for y in [121.0, 133.7, 190.2] { same(&w2, [1600.3, y, 300.0, 120.0], 10.0, 1.5, org); }
+        same(&w2, [1600.3, 190.2, 300.0, 120.0], 10.0, 1.5, (org.0 + 7, org.1 - 3));
+        // 很小、很扁、圆角占满：没有中间那段也要对
+        for (rw, rh, rad) in [(20.0, 20.0, 10.0), (90.0, 140.0, 70.0), (141.0, 140.0, 99.0), (400.0, 16.0, 8.0), (87.5, 140.0, 42.0), (91.0, 60.0, 0.0)] { same(&w2, [10.6, 5.3, rw, rh], rad, 2.0, org); }
     }
 }

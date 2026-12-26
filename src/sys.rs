@@ -1,4 +1,4 @@
-//! 系统状态与控制：音量、亮度、网络、电量、无线、输入法、主题、媒体、虚拟桌面、自启动。
+//! 系统状态与控制：音量、亮度、网络、电量、无线、输入法、主题、媒体、虚拟桌面。
 use windows::core::{implement, interface, w, IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT, HSTRING, PCWSTR};
 use windows::Devices::Radios::*;
 use windows::Media::Control::*;
@@ -15,16 +15,18 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::TextServices::{CLSID_TF_InputProcessorProfiles, ITfInputProcessorProfileMgr, GUID_TFCAT_TIP_KEYBOARD, TF_INPUTPROCESSORPROFILE, TF_PROFILETYPE_INPUTPROCESSOR};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const THEME: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
 const DEVICE_NAME: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
-const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
 fn reg_dw(k: PCWSTR, v: PCWSTR) -> Option<u32> {
     let (mut x, mut n) = (0u32, 4u32);
     unsafe { RegGetValueW(HKEY_CURRENT_USER, k, v, RRF_RT_REG_DWORD, None, Some(&mut x as *mut _ as _), Some(&mut n)) }.is_ok().then_some(x)
 }
+/// Windows「设置 → 辅助功能 → 文本大小」，1 是没改过
+pub fn text_scale() -> f32 { reg_dw(w!("Software\\Microsoft\\Accessibility"), w!("TextScaleFactor")).unwrap_or(100).clamp(100, 225) as f32 / 100.0 }
 fn reg_bin(k: PCWSTR, v: PCWSTR) -> Vec<u8> {
     let mut b = vec![0u8; 4096];
     let mut n = b.len() as u32;
@@ -33,6 +35,18 @@ fn reg_bin(k: PCWSTR, v: PCWSTR) -> Vec<u8> {
     b
 }
 
+/// Windows 11 从 22000 起；读不到时当作新系统
+pub fn win10() -> bool {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OLD.get_or_init(|| {
+        let mut b = [0u16; 16];
+        let mut n = size_of_val(&b) as u32;
+        let ok = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), w!("CurrentBuildNumber"), RRF_RT_REG_SZ, None, Some(b.as_mut_ptr() as _), Some(&mut n)) }.is_ok();
+        ok && String::from_utf16_lossy(&b).trim_end_matches('\0').parse::<u32>().is_ok_and(|v| v < 22000)
+    })
+}
+/// 系统主题色，0xAABBGGRR
+pub fn accent_menu() -> Option<u32> { reg_dw(w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent"), w!("AccentColorMenu")) }
 pub fn transparency() -> bool { reg_dw(THEME, w!("EnableTransparency")).unwrap_or(1) != 0 }
 /// 顶栏 / Dock 跟随「Windows 模式」
 pub fn dark() -> bool {
@@ -49,43 +63,31 @@ pub fn set_dark(on: bool) {
     }
 }
 
-pub fn autostart() -> bool {
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, w!("DeskGlaze"), RRF_RT_REG_SZ, None, None, None) }.is_ok()
-}
-pub fn set_autostart(on: bool) {
-    unsafe {
-        if on {
-            let Ok(e) = std::env::current_exe() else { return };
-            let s: Vec<u16> = format!("\"{}\"", e.display()).encode_utf16().chain([0]).collect();
-            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN, w!("DeskGlaze"), REG_SZ.0, Some(s.as_ptr() as _), (s.len() * 2) as u32);
-        } else {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("DeskGlaze"));
-        }
-    }
-}
-
-/// 旧名的自启项换成新名，指向当前程序
-pub fn migrate_autostart() {
-    unsafe {
-        if RegGetValueW(HKEY_CURRENT_USER, RUN, w!("PerfreeDock"), RRF_RT_REG_SZ, None, None, None).is_err() { return; }
-        set_autostart(true);
-        if autostart() { let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("PerfreeDock")); }
-    }
-}
-
 /// (桌面总数, 当前序号)
 pub fn desktops() -> (usize, usize) {
     let k = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops");
-    let (all, cur) = (reg_bin(k, w!("VirtualDesktopIDs")), reg_bin(k, w!("CurrentVirtualDesktop")));
+    let (all, mut cur) = (reg_bin(k, w!("VirtualDesktopIDs")), reg_bin(k, w!("CurrentVirtualDesktop")));
+    // Windows 10 按登录会话分开存
+    if win10() {
+        let mut id = 0u32;
+        unsafe { let _ = windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(std::process::id(), &mut id); }
+        let k = HSTRING::from(format!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SessionInfo\\{id}\\VirtualDesktops"));
+        let v = reg_bin(PCWSTR(k.as_ptr()), w!("CurrentVirtualDesktop"));
+        if !v.is_empty() { cur = v; }
+    }
     let n = (all.len() / 16).max(1);
     (n, all.chunks_exact(16).position(|c| c == cur).unwrap_or(0))
 }
 /// 虚拟桌面注册表变化时通知界面（事件驱动，不轮询）
 pub fn watch_desktops(ui: HWND) {
-    let ui = ui.0 as isize;
+    watch_key(ui, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops"));
+    if win10() { watch_key(ui, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SessionInfo")); }
+}
+fn watch_key(ui: HWND, key: PCWSTR) {
+    let (ui, key) = (ui.0 as isize, key.0 as usize);
     let _ = std::thread::Builder::new().stack_size(64 * 1024).spawn(move || unsafe {
         let mut k = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops"), None, KEY_NOTIFY | KEY_READ, &mut k).is_err() { return; }
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(key as _), None, KEY_NOTIFY | KEY_READ, &mut k).is_err() { return; }
         while RegNotifyChangeKeyValue(k, true, REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_NAME, None, false).is_ok() {
             let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_STATUS), LPARAM(0));
             std::thread::sleep(std::time::Duration::from_millis(60));
@@ -317,6 +319,67 @@ pub fn watch_net(ui: HWND) {
     unsafe { let _ = NotifyIpInterfaceChange(AF_UNSPEC, Some(ip_changed), Some(ui.0 as _), false, &mut h); }
 }
 
+/// 可以单独看网速的网卡。用名字认：VPN 每次连接都会换一块新网卡，名字不变
+pub struct Nic { pub name: String, pub desc: String, pub up: bool }
+/// 最近一次后台列出的网卡，连着的在前
+pub static NICS: std::sync::Mutex<Vec<Nic>> = std::sync::Mutex::new(vec![]);
+/// 在后台列出网卡（可能要等驱动），查询期间的请求合并到同一线程再查一次。
+pub fn nics_async(ui: HWND) {
+    use std::sync::atomic::{AtomicBool, Ordering::{AcqRel, Acquire, Release}};
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    // 先登记请求，再看有没有线程能接手。
+    PENDING.store(true, Release);
+    if BUSY.swap(true, AcqRel) { return; }
+    // 把守卫交给闭包，创建线程失败或查询时 panic 都会复位。
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { PENDING.store(false, Release); BUSY.store(false, Release); }
+    }
+    let reset = Reset;
+    let ui = ui.0 as isize;
+    let _ = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
+        loop {
+            while PENDING.swap(false, AcqRel) {
+                let v = nics();
+                *NICS.lock().unwrap() = v;
+                unsafe { let _ = PostMessageW(Some(HWND(ui as _)), crate::WM_NOTE, WPARAM(crate::NOTE_NICS), LPARAM(0)); }
+            }
+            // 检查完到交还 BUSY 之间也可能来了请求。没人接手就自己接着查。
+            BUSY.swap(false, AcqRel);
+            if !PENDING.load(Acquire) || BUSY.swap(true, AcqRel) { break; }
+        }
+        // 已交还 BUSY，不能再清掉下一次查询的状态。
+        std::mem::forget(reset);
+    });
+}
+fn nics() -> Vec<Nic> {
+    let mut v = vec![];
+    unsafe {
+        let mut t = std::ptr::null_mut();
+        if GetIfTable2(&mut t).is_err() { return v; }
+        for r in std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize) {
+            let text = |s: &[u16]| String::from_utf16_lossy(s.split(|c| *c == 0).next().unwrap_or(&[]));
+            let name = text(&r.Alias);
+            if nic_ok(&name, r.Type, r.InterfaceAndOperStatusFlags._bitfield, r.OperStatus.0) { v.push(Nic { name, desc: text(&r.Description), up: r.OperStatus.0 == 1 }); }
+        }
+        FreeMibTable(t as _);
+    }
+    v.sort_by(|a, b| (!a.up, &a.name).cmp(&(!b.up, &b.name)));
+    v
+}
+/// 只留「网络连接」里看得到的：去掉筛选器、回环、隧道、已经不在的，以及系统隐藏的（名字带 *，主人起不了这样的名字）
+fn nic_ok(name: &str, kind: u32, flags: u8, oper: i32) -> bool { flags & 2 == 0 && !matches!(kind, 24 | 131) && oper != 6 && !name.is_empty() && !name.contains('*') }
+/// 网卡的 (标识, 收到, 发出) 字节数；名字为空时取正在上网的那块
+pub fn octets(nic: &str) -> Option<(u64, u64, u64)> {
+    let mut r = MIB_IF_ROW2::default();
+    unsafe {
+        let e = if nic.is_empty() { GetBestInterface(0x0808_0808, &mut r.InterfaceIndex) } else { ConvertInterfaceAliasToLuid(&HSTRING::from(nic), &mut r.InterfaceLuid).0 };
+        if e != 0 || GetIfEntry2(&mut r).is_err() { return None; }
+        Some((r.InterfaceLuid.Value, r.InOctets, r.OutOctets))
+    }
+}
+
 /// 在工作线程（MTA）调用：(Wi-Fi 开, 蓝牙开)；None 表示没有该硬件
 pub fn radios() -> (Option<bool>, Option<bool>) {
     let mut r = (None, None);
@@ -360,14 +423,68 @@ pub fn media_cmd(c: u8) {
 
 // ---------- 输入法 ----------
 
+/// 正在用的输入法：语言、输入法、它的哪一种方案。普通键盘布局的后两项是空的
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Tip { pub lang: u16, clsid: GUID, profile: GUID }
+
+/// 整个桌面当前的输入法。
+/// 系统按线程记着这个值，线程第一次问过之后，别处按 Win+空格 换了它也不更新；
+/// 只有新线程（且是单线程套间）问到的才是现在的，所以每次都另开一个
+pub fn tip() -> Option<Tip> {
+    // 开着「为每个应用窗口使用不同的输入法」时，问到的不一定是前台窗口的：宁可不画图标也不画错
+    let mut own = windows::core::BOOL(0);
+    if unsafe { SystemParametersInfoW(SPI_GETTHREADLOCALINPUTSETTINGS, 0, Some(&mut own as *mut _ as _), Default::default()) }.is_ok() && own.as_bool() { return None; }
+    std::thread::Builder::new().stack_size(256 * 1024).spawn(|| unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
+        let r = (|| {
+            let m: ITfInputProcessorProfileMgr = CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER).ok()?;
+            let mut p = TF_INPUTPROCESSORPROFILE::default();
+            m.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut p).ok()?;
+            let tip = p.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR;
+            Some(Tip { lang: p.langid, clsid: if tip { p.clsid } else { GUID::zeroed() }, profile: if tip { p.guidProfile } else { GUID::zeroed() } })
+        })();
+        CoUninitialize();
+        r
+    }).ok()?.join().ok()?
+}
+
+/// 最后一次键盘鼠标操作：(时刻, 过去了多少毫秒)
+pub fn last_input() -> (u32, u32) {
+    let mut l = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, ..Default::default() };
+    unsafe { let _ = GetLastInputInfo(&mut l); (l.dwTime, windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(l.dwTime)) }
+}
+
+/// 输入法安装时登记的图标，写成「文件|序号」；没登记则为空
+pub fn tip_icon(t: &Tip) -> String {
+    if t.clsid == GUID::zeroed() { return String::new(); }
+    let k = HSTRING::from(format!("SOFTWARE\\Microsoft\\CTF\\TIP\\{{{:?}}}\\LanguageProfile\\0x{:08x}\\{{{:?}}}", t.clsid, t.lang, t.profile));
+    [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER].into_iter().find_map(|root| {
+        let mut b = [0u16; 520];
+        let mut n = size_of_val(&b) as u32;
+        unsafe { RegGetValueW(root, &k, w!("IconFile"), RRF_RT_REG_SZ, None, Some(b.as_mut_ptr() as _), Some(&mut n)) }.ok().ok()?;
+        let f = String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0)?]);
+        let (mut i, mut n) = (0u32, 4u32);
+        let _ = unsafe { RegGetValueW(root, &k, w!("IconIndex"), RRF_RT_REG_DWORD, None, Some(&mut i as *mut _ as _), Some(&mut n)) };
+        (!f.is_empty()).then(|| format!("{f}|{}", i as i32))
+    }).unwrap_or_default()
+}
+
+/// 前台窗口的键盘语言（主语言编号）
+fn lang_of(h: HWND) -> usize { unsafe { GetKeyboardLayout(GetWindowThreadProcessId(h, None)).0 as usize & 0x3FF } }
+fn focus_of(fg: HWND) -> HWND {
+    unsafe {
+        let mut gi = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        if GetGUIThreadInfo(GetWindowThreadProcessId(fg, None), &mut gi).is_ok() && !gi.hwndFocus.0.is_null() { gi.hwndFocus } else { fg }
+    }
+}
+/// 这个输入法和前台窗口的语言对得上
+pub fn tip_fits(t: &Tip, fg: HWND) -> bool { t.lang as usize & 0x3FF == lang_of(focus_of(fg)) }
+
 /// 前台窗口的输入状态：「中」「英」或语言缩写
 pub fn ime(fg: HWND) -> String {
     unsafe {
-        let tid = GetWindowThreadProcessId(fg, None);
-        let mut gi = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
-        let f = if GetGUIThreadInfo(tid, &mut gi).is_ok() && !gi.hwndFocus.0.is_null() { gi.hwndFocus } else { fg };
-        let lang = GetKeyboardLayout(GetWindowThreadProcessId(f, None)).0 as usize & 0x3FF;
-        match lang {
+        let f = focus_of(fg);
+        match lang_of(f) {
             0x04 => {
                 let iw = ImmGetDefaultIMEWnd(f);
                 if iw.0.is_null() { return "中".into(); }
@@ -428,6 +545,17 @@ pub fn sleep() {
         if !SetSuspendState(false, false, false) { crate::config::log("睡眠失败"); }
     });
 }
+/// 电脑支持、并且开启了休眠
+pub fn can_hibernate() -> bool {
+    let mut c = SYSTEM_POWER_CAPABILITIES::default();
+    unsafe { GetPwrCapabilities(&mut c) && c.SystemS4 && c.HiberFilePresent }
+}
+pub fn hibernate() {
+    std::thread::spawn(|| unsafe {
+        shutdown_privilege();
+        if !SetSuspendState(true, false, false) { crate::config::log("休眠失败"); }
+    });
+}
 unsafe fn shutdown_privilege() {
     use windows::Win32::Security::*;
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -454,7 +582,20 @@ fn _unused(_: &IUnknown, _: &IUnknown_Vtbl) -> Option<()> { let _ = <IUnknown as
 
 #[cfg(test)]
 mod tests {
-    use super::parse_hotkey;
+    use super::{nic_ok, nics, octets, parse_hotkey};
+    #[test]
+    fn adapters() {
+        assert!(nic_ok("以太网", 6, 5, 2) && nic_ok("WLAN", 71, 5, 1) && nic_ok("wg0", 53, 0, 1));
+        // 筛选器、回环、隧道、不在的、系统隐藏的
+        for (n, k, f, o) in [("以太网-QoS-0000", 6, 7, 1), ("Loopback", 24, 0, 1), ("Teredo", 131, 0, 1), ("本地连接", 53, 0, 6), ("本地连接* 9", 6, 0, 1), ("", 6, 5, 1)] { assert!(!nic_ok(n, k, f, o), "{n}"); }
+        // 列出来的按名字都能读到流量，不同的网卡标识不同
+        let mut v: Vec<u64> = nics().iter().map(|n| octets(&n.name).unwrap_or_else(|| panic!("{}", n.name)).0).collect();
+        let n = v.len();
+        v.sort();
+        v.dedup();
+        assert_eq!(v.len(), n);
+        assert!(octets("没有这块网卡").is_none());
+    }
     #[test]
     fn hotkeys() {
         assert_eq!(parse_hotkey("Ctrl + Alt + T"), Some((3, 0x54)));
@@ -462,5 +603,31 @@ mod tests {
         assert_eq!(parse_hotkey("f12"), Some((0, 0x7B)));
         assert_eq!((parse_hotkey(" Win "), parse_hotkey("win+e")), (Some((8, 0xE8)), Some((8, 0x45))));
         for bad in ["t", "ctrl", "ctrl+t+y", "ctrl+f99", "", "ctrl+啊"] { assert_eq!(parse_hotkey(bad), None, "{bad}"); }
+    }
+}
+
+#[cfg(test)]
+mod tip_tests {
+    use super::*;
+    /// 真的按 Win+空格 切走再切回来，要装着两个以上输入法，只手动运行：cargo test live_tip -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_tip() {
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        let next = || { crate::tasks::keys(&[VK_LWIN, VK_SPACE]); std::thread::sleep(std::time::Duration::from_millis(1200)); tip() };
+        let a = tip();
+        let b = next();
+        let mut c = next();
+        for _ in 0..6 { if c == a { break; } c = next(); }
+        let used = || unsafe {
+            let mut t = [FILETIME::default(); 4];
+            let [x, y, k, u] = &mut t;
+            let _ = windows::Win32::System::Threading::GetProcessTimes(windows::Win32::System::Threading::GetCurrentProcess(), x, y, k, u);
+            (t[2].dwLowDateTime as u64 + t[3].dwLowDateTime as u64) / 10
+        };
+        let (t, u) = (std::time::Instant::now(), used());
+        for _ in 0..200 { tip(); }
+        println!("{:?} -> {:?} -> {:?}；每次 {:?}，占处理器 {} 微秒", a.map(|t| tip_icon(&t)), b.map(|t| tip_icon(&t)), c.map(|t| tip_icon(&t)), t.elapsed() / 200, (used() - u) / 200);
+        assert!(a.is_some() && a != b && a == c);
     }
 }

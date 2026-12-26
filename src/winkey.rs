@@ -55,8 +55,11 @@ fn release(win: VIRTUAL_KEY) -> bool {
     unsafe { SendInput(&v, size_of::<INPUT>() as i32) == v.len() as u32 }
 }
 
-/// 开关监听。钩子放在单独的线程：界面忙的时候也不会拖慢整个系统的键盘
-pub fn set(on: bool) {
+/// 开关监听。钩子放在单独的线程：界面忙的时候也不会拖慢整个系统的键盘。
+/// 主程序和管理员助手各装一个：以管理员身份运行的窗口在前台时，系统不把按键交给普通权限的钩子。
+/// 先收到的那个吞掉松开、补发带记号的键，另一个见到记号就放行，不会触发两次。
+/// quiet：出错时不写日志，助手用
+pub fn set(on: bool, quiet: bool) {
     let id = THREAD.load(SeqCst);
     if on == (id != 0) { return; }
     if !on {
@@ -69,7 +72,7 @@ pub fn set(on: bool) {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         let h = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0) {
             Ok(h) => h,
-            Err(e) => { crate::config::log(&format!("无法接管 Win 键: {e}")); let _ = tx.send(0); return; }
+            Err(e) => { if !quiet { crate::config::log(&format!("无法接管 Win 键: {e}")); } let _ = tx.send(0); return; }
         };
         let mut m = MSG::default();
         // 先建好消息队列，再告诉外面可以发 WM_QUIT 了
@@ -114,7 +117,7 @@ mod tests {
     fn live_tap() {
         unsafe {
             RegisterHotKey(None, 1, MOD_WIN | MOD_NOREPEAT, TAP.0 as u32).unwrap();
-            set(true);
+            set(true, false);
             assert_ne!(THREAD.load(SeqCst), 0);
             let hits = || {
                 let (mut n, mut m) = (0, MSG::default());
@@ -132,7 +135,7 @@ mod tests {
             crate::tasks::keys(&[VK_LWIN, VK_F24]);
             let combo = hits();
             let stuck = GetAsyncKeyState(VK_LWIN.0 as i32) < 0;
-            set(false);
+            set(false, false);
             let _ = UnregisterHotKey(None, 1);
             println!("前台 {before:?} -> {front:?} {}", crate::tasks::class_of(front));
             assert_eq!((one, combo, stuck), (1, 0, false));

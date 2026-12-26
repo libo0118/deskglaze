@@ -63,16 +63,23 @@ pub struct Gfx {
     /// 当前生效的裁剪区，完全落在外面的不画
     clips: RefCell<Vec<R>>,
     comp: Option<Compositor>,
+    /// 合成器的玻璃用不了，改用亚克力（Windows 10）
+    acrylic: bool,
     /// 每个线程只能建一次，关掉玻璃也要留着，否则再打开会失败
     queue: Option<DispatcherQueueController>,
     pub dark: bool,
     /// 配色方案（PALS 下标）
     pub pal: u8,
+    /// 主题插件的配色，盖过 pal
+    pub tones: Option<[(u32, u32); 2]>,
     pub accent: C,
     /// 边框、阴影强弱（1 为默认），字体序号
     pub edge: f32,
     pub shadow: f32,
     font: u8,
+    /// (正文, 图标) 字体；Windows 10 没有 Win11 的新字体，用旧的
+    fams: (PCWSTR, PCWSTR),
+    old_icons: bool,
     /// 当前材质：风格、底色不透明度、模糊强度
     pub style: u8,
     pub alpha: f32,
@@ -85,6 +92,8 @@ pub struct Gfx {
     pub origin: std::cell::Cell<Option<(i32, i32, f32)>>,
     /// 边缘折射位图，尺寸位置不变时复用
     lens: RefCell<Option<([i32; 6], ID2D1Bitmap)>>,
+    /// 折射里与底板宽度无关的部分，见 wall::Bend
+    bend: RefCell<crate::wall::Bend>,
     /// 测量模式：只排版不落笔
     pub dry: std::cell::Cell<bool>,
     /// 正在画的面板的材质；255 表示跟随全局
@@ -112,14 +121,19 @@ impl Gfx {
             rt.SetTextRenderingParams(Some(&p_text));
             let brush = rt.CreateSolidColorBrush(&rgba(0, 1.0), None)?;
             let round_stroke = d2d.CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10.0, ..Default::default() }, None).ok();
-            Ok(Gfx { d2d, dw, rt, brush, round_stroke, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, queue: None, dark: false, pal: 0, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), scale: std::cell::Cell::new(1.0) })
+            let mut all = None;
+            let _ = dw.GetSystemFontCollection(&mut all, false);
+            let has = |f: PCWSTR| all.as_ref().is_none_or(|c: &IDWriteFontCollection| { let (mut i, mut ok) = (0, Default::default()); c.FindFamilyName(f, &mut i, &mut ok).is_err() || ok.as_bool() });
+            let or = |new: PCWSTR, old: PCWSTR| if has(new) { new } else { old };
+            let fams = (or(w!("Segoe UI Variable Text"), w!("Segoe UI")), or(w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")));
+            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), d2d, dw, rt, brush, round_stroke, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), scale: std::cell::Cell::new(1.0) })
         }
     }
 
     /// 毛玻璃合成器；失败时界面自动退回半透明纯色
     pub fn enable_glass(&mut self, on: bool) {
-        if !on || !crate::sys::transparency() { self.comp = None; return; }
-        if self.comp.is_some() { return; }
+        if !on || !crate::sys::transparency() { (self.comp, self.acrylic) = (None, false); return; }
+        if self.has_glass() { return; }
         let mut mk = || -> Result<_> {
             if self.queue.is_none() {
                 self.queue = Some(unsafe {
@@ -128,19 +142,28 @@ impl Gfx {
                     })?
                 });
             }
-            Compositor::new()
+            let c = Compositor::new()?;
+            // 合成器能建不等于玻璃能用：先试一块
+            unsafe { let g = Surface::make_glass(&c, GetModuleHandleW(None)?.into(), None)?; let _ = DestroyWindow(g.hwnd); }
+            Ok(c)
         };
         match mk() {
             Ok(c) => self.comp = Some(c),
-            Err(e) => crate::config::log(&format!("毛玻璃不可用: {e}")),
+            // 都不行就退回不透明底色，字才看得清
+            Err(e) => match Acrylic::new() {
+                Ok(_) => self.acrylic = true,
+                Err(a) => crate::config::log(&format!("毛玻璃不可用: {e}；{a}")),
+            },
         }
     }
-    pub fn has_glass(&self) -> bool { self.comp.is_some() }
+    pub fn has_glass(&self) -> bool { self.comp.is_some() || self.acrylic }
+    /// 真正的液态玻璃要靠合成器，Windows 10 上没有
+    pub fn can_lens(&self) -> bool { self.comp.is_some() }
 
     // 主题色
     pub fn lit(&self) -> bool { match self.ink.get() { 1 => true, 2 => false, _ => self.dark } }
     /// 当前配色的 (底色, 文字)
-    fn duo(&self) -> (u32, u32) { let p = &crate::config::PALS[self.pal as usize]; if self.dark { p.dark } else { p.light } }
+    fn duo(&self) -> (u32, u32) { if let Some([d, l]) = self.tones { return if self.dark { d } else { l }; } let p = &crate::config::PALS[self.pal as usize]; if self.dark { p.dark } else { p.light } }
     pub fn base(&self, a: f32) -> C { rgba(self.duo().0, a) }
     pub fn fg(&self) -> C { if self.pal > 0 && self.ink.get() == 0 { return rgba(self.duo().1, 0.98); } if self.lit() { rgba(0xFFFFFF, 0.98) } else { rgba(0x0D0D0F, 0.98) } }
     pub fn fg2(&self) -> C { if self.pal > 0 && self.ink.get() == 0 { return rgba(self.duo().1, 0.64); } if self.lit() { rgba(0xFFFFFF, 0.60) } else { rgba(0x000000, 0.64) } }
@@ -177,6 +200,15 @@ impl Gfx {
         for (d, a) in [(1.6, 0.05), (0.7, 0.10)] { self.fill(R::new(r.x - d, r.y - d + 0.8, r.w + 2.0 * d, r.h + 2.0 * d), rad + d, rgba(0, a)); }
         self.fill(r, rad, if self.dark { rgba(0xD6D6DA, 1.0) } else { rgba(0xFFFFFF, 1.0) });
     }
+    /// 拿在手里的东西：不透光的底板加一圈影子，盖得住从下面滑过的；k 是拿起来的程度
+    pub fn lifted(&self, r: R, rad: f32, k: f32) {
+        if k <= 0.0 { return; }
+        for (d, a) in [(3.0, 0.05), (1.4, 0.08)] { self.fill(R::new(r.x - d, r.y - d + 1.0, r.w + 2.0 * d, r.h + 2.0 * d), rad + d, rgba(0, a * k)); }
+        // 底色跟着上面的文字走
+        let c = if self.pal > 0 && self.ink.get() == 0 { self.duo().0 } else if self.lit() { 0x323235 } else { 0xFAFAFC };
+        self.fill(r, rad, rgba(c, 0.97 * k));
+        self.stroke(r.inset(0.4), rad - 0.4, if self.lit() { rgba(0xFFFFFF, 0.16 * k) } else { rgba(0, 0.08 * k) }, 0.8);
+    }
     pub fn on_knob(&self) -> C { rgba(0x1C1C1E, 1.0) }
     /// 液态玻璃的控件更圆
     pub fn soft(&self, r: f32) -> f32 { if self.now() == crate::config::LIQUID { r * 1.45 } else { r } }
@@ -208,9 +240,44 @@ impl Gfx {
         if self.dry.get() { return; }
         unsafe { self.rt.DrawBitmap(b, Some(&r.d2()), op, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) }
     }
+    /// 动作图里的一格画进 r。b 是补成正方形的整张图，按格子的长宽比算出图真正占的那一块；deg 为绕中心顺时针角度
+    pub fn sprite(&self, b: &ID2D1Bitmap, r: R, (cols, rows, n): (u32, u32, u32), flip: bool, deg: f32) {
+        if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 { return; }
+        unsafe {
+            let z = b.GetSize().width;
+            let (w, h) = (r.w * cols as f32, r.h * rows as f32);
+            let k = z / w.max(h);
+            let (cw, ch) = (r.w * k, r.h * k);
+            let (sx, sy) = ((z - w * k) / 2.0 + (n % cols) as f32 * cw, (z - h * k) / 2.0 + (n / cols) as f32 * ch);
+            let src = D2D_RECT_F { left: sx, top: sy, right: sx + cw, bottom: sy + ch };
+            let rot = deg.rem_euclid(360.0);
+            let xform = flip || rot > 0.01 && rot < 359.99;
+            let mut old = Matrix3x2::default();
+            if xform {
+                self.rt.GetTransform(&mut old);
+                let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+                let (rad, s) = (rot.to_radians(), if flip { -1.0 } else { 1.0 });
+                let (c, sn) = (rad.cos(), rad.sin());
+                let (m11, m12, m21, m22) = (s * c, s * sn, -sn, c);
+                let (m31, m32) = (cx - cx * m11 - cy * m21, cy - cx * m12 - cy * m22);
+                self.rt.SetTransform(&Matrix3x2 {
+                    M11: m11 * old.M11 + m12 * old.M21,
+                    M12: m11 * old.M12 + m12 * old.M22,
+                    M21: m21 * old.M11 + m22 * old.M21,
+                    M22: m21 * old.M12 + m22 * old.M22,
+                    M31: m31 * old.M11 + m32 * old.M21 + old.M31,
+                    M32: m31 * old.M12 + m32 * old.M22 + old.M32,
+                });
+            }
+            self.rt.DrawBitmap(b, Some(&r.d2()), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(&src));
+            if xform { self.rt.SetTransform(&old); }
+        }
+    }
     /// 正方形画布里居中放着的宽图：按宽度铺进 r，上下空白不画
     pub fn image_wide(&self, b: &ID2D1Bitmap, r: R, rad: f32) { self.image_in(b, r, rad, 1.0) }
     pub fn image_in(&self, b: &ID2D1Bitmap, r: R, rad: f32, op: f32) { let n = r.w; self.image_part(b, R::new(r.x, r.y + (r.h - n) / 2.0, n, n), r, rad, op); }
+    /// 2:1 的图片铺满 r，多出来的裁掉
+    pub fn image_fill(&self, b: &ID2D1Bitmap, r: R, rad: f32, op: f32) { let n = r.w.max(r.h * 2.0); self.image_part(b, R::new(r.x + (r.w - n) / 2.0, r.y + (r.h - n) / 2.0, n, n), r, rad, op); }
     /// 加载占位：底色上一道流光，t 为 0..1
     pub fn shine(&self, r: R, rad: f32, t: f32) {
         self.fill(r, rad, self.track());
@@ -306,6 +373,26 @@ impl Gfx {
             }
         }
     }
+    /// 折线
+    pub fn poly(&self, v: &[(f32, f32)], c: C, w: f32) {
+        if self.dry.get() || v.len() < 2 { return; }
+        let at = |p: &(f32, f32)| Vector2 { X: p.0, Y: p.1 };
+        unsafe {
+            let Some((p, o)) = self.rt.GetFactory().ok().and_then(|f| f.CreatePathGeometry().ok()).and_then(|p| Some((p.clone(), p.Open().ok()?))) else { return };
+            o.BeginFigure(at(&v[0]), D2D1_FIGURE_BEGIN_HOLLOW);
+            for q in &v[1..] { o.AddLine(at(q)); }
+            o.EndFigure(D2D1_FIGURE_END_OPEN);
+            if o.Close().is_ok() { if let Ok(p) = p.cast::<ID2D1Geometry>() { self.line_path(&p, c, w); } }
+        }
+    }
+    /// 圆弧，从正上方顺时针走 v 圈（0..1）；大小不限，边缘平滑
+    pub fn arc(&self, at: (f32, f32), rad: f32, v: f32, c: C, w: f32) {
+        if v >= 0.999 { return self.stroke(R::new(at.0 - rad, at.1 - rad, 2.0 * rad, 2.0 * rad), rad, c, w); }
+        let n = (v * 96.0).ceil().max(1.0);
+        let p: Vec<_> = (0..=n as usize).map(|i| { let a = v * i as f32 / n * std::f32::consts::TAU; (at.0 + rad * a.sin(), at.1 - rad * a.cos()) }).collect();
+        self.poly(&p, c, w);
+        for q in [p[0], p[p.len() - 1]] { self.circle(q.0, q.1, w / 2.0, c); }
+    }
     /// 之后的内容按形状裁剪、整体半透明，直到 unlayer
     pub fn layer(&self, r: R, p: &ID2D1Geometry, op: f32) {
         let mut q = D2D1_LAYER_PARAMETERS { contentBounds: r.d2(), geometricMask: std::mem::ManuallyDrop::new(Some(p.clone())), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 }, opacity: op, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS_NONE };
@@ -373,7 +460,7 @@ impl Gfx {
         let k = ((size * 4.0) as u32, weight, icon, al);
         if let Some(f) = self.fmts.borrow().get(&k) { return Some(f.clone()); }
         unsafe {
-            let fam = if icon { w!("Segoe Fluent Icons") } else { [w!("Segoe UI Variable Text"), w!("Microsoft YaHei UI"), w!("DengXian"), w!("SimSun"), w!("KaiTi")][self.font as usize % 5] };
+            let fam = if icon { self.fams.1 } else { [self.fams.0, w!("Microsoft YaHei UI"), w!("DengXian"), w!("SimSun"), w!("KaiTi")][self.font as usize % 5] };
             let f = self.dw.CreateTextFormat(fam, None, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("zh-CN")).ok()?;
             let _ = f.SetTextAlignment(match al { Al::L => DWRITE_TEXT_ALIGNMENT_LEADING, Al::C => DWRITE_TEXT_ALIGNMENT_CENTER, Al::R => DWRITE_TEXT_ALIGNMENT_TRAILING });
             let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -417,8 +504,10 @@ impl Gfx {
         let (sx, sy) = ((r.x * s).round() / s, (r.y * s).round() / s);
         unsafe { self.rt.DrawTextLayout(Vector2 { X: sx, Y: sy }, &l, self.br(c), D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) }
     }
-    /// Segoe Fluent Icons 字形，居中于 r
+    /// Segoe Fluent Icons（Win10 为 Segoe MDL2 Assets）字形，居中于 r
     pub fn glyph(&self, code: u32, r: R, size: f32, c: C) {
+        // 旧字体里唯一缺的一个：划掉的眼睛，用锁代替
+        let code = if code == 0xED1A && self.old_icons { 0xE72E } else { code };
         if self.dry.get() || self.out(r, size) { return; }
         let Some(f) = self.fmt(size, 400, true, Al::C) else { return };
         self.set_rmode(0);
@@ -506,36 +595,7 @@ impl Gfx {
         let key = [x0 as i32 + ox, y0 as i32 + oy, pw, ph, (rad * s) as i32, std::sync::Arc::as_ptr(&w) as usize as i32];
         let mut c = self.lens.borrow_mut();
         if c.as_ref().is_none_or(|c| c.0 != key) {
-            let (hw, hh, rad) = (r.w * s / 2.0, r.h * s / 2.0, (rad * s).min(r.h * s / 2.0));
-            let (cx, cy) = (r.x * s - x0 + hw, r.y * s - y0 + hh);
-            let band = (10.0 * s).min(hh);
-            let (bi, ri) = (band.ceil() as i32 + 1, rad.ceil().max(band.ceil()) as i32 + 1);
-            let mut o = vec![0u8; (pw * ph * 4) as usize];
-            for y in 0..ph {
-                let mid = y >= bi && y < ph - bi;
-                // 中间一段没有折射，直接跳过
-                let skip = if !mid { pw } else if y >= ri && y < ph - ri { bi } else { ri };
-                let mut x = 0;
-                while x < pw {
-                    if x == skip && pw - skip > x { x = pw - skip; }
-                    let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
-                    let (qx, qy) = (dx.abs() - hw + rad, dy.abs() - hh + rad);
-                    let len = qx.max(0.0).hypot(qy.max(0.0));
-                    let d = rad - len - qx.max(qy).min(0.0);
-                    if d > -0.5 && d < band {
-                        let (nx, ny) = if qx > 0.0 && qy > 0.0 { (qx / len, qy / len) } else if qx > qy { (1.0, 0.0) } else { (0.0, 1.0) };
-                        let e = 1.0 - (d / band).clamp(0.0, 1.0);
-                        let m = 34.0 * s * e * e;
-                        let p = w.at(x as f32 + key[0] as f32 - nx * dx.signum() * m, y as f32 + key[1] as f32 - ny * dy.signum() * m);
-                        let l = crate::wall::lum(p[0], p[1], p[2]);
-                        let a = (d + 0.5).min(1.0) * e.powf(1.4) * 0.78;
-                        let i = ((y * pw + x) * 4) as usize;
-                        for k in 0..3 { o[i + k] = ((l + (p[k] - l) * 1.45) * 1.05 + 10.0).clamp(0.0, 255.0).mul_add(a, 0.0) as u8; }
-                        o[i + 3] = (255.0 * a) as u8;
-                    }
-                    x += 1;
-                }
-            }
+            let o = self.bend.borrow_mut().draw(&w, [r.x * s, r.y * s, r.w * s, r.h * s], rad * s, s, (ox, oy));
             let p = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
             *c = unsafe { self.rt.CreateBitmap(D2D_SIZE_U { width: pw as u32, height: ph as u32 }, Some(o.as_ptr() as _), pw as u32 * 4, &p) }.ok().map(|b| (key, b));
         }
@@ -589,6 +649,73 @@ fn vivid(c: &Compositor) -> Result<CompositionBrush> {
     match mk() { Ok(b) => Ok(b), Err(e) => { crate::config::log(&format!("增强饱和度不可用: {e}")); back.cast() } }
 }
 
+/// Windows 10 的毛玻璃。那里没有 RectangleClip，系统背景画刷画出来也可能是纯黑，
+/// 所以改用系统的亚克力模糊（未公开的 SetWindowCompositionAttribute，1803 起），圆角靠窗口区域裁
+struct Acrylic { hwnd: HWND, /** 上次的形状 [左, 上, 右, 下, 圆角直径] 与不透明度 */ last: RefCell<(Vec<[i32; 5]>, u8)> }
+impl Acrylic {
+    fn new() -> Result<Acrylic> {
+        use windows::Win32::System::LibraryLoader::GetProcAddress;
+        #[repr(C)]
+        struct Accent { state: u32, flags: u32, color: u32, anim: u32 }
+        #[repr(C)]
+        struct Data { attr: u32, data: *mut Accent, size: usize }
+        const WCA_ACCENT_POLICY: u32 = 19;
+        const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+        // 没有它，模糊会铺满整个窗口矩形，不理会窗口区域
+        const ACCENT_USE_WINDOW_REGION: u32 = 0x10;
+        unsafe {
+            let f = GetProcAddress(GetModuleHandleW(w!("user32.dll"))?, windows::core::s!("SetWindowCompositionAttribute")).ok_or_else(windows::core::Error::from_thread)?;
+            let f: unsafe extern "system" fn(HWND, *mut Data) -> windows::core::BOOL = std::mem::transmute(f);
+            let hwnd = glass_window(GetModuleHandleW(None)?.into())?;
+            // 底色由内容窗口画，这里只要模糊；完全透明会让系统关掉模糊，留 1/255
+            let mut a = Accent { state: ACCENT_ENABLE_ACRYLICBLURBEHIND, flags: ACCENT_USE_WINDOW_REGION, color: 0x0100_0000, anim: 0 };
+            if let Err(e) = f(hwnd, &mut Data { attr: WCA_ACCENT_POLICY, data: &mut a, size: size_of::<Accent>() }).ok() { let _ = DestroyWindow(hwnd); return Err(e); }
+            let g = Acrylic { hwnd, last: RefCell::new((vec![[0; 5]], 255)) };
+            g.set(&[], 1.0, 1.0);
+            Ok(g)
+        }
+    }
+    /// 只在这些圆角矩形（逻辑坐标）里模糊；op 小于 1 时与清晰的背景混合
+    fn set(&self, v: &[(R, f32)], op: f32, s: f32) {
+        let v: Vec<[i32; 5]> = v.iter().map(|(r, k)| [r.x * s, r.y * s, (r.x + r.w) * s, (r.y + r.h) * s, k * s * 2.0].map(|n| n.round() as i32)).collect();
+        let a = (op.clamp(0.0, 1.0) * 255.0) as u8;
+        let mut l = self.last.borrow_mut();
+        unsafe {
+            if l.1 != a { let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), a, LWA_ALPHA); }
+            if l.0 != v {
+                let all = CreateRectRgn(0, 0, 0, 0);
+                for &[x, y, r, b, d] in &v {
+                    let one = CreateRoundRectRgn(x, y, r + 1, b + 1, d, d);
+                    CombineRgn(Some(all), Some(all), Some(one), RGN_OR);
+                    let _ = DeleteObject(one.into());
+                }
+                // 成功后区域归系统所有
+                if SetWindowRgn(self.hwnd, Some(all), true) == 0 { let _ = DeleteObject(all.into()); }
+            }
+        }
+        *l = (v, a);
+    }
+}
+impl Acrylic {
+    /// 形状不变，只改不透明度
+    fn fade(&self, op: f32) {
+        let a = (op.clamp(0.0, 1.0) * 255.0) as u8;
+        let mut l = self.last.borrow_mut();
+        if l.1 != a { l.1 = a; unsafe { let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), a, LWA_ALPHA); } }
+    }
+}
+impl Drop for Acrylic { fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.hwnd); } } }
+
+/// 垫在内容下面的玻璃窗口
+unsafe fn glass_window(hi: HINSTANCE) -> Result<HWND> {
+    let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+    let hwnd = CreateWindowExW(ex, crate::GLASS_CLASS, PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None)?;
+    let on: i32 = 1;
+    let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as _, 4);
+    let _ = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
+    Ok(hwnd)
+}
+
 struct Glass { hwnd: HWND, _target: DesktopWindowTarget, clip: RectangleClip, visual: SpriteVisual, opacity: std::cell::Cell<f32>, brush: CompositionBrush, /** 真·液态玻璃：画布与画刷；当前是否在用 */ pane: Option<(crate::lens::Pane, CompositionBrush)>, live: std::cell::Cell<bool>, /** 多张分离的玻璃卡片 */ cards: RefCell<Vec<(SpriteVisual, RectangleClip)>> }
 
 /// 一块屏幕表面 = 内容分层窗口 + 可选的毛玻璃窗口
@@ -602,8 +729,12 @@ pub struct Surface {
     pub h: i32,
     pub scale: f32,
     glass: Option<Glass>,
+    /// Windows 10 上代替 glass
+    acrylic: Option<Acrylic>,
     /// 普通窗口不置顶
     top: std::cell::Cell<bool>,
+    /// 贴着桌面，在所有窗口下面
+    deep: std::cell::Cell<bool>,
     /// 材质是液态玻璃：打开了「真正的液态玻璃」时用显卡折射代替系统模糊
     pub liquid: std::cell::Cell<bool>,
     #[cfg(feature = "shot")]
@@ -611,9 +742,15 @@ pub struct Surface {
     #[cfg(feature = "shot")]
     kin: RefCell<Vec<(R, f32)>>,
     pub shown: std::cell::Cell<bool>,
+    /// 打开、关闭动画：(不透明度, 横向偏移, 纵向偏移)，见 fade.rs
+    pub fx: std::cell::Cell<(f32, i32, i32)>,
+    /// 玻璃自己的不透明度，再乘上动画的
+    base: std::cell::Cell<f32>,
 }
 
 impl Surface {
+    /// 玻璃窗口，两种实现至多有一个
+    fn under(&self) -> Option<HWND> { self.glass.as_ref().map(|g| g.hwnd).or(self.acrylic.as_ref().map(|a| a.hwnd)) }
     pub fn new(g: &Gfx, class: PCWSTR, activate: bool, scale: f32) -> Result<Surface> { Self::make(Some(g), class, activate, scale, true) }
     /// 设置窗口用：别的玻璃要能折射到它，所以不从捕获中排除，自己也只用系统模糊
     pub fn plain(g: &Gfx, class: PCWSTR, scale: f32) -> Result<Surface> { Self::make(Some(g), class, true, scale, false) }
@@ -624,20 +761,38 @@ impl Surface {
     /// 改为普通窗口（设置窗口用），不再置顶
     pub fn normal(&self) {
         self.top.set(false);
-        for h in self.glass.iter().map(|g| g.hwnd).chain([self.hwnd]) { unsafe { let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); } }
+        for h in self.under().into_iter().chain([self.hwnd]) { unsafe { let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); } }
+    }
+    /// 改为贴着桌面：在所有窗口下面、桌面图标上面
+    pub fn sink(&self) { self.normal(); self.deep.set(true); self.raise(); }
+    /// 按 Win+D 时桌面会升到最上面，把贴着它的窗口盖住：跟上去，仍旧在它前面一点点
+    pub fn follow(&self) {
+        if !self.deep.get() || !self.shown.get() { return; }
+        unsafe {
+            let (mut h, mut desk) = (self.hwnd, None);
+            while let Ok(p) = GetWindow(h, GW_HWNDPREV) {
+                if IsWindowVisible(p).as_bool() && matches!(crate::tasks::class_of(p).as_str(), "Progman" | "WorkerW") { desk = Some(p); }
+                h = p;
+            }
+            let Some(d) = desk else { return };
+            let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            let _ = SetWindowPos(self.hwnd, Some(GetWindow(d, GW_HWNDPREV).unwrap_or(HWND_TOP)), 0, 0, 0, 0, f);
+            if let Some(g) = self.under() { let _ = SetWindowPos(g, Some(self.hwnd), 0, 0, 0, 0, f); }
+        }
     }
     /// 提到同层最前，玻璃紧跟在内容后面
     pub fn raise(&self) {
         let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         unsafe {
-            let _ = SetWindowPos(self.hwnd, Some(if self.top.get() { HWND_TOPMOST } else { HWND_TOP }), 0, 0, 0, 0, f);
-            if let Some(g) = &self.glass { let _ = SetWindowPos(g.hwnd, Some(self.hwnd), 0, 0, 0, 0, f); }
+            let _ = SetWindowPos(self.hwnd, Some(if self.deep.get() { HWND_BOTTOM } else if self.top.get() { HWND_TOPMOST } else { HWND_TOP }), 0, 0, 0, 0, f);
+            if let Some(g) = self.under() { let _ = SetWindowPos(g, Some(self.hwnd), 0, 0, 0, 0, f); }
         }
     }
     /// 只移动，不重绘
     pub fn shift(&mut self, x: i32, y: i32) {
         (self.x, self.y) = (x, y);
-        for h in self.glass.iter().map(|g| g.hwnd).chain([self.hwnd]) { unsafe { let _ = SetWindowPos(h, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER); } }
+        let POINT { x, y } = self.pos();
+        for h in self.under().into_iter().chain([self.hwnd]) { unsafe { let _ = SetWindowPos(h, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER); } }
     }
     fn make(g: Option<&Gfx>, class: PCWSTR, activate: bool, scale: f32, lens: bool) -> Result<Surface> {
         let lens = lens && crate::lens::on();
@@ -645,6 +800,7 @@ impl Surface {
             let hi: HINSTANCE = GetModuleHandleW(None)?.into();
             let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | if activate { WINDOW_EX_STYLE(0) } else { WS_EX_NOACTIVATE };
             let glass = g.and_then(|g| g.comp.as_ref()).and_then(|c| Self::make_glass(c, hi, lens.then_some(scale)).map_err(|e| crate::config::log(&format!("glass: {e}"))).ok());
+            let acrylic = g.filter(|g| g.acrylic).and_then(|_| Acrylic::new().map_err(|e| crate::config::log(&format!("acrylic: {e}"))).ok());
             let hwnd = match CreateWindowExW(ex, class, w!("DeskGlaze"), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None) {
                 Ok(h) => h,
                 // 玻璃窗口已经建好：一起收掉
@@ -656,17 +812,18 @@ impl Surface {
             if lens { for h in glass.iter().map(|g| g.hwnd).chain([hwnd]) { crate::lens::hide(h, true); } }
             // Win+D / Aero Peek 时不隐藏
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
-            Ok(Surface { hwnd, dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, top: std::cell::Cell::new(true), liquid: Default::default(), #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false) })
+            Ok(Surface { hwnd, dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), x: 0, y: 0, w: 0, h: 0, scale, glass, acrylic, top: std::cell::Cell::new(true), deep: Default::default(), liquid: Default::default(), #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(), shown: std::cell::Cell::new(false), fx: std::cell::Cell::new((1.0, 0, 0)), base: std::cell::Cell::new(1.0) })
         }
     }
 
     unsafe fn make_glass(c: &Compositor, hi: HINSTANCE, lens: Option<f32>) -> Result<Glass> {
-        let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED;
-        let hwnd = CreateWindowExW(ex, crate::GLASS_CLASS, PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, Some(hi), None)?;
+        let hwnd = glass_window(hi)?;
+        // 半路失败时窗口要收掉，不然每次重试都多留一个
+        Self::fill_glass(c, hwnd, lens).inspect_err(|_| { let _ = DestroyWindow(hwnd); })
+    }
+    unsafe fn fill_glass(c: &Compositor, hwnd: HWND, lens: Option<f32>) -> Result<Glass> {
         let on: i32 = 1;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as _, 4);
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4)?;
         let target = c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, false)?;
         let s = c.CreateSpriteVisual()?;
         s.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
@@ -704,8 +861,9 @@ impl Surface {
                 }
             }
             (self.x, self.y, self.w, self.h) = (x, y, w, h);
+            let POINT { x, y } = self.pos();
+            if let Some(h0) = self.under() { let _ = SetWindowPos(h0, None, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER); }
             if let Some(gl) = &self.glass {
-                let _ = SetWindowPos(gl.hwnd, None, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
                 if let Some((p, _)) = &gl.pane { p.place(x, y, w, h); }
             }
         }
@@ -716,10 +874,12 @@ impl Surface {
     pub fn glass(&self, r: Option<R>, rad: f32, op: f32) {
         #[cfg(feature = "shot")]
         self.last.set((r.unwrap_or_default(), rad, op));
+        if let Some(a) = &self.acrylic { self.base.set(op); return a.set(r.map(|r| (r, rad)).as_slice(), op * self.fx.get().0, self.scale); }
         let Some(gl) = &self.glass else { return };
         let s = self.scale;
         let op = self.lens(gl, r.map(|r| (r, rad)).as_slice(), op);
-        if gl.opacity.replace(op) != op { let _ = gl.visual.SetOpacity(op); }
+        self.base.set(op);
+        self.dim(gl);
         let r = r.unwrap_or_default();
         let v = Vector2 { X: rad * s, Y: rad * s };
         let c = &gl.clip;
@@ -761,6 +921,7 @@ impl Surface {
     pub fn glass_cards(&self, v: &[(R, f32)], op: f32) {
         #[cfg(feature = "shot")]
         { *self.kin.borrow_mut() = v.to_vec(); self.last.set((R::default(), 0.0, op)); }
+        if let Some(a) = &self.acrylic { self.base.set(op); return a.set(v, op * self.fx.get().0, self.scale); }
         let Some(gl) = &self.glass else { return };
         let s = self.scale;
         let op = self.lens(gl, v, op);
@@ -795,6 +956,59 @@ impl Surface {
             Ok(())
         };
         if let Err(e) = set() { crate::config::log(&format!("卡片玻璃: {e}")); }
+        // 每张卡片各有自己的强度，外层只管动画
+        self.base.set(1.0);
+        self.dim(gl);
+    }
+    fn dim(&self, gl: &Glass) {
+        let op = self.base.get() * self.fx.get().0;
+        if gl.opacity.replace(op) != op { let _ = gl.visual.SetOpacity(op); }
+    }
+    /// 现在实际所在的位置
+    fn pos(&self) -> POINT { let (_, dx, dy) = self.fx.get(); POINT { x: self.x + dx, y: self.y + dy } }
+    fn blend(&self, alpha: u8) -> BLENDFUNCTION { BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: (alpha as f32 * self.fx.get().0).round() as u8, AlphaFormat: AC_SRC_ALPHA as u8 } }
+    /// 动画的一帧：整个表面（连同玻璃）变淡、挪开一点，内容不重画
+    pub fn pose(&self, a: f32, dx: i32, dy: i32) {
+        let was = self.fx.replace((a, dx, dy));
+        if was == (a, dx, dy) || self.w <= 0 || self.h <= 0 { return; }
+        let at = self.pos();
+        unsafe {
+            if (was.1, was.2) != (dx, dy) {
+                if let Some(h) = self.under() { let _ = SetWindowPos(h, None, at.x, at.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER); }
+                if let Some((p, _)) = self.glass.as_ref().and_then(|g| g.pane.as_ref()) { p.place(at.x, at.y, self.w, self.h); }
+            }
+            if let Some(g) = &self.glass { self.dim(g); }
+            if let Some(g) = &self.acrylic { g.fade(self.base.get() * a); }
+            // 像素没变，只报一个点，免得每帧把整张图再交一遍
+            let (b, size, from, dirty) = (self.blend(255), SIZE { cx: self.w, cy: self.h }, POINT::default(), RECT { left: 0, top: 0, right: 1, bottom: 1 });
+            let u = UPDATELAYEREDWINDOWINFO { cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32, pptDst: &at, psize: &size, hdcSrc: self.dc, pptSrc: &from, pblend: &b, dwFlags: ULW_ALPHA, prcDirty: &dirty, ..Default::default() };
+            let _ = UpdateLayeredWindowIndirect(self.hwnd, &u);
+        }
+    }
+    /// 窗口马上要销毁：把画面和玻璃移到一个鼠标穿透、不抢焦点的新窗口上，自己只剩空壳
+    pub fn ghost(&mut self) -> Option<Surface> {
+        if self.w <= 0 || self.h <= 0 || self.bmp.is_invalid() { return None; }
+        unsafe {
+            let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+            let hwnd = CreateWindowExW(ex, crate::GLASS_CLASS, w!("DeskGlaze"), WS_POPUP, 0, 0, 0, 0, None, None, Some(GetModuleHandleW(None).ok()?.into()), None).ok()?;
+            let on: i32 = 1;
+            for k in [DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_EXCLUDED_FROM_PEEK] { let _ = DwmSetWindowAttribute(hwnd, k, &on as *const _ as _, 4); }
+            if self.glass.as_ref().is_some_and(|g| g.pane.is_some()) { crate::lens::hide(hwnd, true); }
+            let g = Surface {
+                hwnd, dc: std::mem::take(&mut self.dc), bmp: std::mem::take(&mut self.bmp), x: self.x, y: self.y, w: self.w, h: self.h, scale: self.scale,
+                glass: self.glass.take(), acrylic: self.acrylic.take(), top: std::cell::Cell::new(true), deep: Default::default(), liquid: self.liquid.clone(),
+                #[cfg(feature = "shot")] last: Default::default(), #[cfg(feature = "shot")] kin: Default::default(),
+                shown: std::cell::Cell::new(true), fx: self.fx.clone(), base: self.base.clone(),
+            };
+            let _ = UpdateLayeredWindow(hwnd, None, Some(&g.pos()), Some(&SIZE { cx: g.w, cy: g.h }), Some(g.dc), Some(&POINT::default()), COLORREF(0), Some(&g.blend(255)), ULW_ALPHA);
+            #[cfg(feature = "shot")]
+            if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return Some(g); }
+            // 紧贴在原窗口下面出现，原窗口随后销毁，中间没有空档。设置窗口不置顶：放到最上面，免得被接过焦点的窗口盖住
+            let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            let _ = SetWindowPos(hwnd, Some(if self.top.get() { self.hwnd } else { HWND_TOPMOST }), 0, 0, 0, 0, f | SWP_SHOWWINDOW);
+            if let Some(u) = g.under() { let _ = SetWindowPos(u, Some(hwnd), 0, 0, 0, 0, f); }
+            Some(g)
+        }
     }
 
     pub fn draw(&self, g: &Gfx, f: impl FnOnce(&Gfx)) {
@@ -803,7 +1017,9 @@ impl Surface {
 
     pub fn draw_a(&self, g: &Gfx, alpha: u8, f: impl FnOnce(&Gfx)) { self.draw_in(g, alpha, None, f) }
     /// part 有值时只重画这一块，其余留着上一帧的；窗口软件绘制，耗时与面积成正比
-    pub fn draw_in(&self, g: &Gfx, alpha: u8, part: Option<R>, f: impl FnOnce(&Gfx)) {
+    pub fn draw_in(&self, g: &Gfx, alpha: u8, part: Option<R>, f: impl FnOnce(&Gfx)) { self.draw_then(g, alpha, part, f, |_, _, _| {}) }
+    /// f 画完、交给系统之前，由 then 再直接改一遍像素；f 返回的东西转交给 then，见 bits
+    pub fn draw_then<T>(&self, g: &Gfx, alpha: u8, part: Option<R>, f: impl FnOnce(&Gfx) -> T, then: impl FnOnce(T, &mut [u8], (i32, i32))) {
         if self.w <= 0 || self.h <= 0 { return; }
         unsafe {
             if g.rt.BindDC(self.dc, &RECT { left: 0, top: 0, right: self.w, bottom: self.h }).is_err() { return; }
@@ -816,26 +1032,41 @@ impl Surface {
             let part = part.map(|r| { let (x, y) = ((r.x * s).floor() / s, (r.y * s).floor() / s); R::new(x, y, ((r.x + r.w) * s).ceil() / s - x, ((r.y + r.h) * s).ceil() / s - y) });
             if part.is_some() { g.clip(part); }
             g.rt.Clear(Some(&rgba(0, 0.0)));
-            f(g);
+            let t = f(g);
             if part.is_some() { g.clip(None); }
             let _ = g.rt.EndDraw(None, None);
-            let _ = GdiFlush();
-            let b = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
-            let _ = UpdateLayeredWindow(self.hwnd, None, Some(&POINT { x: self.x, y: self.y }), Some(&SIZE { cx: self.w, cy: self.h }),
+            self.bits(|px, size| then(t, px, size));
+            let b = self.blend(alpha);
+            let _ = UpdateLayeredWindow(self.hwnd, None, Some(&self.pos()), Some(&SIZE { cx: self.w, cy: self.h }),
                 Some(self.dc), Some(&POINT::default()), COLORREF(0), Some(&b), ULW_ALPHA);
         }
         if !self.shown.get() { self.show(true); }
     }
 
-    /// 很小又每帧都变的图层：直接写像素（预乘 BGRA），不经过显卡再读回来，快几十倍
-    pub fn poke(&self, f: impl FnOnce(&mut [u8], i32, i32)) {
+    /// 直接读写像素（预乘 BGRA）和窗口的宽高；没有位图，或者换大小时新的没建成、手里还是旧的，返回假
+    fn bits(&self, f: impl FnOnce(&mut [u8], (i32, i32))) -> bool {
         let mut bm = BITMAP::default();
         unsafe {
-            if self.w <= 0 || self.h <= 0 || GetObjectW(self.bmp.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as _)) == 0 || bm.bmBits.is_null() { return; }
+            if self.w <= 0 || self.h <= 0 || GetObjectW(self.bmp.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as _)) == 0 || bm.bmBits.is_null() || (bm.bmWidth, bm.bmHeight) != (self.w, self.h) { return false; }
             let _ = GdiFlush();
-            let px = std::slice::from_raw_parts_mut(bm.bmBits as *mut u8, (self.w * self.h * 4) as usize);
-            px.fill(0);
-            f(px, self.w, self.h);
+            f(std::slice::from_raw_parts_mut(bm.bmBits as *mut u8, (self.w * self.h * 4) as usize), (self.w, self.h));
+        }
+        true
+    }
+    /// 只改一小块（物理像素），其余留着上一帧的，也只把这一块交给系统
+    pub fn patch(&self, r: RECT, f: impl FnOnce(&mut [u8], (i32, i32))) {
+        let r = RECT { left: r.left.max(0), top: r.top.max(0), right: r.right.min(self.w), bottom: r.bottom.min(self.h) };
+        if r.left >= r.right || r.top >= r.bottom || !self.bits(f) { return; }
+        let b = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+        let (size, from) = (SIZE { cx: self.w, cy: self.h }, POINT::default());
+        let u = UPDATELAYEREDWINDOWINFO { cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32, psize: &size, hdcSrc: self.dc, pptSrc: &from, pblend: &b, dwFlags: ULW_ALPHA, prcDirty: &r, ..Default::default() };
+        unsafe { let _ = UpdateLayeredWindowIndirect(self.hwnd, &u); }
+    }
+
+    /// 很小又每帧都变的图层：直接写像素（预乘 BGRA），不经过显卡再读回来，快几十倍
+    pub fn poke(&self, f: impl FnOnce(&mut [u8], i32, i32)) {
+        if !self.bits(|px, (w, h)| { px.fill(0); f(px, w, h); }) { return; }
+        unsafe {
             let b = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
             let _ = UpdateLayeredWindow(self.hwnd, None, Some(&POINT { x: self.x, y: self.y }), Some(&SIZE { cx: self.w, cy: self.h }), Some(self.dc), Some(&POINT::default()), COLORREF(0), Some(&b), ULW_ALPHA);
         }
@@ -849,7 +1080,7 @@ impl Surface {
         if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return; }
         unsafe {
             let cmd = if on { SW_SHOWNOACTIVATE } else { SW_HIDE };
-            if let Some(gl) = &self.glass { let _ = ShowWindow(gl.hwnd, cmd); }
+            if let Some(g) = self.under() { let _ = ShowWindow(g, cmd); }
             let _ = ShowWindow(self.hwnd, cmd);
             if on { self.raise(); }
         }
@@ -884,12 +1115,14 @@ impl Surface {
 
     /// 自检用：本窗口所在区域的屏幕像素，只在内存里比较
     #[cfg(feature = "shot")]
-    pub fn peek(&self) -> Vec<u8> {
+    pub fn peek(&self) -> Vec<u8> { Self::peek_at((self.x, self.y, self.w, self.h)) }
+    #[cfg(feature = "shot")]
+    pub fn peek_at((x, y, w, h): (i32, i32, i32, i32)) -> Vec<u8> {
         unsafe {
             let (sd, md) = (GetDC(None), CreateCompatibleDC(None));
-            let b = CreateCompatibleBitmap(sd, self.w, self.h);
+            let b = CreateCompatibleBitmap(sd, w, h);
             let old = SelectObject(md, b.into());
-            let _ = BitBlt(md, 0, 0, self.w, self.h, Some(sd), self.x, self.y, SRCCOPY | CAPTUREBLT);
+            let _ = BitBlt(md, 0, 0, w, h, Some(sd), x, y, SRCCOPY | CAPTUREBLT);
             SelectObject(md, old);
             let v = dib_bits(b).map(|x| x.2.to_vec()).unwrap_or_default();
             let _ = DeleteObject(b.into());
@@ -927,7 +1160,7 @@ impl Surface {
 impl Drop for Surface {
     fn drop(&mut self) {
         unsafe {
-            for h in self.glass.iter().map(|g| g.hwnd).chain([self.hwnd]) { crate::lens::hide(h, false); }
+            for h in self.under().into_iter().chain([self.hwnd]) { crate::lens::hide(h, false); }
             let _ = DestroyWindow(self.hwnd);
             if let Some(g) = &self.glass { let _ = DestroyWindow(g.hwnd); }
             let _ = DeleteDC(self.dc);
@@ -955,9 +1188,23 @@ pub unsafe fn dib_any(hb: HBITMAP, max: i32) -> Option<(i32, i32, Vec<u8>)> {
     (n > 0).then_some((w, h, v))
 }
 
-/// Shell 图标位图（已预乘）转为正方形像素
+/// 预乘 alpha（BGRA）
+fn premultiply(v: &mut [u8]) {
+    for p in v.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        for c in &mut p[..3] { *c = (*c as u32 * a / 255) as u8; }
+    }
+}
+fn premultiply_if_straight(v: &mut [u8]) {
+    if v.chunks_exact(4).any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]) {
+        premultiply(v);
+    }
+}
+
+/// Shell 图标位图（部分来源为非预乘 BGRA，按需预乘）转为正方形像素
 pub fn hbitmap_pixels(hb: HBITMAP) -> Option<(u32, Vec<u8>)> {
-    let (w, h, v) = unsafe { dib_bits(hb) }?;
+    let (w, h, mut v) = unsafe { dib_bits(hb) }?;
+    premultiply_if_straight(&mut v);
     Some(square(w, h, v))
 }
 
@@ -989,10 +1236,7 @@ pub fn hicon_pixels(hi: HICON) -> Option<(u32, Vec<u8>)> {
                     if on { p[3] = 255 } else { p.fill(0) }
                 }
             } else {
-                for p in v.chunks_exact_mut(4) {
-                    let a = p[3] as u32;
-                    for c in &mut p[..3] { *c = (*c as u32 * a / 255) as u8; }
-                }
+                premultiply(&mut v);
             }
             Some(square(w, h, v))
         })();
@@ -1002,12 +1246,99 @@ pub fn hicon_pixels(hi: HICON) -> Option<(u32, Vec<u8>)> {
     }
 }
 
+/// 把边长 size 的方图缩放成边长 n，叠到 (x, y)；两边都是预乘的 BGRA，(w, h) 是 px 的宽高。
+/// 给动画用：不必每帧新建位图、再画一遍它下面的东西
+pub fn lay(px: &mut [u8], (w, h): (i32, i32), (x, y, n): (i32, i32, i32), size: u32, src: &[u8]) {
+    let (n0, k) = (size as usize, size as f32 / n.max(1) as f32);
+    if n <= 0 || n0 == 0 || src.len() < n0 * n0 * 4 { return; }
+    // 每个目标像素从第几个源像素取起、各占多少：放大时按远近混合相邻两个，缩小时盖到的都算上
+    let wide = k.max(1.0);
+    let taps: Vec<(usize, Vec<f32>)> = (0..n).map(|i| {
+        let c = (i as f32 + 0.5) * k - 0.5;
+        let (a, b) = ((c - wide).ceil().max(0.0) as usize, ((c + wide).floor() as usize).min(n0 - 1));
+        let v: Vec<f32> = (a..=b).map(|j| (1.0 - (j as f32 - c).abs() / wide).max(0.0)).collect();
+        let sum = v.iter().sum::<f32>().max(1e-6);
+        (a, v.iter().map(|t| t / sum).collect())
+    }).collect();
+    // 先横着缩放每一行，再竖着合成
+    let rows: Vec<[f32; 4]> = (0..n0).flat_map(|j| taps.iter().map(move |(a, v)| std::array::from_fn(|c| v.iter().enumerate().map(|(i, t)| src[(j * n0 + a + i) * 4 + c] as f32 * t).sum()))).collect();
+    for (j, (a, v)) in taps.iter().enumerate().filter(|(j, _)| (0..h).contains(&(y + *j as i32))) {
+        for i in (0..n).filter(|i| (0..w).contains(&(x + i))) {
+            let c: [f32; 4] = std::array::from_fn(|c| v.iter().enumerate().map(|(k, t)| rows[(a + k) * n as usize + i as usize][c] * t).sum());
+            let p = &mut px[(((y + j as i32) * w + x + i) * 4) as usize..][..4];
+            for (p, q) in p.iter_mut().zip(c) { *p = (q + *p as f32 * (1.0 - c[3] / 255.0) + 0.5).min(255.0) as u8; }
+        }
+    }
+}
+
 #[allow(dead_code)]
 pub fn h(s: &str) -> HSTRING { HSTRING::from(s) }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn laying() {
+        // 大小一样就是原样；透明的地方不动，半透明的和底下混合
+        let src = [[0u8, 0, 0, 0], [10, 20, 30, 255], [64, 0, 0, 128], [0, 0, 200, 255]].concat();
+        let back = [100u8, 100, 100, 255];
+        let mut px = back.repeat(4 * 3);
+        lay(&mut px, (4, 3), (1, 0, 2), 2, &src);
+        let at = |px: &[u8], x: usize, y: usize| <[u8; 4]>::try_from(&px[(y * 4 + x) * 4..][..4]).unwrap();
+        assert_eq!((at(&px, 1, 0), at(&px, 2, 0), at(&px, 2, 1)), (back, [10, 20, 30, 255], [0, 0, 200, 255]));
+        assert_eq!(at(&px, 1, 1), [114, 50, 50, 255]);
+        assert_eq!((at(&px, 0, 0), at(&px, 3, 1), at(&px, 1, 2)), (back, back, back));
+        // 纯色怎么缩放都还是纯色，边上不发虚，也不写到外面
+        for (size, n) in [(16, 21), (32, 20), (48, 13), (7, 64), (1, 5)] {
+            let mut px = vec![0u8; 80 * 80 * 4];
+            lay(&mut px, (80, 80), (3, 5, n), size, &[9, 90, 200, 255].repeat((size * size) as usize));
+            for (i, p) in px.chunks_exact(4).enumerate() {
+                let (x, y) = (i as i32 % 80, i as i32 / 80);
+                assert_eq!(p, if (3..3 + n).contains(&x) && (5..5 + n).contains(&y) { [9, 90, 200, 255] } else { [0; 4] }, "{size}→{n} ({x},{y})");
+            }
+        }
+        // 伸出窗口的部分不画
+        lay(&mut px, (4, 3), (-3, -3, 5), 2, &src);
+        lay(&mut px, (4, 3), (3, 2, 9), 2, &src);
+        lay(&mut px, (4, 3), (9, 9, 4), 2, &src);
+        lay(&mut px, (4, 3), (0, 0, 0), 2, &src);
+    }
+
+    /// 换大小时新位图没建成，手里还是旧的：照新的大小读写就越界了
+    #[test]
+    fn stale_bitmap() {
+        let mut s = Surface::bare(w!("STATIC"), false, 1.0).unwrap();
+        let got = |s: &Surface| { let mut n = None; assert_eq!(s.bits(|px, size| n = Some((px.len(), size))), n.is_some()); n };
+        assert_eq!(got(&s), None);
+        s.place(0, 0, 8, 4);
+        assert_eq!(got(&s), Some((8 * 4 * 4, (8, 4))));
+        for wrong in [(16, 4), (8, 40), (4, 4)] {
+            (s.w, s.h) = wrong;
+            assert_eq!(got(&s), None, "{wrong:?}");
+        }
+        s.place(0, 0, 16, 40);
+        assert_eq!(got(&s), Some((16 * 40 * 4, (16, 40))));
+    }
+
+    /// 要有桌面、开着透明效果，只手动运行：cargo test live_glass -- --ignored
+    #[test]
+    #[ignore]
+    fn live_glass() {
+        unsafe {
+            unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
+            let hi: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: hi, lpszClassName: crate::GLASS_CLASS, ..Default::default() });
+            let mut g = Gfx::new().unwrap();
+            g.enable_glass(true);
+            assert!(g.has_glass());
+            // Windows 11 用合成器的玻璃，Windows 10 用亚克力，字体也跟着系统走
+            println!("合成器={} 亚克力={} 正文={} 图标={}", g.can_lens(), g.acrylic, g.fams.0.to_string().unwrap(), g.fams.1.to_string().unwrap());
+            assert_ne!(g.can_lens(), g.acrylic);
+            assert_eq!(g.can_lens(), !g.old_icons);
+            assert!(Acrylic::new().is_ok());
+        }
+    }
 
     #[test]
     fn text_rendering_params_and_width() {
@@ -1030,5 +1361,20 @@ mod tests {
         assert!(g.fg2().a >= 0.64 - 1e-6);
         g.dark = true;
         assert!(g.panel().1 >= 0.24 - 1e-6);
+    }
+
+    #[test]
+    fn premultiply_alpha() {
+        // 非预乘像素（B=255 > A=64）：应被预乘
+        let mut straight = [255, 128, 64, 64, 10, 20, 30, 255, 0, 0, 0, 0];
+        premultiply_if_straight(&mut straight);
+        assert!(straight.chunks_exact(4).all(|p| p[..3].iter().all(|c| *c <= p[3])));
+        assert_eq!(&straight[..4], &[64, 32, 16, 64]);
+        assert_eq!(&straight[4..], &[10, 20, 30, 255, 0, 0, 0, 0]);
+        // 已预乘像素：不应二次预乘
+        let mut pm = [64, 32, 16, 128, 255, 255, 255, 255];
+        let orig = pm;
+        premultiply_if_straight(&mut pm);
+        assert_eq!(pm, orig);
     }
 }

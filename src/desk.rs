@@ -14,6 +14,15 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 type Pos = (i32, i32);
 type Icons = HashMap<String, Pos>;
 
+/// 自动隐藏只是临时改变工作区。重启三秒整理会把期间的手动移动误当作 Explorer 重排。
+pub enum Change { Layout, AutoHide }
+
+impl Change {
+    pub fn needs_snapshot(self, previous: &[[i32; 4]], next: &[[i32; 4]]) -> bool {
+        matches!(self, Self::Layout) && !previous.is_empty() && previous != next
+    }
+}
+
 /// 占位前、占位后的位置，以及记录时的屏幕布局：布局变了，旧位置就没有意义
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Memo { screens: String, before: Icons, after: Icons, /** Explorer 已经排完，after 有效 */ done: bool }
@@ -69,7 +78,7 @@ fn lost(before: &Icons, now: &Icons, all: &[(RECT, RECT)], cell: Pos) -> Icons {
 
 fn screens() -> Vec<(RECT, RECT)> { crate::view::displays().iter().map(|i| (i.rect, crate::view::work_of(i.mon).unwrap_or(i.rect))).collect() }
 fn layout() -> String {
-    let mut v: Vec<String> = crate::view::displays().iter().map(|i| format!("{},{},{},{},{}", i.rect.left, i.rect.top, i.rect.right, i.rect.bottom, i.scale)).collect();
+    let mut v: Vec<String> = crate::view::displays().iter().map(|i| format!("{},{},{},{},{}", i.rect.left, i.rect.top, i.rect.right, i.rect.bottom, i.dpi)).collect();
     v.sort();
     v.join(";")
 }
@@ -181,6 +190,30 @@ mod tests {
     use super::*;
     fn icons(v: &[(&str, Pos)]) -> Icons { v.iter().map(|(k, p)| (k.to_string(), *p)).collect() }
     fn r(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r, bottom: b } }
+
+    #[test]
+    fn auto_hide_does_not_restart_desktop_snapshot() {
+        let shown = [[0, 45, 108, 0], [0; 4]];
+        let hidden = [[0, 0, 108, 0], [0; 4]];
+        assert!(!Change::AutoHide.needs_snapshot(&shown, &hidden));
+        assert!(!Change::AutoHide.needs_snapshot(&hidden, &shown));
+        assert!(Change::Layout.needs_snapshot(&shown, &hidden));
+        assert!(!Change::Layout.needs_snapshot(&shown, &shown));
+        assert!(!Change::Layout.needs_snapshot(&[], &shown));
+    }
+
+    #[test]
+    fn manual_icon_moves_survive_auto_hide() {
+        let before = icons(&[("a", (10, 5)), ("b", (-600, 20)), ("c", (140, 5))]);
+        let after = icons(&[("a", (10, 50)), ("b", (-600, 20)), ("c", (140, 50))]);
+        let mut m = Memo { before, after, done: true, ..Default::default() };
+        // 单屏顶栏收起后，主人挪动主屏和副屏的图标，c 仍在 Explorer 挪到的位置。
+        let now = icons(&[("a", (330, 400)), ("b", (-300, 150)), ("c", (140, 50))]);
+        if Change::AutoHide.needs_snapshot(&[[0, 45, 0, 0], [0; 4]], &[[0; 4]; 2]) {
+            m.after = now.clone();
+        }
+        assert_eq!(m.undo(&now), icons(&[("c", (140, 5))]));
+    }
 
     #[test]
     fn puts_back_only_what_explorer_moved() {
