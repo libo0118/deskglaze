@@ -6,7 +6,7 @@ const MODES = [
   { id: 'recent', label: '最近文件' },
   { id: 'clip', label: '剪贴板' },
 ];
-const NOISE_RE = /(\\User Data\\|\\IndexedDB\\|\\Cache\\|\\Code Cache\\|\\AppData\\Local\\Temp\\|\\\.git\\|\.(tmp|ldb|wal|shm|log)$)/i;
+const NOISE_RE = /(\\User Data\\|\\IndexedDB\\|\\EBWebView\\|\\db_storage\\|Cache\\|\\AppData\\Local\\Temp\\|\\\.git\\|\.(tmp|ldb|wal|shm|log|db|db-wal|db-shm|material|journal)$)/i;
 
 let mode = desk.settings.mode || 'find';
 let query = '';
