@@ -61,16 +61,16 @@ function fileIcon(p, isFolder) {
 }
 
 function parseJsonArray(out) {
-  const s = String(out || '').trim();
-  if (!s) return [];
-  const start = s.indexOf('[');
-  if (start < 0) return [];
-  try {
-    const arr = JSON.parse(s.slice(start));
-    return Array.isArray(arr) ? arr : [];
-  } catch {
-    return [];
+  for (const line of String(out || '').split(/\r?\n/)) {
+    const t = line.trim();
+    if (t.startsWith('[') && t.endsWith(']')) {
+      try {
+        const arr = JSON.parse(t);
+        if (Array.isArray(arr)) return arr;
+      } catch {}
+    }
   }
+  return [];
 }
 
 async function runWs(args, timeout = 5) {
@@ -113,6 +113,7 @@ function renderPanel() {
       drop: true,
     },
     { tag: 'button', text: '刷新', icon: 'E72C', act: 'refresh' },
+    { tag: 'button', text: 'Win顺主窗', icon: 'E8A7', open: 'D:\\software\\WinShun\\WinShun.exe' },
   ];
 
   if (status) {
