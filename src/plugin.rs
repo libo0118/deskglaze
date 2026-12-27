@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 /// 输出上限；也是管道缓冲大小，写得更多的插件会被当作超时
 const OUT: usize = 64 * 1024;
 pub const MENU: usize = 30;
-/// 提供给插件的能力版本（环境变量 DESKGLAZE_API）：2 起有 notify、wake 和 {left:…}，3 起有灵动岛，4 起有 JS 插件和菜单里的 act，5 起画布能画图片、灵动岛能放画布（draw、w、bare），有 desk.layer 和 space 事件，6 起能换应用图标（icons、icon_app、icon_sys），7 起有 ipc 权限（通用 WM_COPYDATA 与本地命名管道）、实时输入/居中面板/副动作/下拉菜单、顶栏输入框胶囊与双击修饰键热键
+/// 提供给插件的能力版本（环境变量 DESKGLAZE_API）：2 起有 notify、wake 和 {left:…}，3 起有灵动岛，4 起有 JS 插件和菜单里的 act，5 起画布能画图片、灵动岛能放画布（draw、w、bare），有 desk.layer 和 space 事件，6 起能换应用图标（icons、icon_app、icon_sys），7 起有 ipc 权限（通用 WM_COPYDATA 与本地命名管道）、实时输入/居中面板/副动作/下拉菜单、顶栏输入框胶囊与双击修饰键热键、选行预览（sel_act、preview_act、esc_act）、只写管道、desk.hints 下拉建议、图层插件之间的 desk.peers 和 desk.send
 const API: &str = "7";
 /// 插件要的能力版本比这个程序的高
 pub fn above(api: u32) -> bool { API.parse::<u32>().is_ok_and(|n| api > n) }
@@ -398,6 +398,8 @@ pub struct Plugin {
     pub err: String,
     /// 看哪块网卡的网速，空是正在上网的那块；没用到 {down} {up} 的插件是 None
     pub nic: Option<String>,
+    /// 文本设置项的动态下拉建议（不持久化）
+    pub field_opts: std::collections::HashMap<String, Vec<(String, String)>>,
 }
 
 impl Plugin {
@@ -560,7 +562,7 @@ impl Plugin {
     /// JS 插件改设置时不重新载入：清单重新读，正在显示的东西接着用
     fn keep(&mut self, o: &mut Plugin) {
         macro_rules! same { ($($k:ident)*) => { $(std::mem::swap(&mut self.$k, &mut o.$k);)* } }
-        same!(on bar bar_icon_from_manifest sub menu ctl ui ui_rev raw raw_ui until isle raw_isle isle_until popped space said say_icon err fails next);
+        same!(on bar bar_icon_from_manifest sub menu ctl ui ui_rev raw raw_ui until isle raw_isle isle_until popped space said say_icon err fails next field_opts);
         if self.bar_icon_from_manifest { self.bar.icon = self.icon; }
     }
     fn may(&self, p: &str) -> bool { self.perms.iter().any(|x| x == p) }
@@ -729,6 +731,7 @@ impl Plugin {
         self.bar_icon_from_manifest = false;
         self.sub.clear();
         self.menu.clear();
+        self.field_opts.clear();
         self.err = self.slot_err();
         self.fails = 0;
         self.warm = false;
@@ -1103,7 +1106,7 @@ pub fn user_dir() -> PathBuf { crate::config::dir().join("plugins") }
 pub fn data_dir(id: &str) -> PathBuf { crate::config::dir().join("plugins-data").join(id) }
 
 #[derive(Default)]
-pub struct Host { pub list: Vec<Plugin>, pub live: crate::live::Link, /** 插件要打开的东西 */ pub opens: Vec<(String, String)>, /** 脚本回写的设置：(插件, 键, 规范值) */ pub sets_out: Vec<(String, String, String)>, pub seek: crate::seek::Seek, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String>, /** 图层要改的 */ pub puts: Vec<(String, crate::layer::Put)>, /** 刚重新载入的 */ pub born: Vec<String> }
+pub struct Host { pub list: Vec<Plugin>, pub live: crate::live::Link, /** 插件要打开的东西 */ pub opens: Vec<(String, String)>, /** 脚本回写的设置：(插件, 键, 规范值) */ pub sets_out: Vec<(String, String, String)>, /** 仅影响设置页的下拉建议变化 */ pub hints_dirty: bool, pub seek: crate::seek::Seek, s: Sampler, sets: Vec<(String, String, String)>, /** 等着弹的提醒，每个插件只留最新一条 */ says: Vec<crate::notify::Note>, /** 等着在灵动岛上弹出的插件 */ pub pops: Vec<String>, /** 图层要改的 */ pub puts: Vec<(String, crate::layer::Put)>, /** 刚重新载入的 */ pub born: Vec<String> }
 
 impl Host {
     /// 启用着的官方灵动岛
@@ -1149,6 +1152,7 @@ impl Host {
                     self.sets_out.retain(|(id, k, v)| id != &n.id || n.check_set(k, v).is_some());
                 }
                 n.keep(p);
+                n.field_opts.retain(|k, _| n.fields.iter().any(|f| f.key == *k && f.ctl == Ctl::Text));
                 let v = n.vals(sets);
                 self.live.event(&n.id, "set", &crate::live::object(v.iter().map(|(a, b)| (a.as_str(), b.as_str()))));
                 *p = n;
@@ -1460,7 +1464,7 @@ impl Host {
         for m in self.live.take() {
             let Some((at, p)) = self.list.iter_mut().enumerate().find(|(_, p)| p.id == m.id && p.on && !p.js.is_empty()) else { continue };
             // 搜索结果只影响应用面板，不用重画别处
-            changed |= !matches!(m.what, What::Found(..) | What::Layer(..) | What::Set(..));
+            changed |= !matches!(m.what, What::Found(..) | What::Layer(..) | What::Set(..) | What::Hints(..));
             match m.what {
                 What::Found(n, l) => if p.search { self.seek.put(n, at, p, l.into_iter().filter(|f| crate::live::may_open(&p.perms, &f.open)).collect()); },
                 What::Out(o) => { p.err.clear(); if p.put(*o, isle) { self.pops.push(p.id.clone()); } }
@@ -1468,6 +1472,19 @@ impl Host {
                 What::Note(t, s, i) => if let Some(n) = p.note(t, s, i) { self.says.retain(|n| n.aumid != p.id); self.says.push(n); },
                 What::Open(t, a) => if p.may_open(&t) && self.opens.len() < 4 { self.opens.push((t, a)); },
                 What::Set(_, k, v) => p.queue_set(&mut self.sets_out, k, &v),
+                What::Hints(_, k, items) => {
+                    if p.fields.iter().any(|f| f.key == k && f.ctl == Ctl::Text) {
+                        let same = if items.is_empty() {
+                            !p.field_opts.contains_key(&k)
+                        } else {
+                            p.field_opts.get(&k) == Some(&items)
+                        };
+                        if !same {
+                            if items.is_empty() { p.field_opts.remove(&k); } else { p.field_opts.insert(k, items); }
+                            self.hints_dirty = true;
+                        }
+                    }
+                }
                 What::Log(l, t) => crate::plog::add(&p.id, if matches!(l.as_str(), "warn" | "error") { &l } else { "info" }, &t),
                 What::Err(e) => {
                     crate::config::log(&format!("插件 {}: {e}", p.id));
@@ -2043,5 +2060,22 @@ mod tests {
         let zh = Plugin::parse_in("zh", "a", PathBuf::new(), s2.into(), &[]);
         let en = Plugin::parse_in("en", "a", PathBuf::new(), s2.into(), &[]);
         assert_eq!((zh.fields[0].def.as_str(), en.fields[0].def.as_str()), ("soft", "soft"));
+    }
+
+    #[test]
+    fn field_opts_keep_and_prune() {
+        let s = "js=main.js\nset=cmd | 命令 | text\nset=sw | 开关 | switch 0\n";
+        let mut p = Plugin::parse_in("zh", "a", PathBuf::new(), s.into(), &[]);
+        p.field_opts.insert("cmd".into(), vec![("Auto".into(), String::new())]);
+        let mut n = Plugin::parse_in("zh", "a", PathBuf::new(), s.into(), &[]);
+        n.keep(&mut p);
+        assert_eq!(n.field_opts.get("cmd").map(Vec::len), Some(1));
+        let mut narrowed = Plugin::parse_in("zh", "a", PathBuf::new(), "js=main.js\nset=sw | 开关 | switch 0\n".into(), &[]);
+        narrowed.keep(&mut n);
+        narrowed.field_opts.retain(|k, _| narrowed.fields.iter().any(|f| f.key == *k && f.ctl == Ctl::Text));
+        assert!(narrowed.field_opts.is_empty());
+        n.field_opts.insert("cmd".into(), vec![("Auto".into(), String::new())]);
+        n.reset();
+        assert!(n.field_opts.is_empty());
     }
 }

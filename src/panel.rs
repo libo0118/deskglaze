@@ -22,6 +22,7 @@ pub struct El {
     /** 输入框实时触发 input 事件且回车不清空 */ pub live: bool,
     /** Select 以紧凑下拉按钮形式显示，并可与相邻按钮/下拉并排 */ pub drop: bool,
     /** 行内次要动作（右侧小按钮或 Shift+Enter）与 Ctrl+C 复制内容 */ pub aux_icon: u32, pub aux_act: String, pub aux_open: String, pub aux_args: String, pub copy: String,
+    /** 行级预览动作（显式选行后按 Space 触发）与输入框选行变更、Esc 拦截回调（存在 sel_act 即启用默认不选行模式） */ pub preview_act: String, pub sel_act: String, pub esc_act: String,
 }
 
 /// 等插件更新面板最多多久（毫秒）
@@ -29,7 +30,21 @@ const PANEL_WAIT: u32 = 3000;
 
 /// 实时面板中可被键盘上下键选中的行
 #[derive(Clone, Debug)]
-pub struct PanelNav { pub act: Act, pub aux: Option<Act>, pub copy: String, pub y_top: f32, pub y_bot: f32 }
+pub struct PanelNav { pub act: Act, pub aux: Option<Act>, pub preview: Option<Act>, pub copy: String, pub y_top: f32, pub y_bot: f32 }
+
+/// 实时面板上下键导航：opt_sel 为真时以 0（未选行）为首尾缓冲，便于在打字与选行间往返
+pub(crate) fn step_nav(sel: usize, n: usize, down: bool, opt_sel: bool) -> usize {
+    if n == 0 { return 0; }
+    // 插件可能刚换了更短的列表
+    let sel = sel.min(n);
+    if opt_sel {
+        if down { if sel >= n { 0 } else { sel + 1 } }
+        else if sel == 0 { n } else { sel - 1 }
+    } else {
+        let cur = sel.max(1);
+        if down { cur % n + 1 } else if cur <= 1 { n } else { cur - 1 }
+    }
+}
 
 fn clean(s: &str, n: usize) -> String { s.trim().chars().filter(|c| !c.is_control()).take(n).collect() }
 /// 图片只能写文件名：先找插件的数据目录，再找插件文件夹
@@ -54,7 +69,7 @@ pub fn tag(k: &str) -> Option<Tag> {
 pub fn isle(s: &str) -> Option<El> { read(Tag::Isle, s) }
 /// 只有文字、没有选项的元素
 pub fn blank(tag: Tag, r: &str) -> El {
-    El { tag, text: clean(r, 300), right: String::new(), sub: String::new(), value: String::new(), icon: 0, wx: None, color: None, open: String::new(), args: String::new(), act: String::new(), on: None, dim: false, bold: false, fit: false, size: 0.0, cols: 0, data: vec![], labels: vec![], level: Default::default(), lo: 0.0, hi: 100.0, step: 1.0, w: 0.0, draw: vec![], bare: false, live: false, drop: false, aux_icon: 0, aux_act: String::new(), aux_open: String::new(), aux_args: String::new(), copy: String::new() }
+    El { tag, text: clean(r, 300), right: String::new(), sub: String::new(), value: String::new(), icon: 0, wx: None, color: None, open: String::new(), args: String::new(), act: String::new(), on: None, dim: false, bold: false, fit: false, size: 0.0, cols: 0, data: vec![], labels: vec![], level: Default::default(), lo: 0.0, hi: 100.0, step: 1.0, w: 0.0, draw: vec![], bare: false, live: false, drop: false, aux_icon: 0, aux_act: String::new(), aux_open: String::new(), aux_args: String::new(), copy: String::new(), preview_act: String::new(), sel_act: String::new(), esc_act: String::new() }
 }
 fn read(tag: Tag, r: &str) -> Option<El> {
     let mut e = blank(tag, r);
@@ -104,6 +119,9 @@ pub fn opt(e: &mut El, k: &str, v: &str) -> bool {
             "aux_open" if e.tag == Tag::Row => e.aux_open = v.into(),
             "aux_args" if e.tag == Tag::Row => e.aux_args = v.into(),
             "copy" if e.tag == Tag::Row => e.copy = v.chars().take(10_000).collect(),
+            "preview_act" if e.tag == Tag::Row => e.preview_act = clean(v, 100),
+            "sel_act" if e.tag == Tag::Input => e.sel_act = clean(v, 100),
+            "esc_act" if e.tag == Tag::Input => e.esc_act = clean(v, 100),
             _ => return false,
         }
         true
@@ -290,6 +308,16 @@ impl App {
         let id = self.panel_id()?;
         self.plugins.list.iter().find(|p| p.id == id)?.els().iter().find(|e| e.tag == Tag::Input).filter(|e| e.live).map(|e| e.act.clone())
     }
+    /// 显式选行与预览模式的选行变更动作名（仅看首个 live Input）
+    pub fn panel_sel_act(&self) -> Option<String> {
+        let id = self.panel_id()?;
+        self.plugins.list.iter().find(|p| p.id == id)?.els().iter().find(|e| e.tag == Tag::Input).filter(|e| e.live && !e.sel_act.is_empty()).map(|e| e.sel_act.clone())
+    }
+    /// 输入框自定义 Esc 动作名（仅看首个 live Input，存在时优先于清空输入与关闭面板）
+    pub fn panel_esc_act(&self) -> Option<String> {
+        let id = self.panel_id()?;
+        self.plugins.list.iter().find(|p| p.id == id)?.els().iter().find(|e| e.tag == Tag::Input).filter(|e| e.live && !e.esc_act.is_empty()).map(|e| e.esc_act.clone())
+    }
     /// 排队防抖发送实时输入事件
     pub fn panel_input_queue(&mut self) {
         let (Some(id), Some(act), Some(p)) = (self.panel_id(), self.panel_input_live(), self.pop.as_ref()) else { return };
@@ -330,6 +358,7 @@ impl App {
         (self.panel_in, self.panel_wait) = (None, None);
         self.panel_sent.clear();
         self.panel_nav.borrow_mut().clear();
+        crate::popup::clear_space_ate();
     }
     pub fn panel_act(&mut self, act: &str) {
         let Some(id) = self.panel_id() else { return };
@@ -404,6 +433,7 @@ impl App {
         // 滚出去的部分点不到
         let inside = |hits: &mut Vec<(R, Act)>, r: R, a: Act| { let (a0, a1) = (r.y.max(view.y), (r.y + r.h).min(view.y + view.h)); if a1 > a0 { hits.push((R { y: a0, h: a1 - a0, ..r }, a)); } };
         let live_panel = v.iter().find(|e| e.tag == Tag::Input).is_some_and(|e| e.live);
+        let opt_sel = v.iter().find(|e| e.tag == Tag::Input).is_some_and(|e| e.live && !e.sel_act.is_empty());
         let pending = self.panel_stale();
         let mut nav = self.panel_nav.borrow_mut();
         nav.clear();
@@ -414,12 +444,13 @@ impl App {
             let row_nav = if live_panel && e.tag == Tag::Row {
                 e.click().map(|act| {
                     let idx = nav.len();
-                    nav.push(PanelNav { act, aux: e.aux(), copy: e.copy.clone(), y_top: base_r.y, y_bot: base_r.y + base_r.h });
+                    let preview = (!e.preview_act.is_empty()).then(|| Act::Ui(e.preview_act.clone()));
+                    nav.push(PanelNav { act, aux: e.aux(), preview, copy: e.copy.clone(), y_top: base_r.y, y_bot: base_r.y + base_r.h });
                     idx
                 })
             } else { None };
             if !seen(r) { continue; }
-            let kb = row_nav.is_some_and(|idx| p.sel == idx + 1 || !pending && p.sel == 0 && idx == 0);
+            let kb = row_nav.is_some_and(|idx| p.sel == idx + 1 || !opt_sel && !pending && p.sel == 0 && idx == 0);
             let ink = e.color.map(|c| rgba(c, 1.0)).unwrap_or(if e.dim { fg2 } else { fg });
             let tone = e.color.map(|c| rgba(c, 1.0)).unwrap_or(g.accent);
             let icon = |q: R, size: f32, c: C| match e.wx { Some((code, day)) => crate::weather::icon(g, q, &crate::weather::Now { temp: 0, code, day }, if g.lit() { rgba(0xF2F4F8, 1.0) } else { rgba(0x8E98A8, 1.0) }), None if e.icon != 0 => g.glyph(e.icon, q, size, c), _ => {} };
@@ -729,6 +760,20 @@ mod tests {
         assert_eq!((e.draw.len(), e.w, e.size), (2, 100.0, 80.0));
         // 新选项写在旧元素上还是原样显示
         assert_eq!(el("row a | min=3").unwrap().text, "a | min=3");
+        let e = el("input s | live=1 sel_act=sel esc_act=esc").unwrap();
+        assert_eq!((e.live, e.sel_act.as_str(), e.esc_act.as_str()), (true, "sel", "esc"));
+        let r = el("row x | act=o preview_act=pv").unwrap();
+        assert_eq!(r.preview_act, "pv");
+        assert!(el("row x | sel_act=s esc_act=e").unwrap().sel_act.is_empty());
+        assert!(el("row x | sel_act=s esc_act=e").unwrap().esc_act.is_empty());
+        assert!(el("input x | preview_act=p").unwrap().preview_act.is_empty());
+        // 显式选行模式下首尾经 0（未选行）循环；默认模式保持旧循环
+        assert_eq!([0, 1, 2, 3].map(|s| step_nav(s, 3, true, true)), [1, 2, 3, 0]);
+        assert_eq!([0, 1, 2, 3].map(|s| step_nav(s, 3, false, true)), [3, 0, 1, 2]);
+        // 列表变短：不会指到不存在的行
+        assert_eq!([step_nav(5, 2, false, true), step_nav(5, 2, true, true), step_nav(5, 2, false, false), step_nav(5, 2, true, false)], [1, 0, 1, 1]);
+        assert_eq!([0, 1, 2, 3].map(|s| step_nav(s, 3, true, false)), [2, 2, 3, 1]);
+        assert_eq!([0, 1, 2, 3].map(|s| step_nav(s, 3, false, false)), [3, 3, 1, 2]);
     }
     #[test]
     fn columns() {

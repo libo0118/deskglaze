@@ -44,6 +44,8 @@ impl Glide {
         if g.live && (now - g.at).as_secs_f32() * speed() >= SLIDE { g.live = false; }
         here(g)
     }
+    /// 忘掉名字以 key 开头的，下次直接就位
+    pub fn forget(&self, key: &str) { self.v.borrow_mut().retain(|k, _| !k.starts_with(key)); }
     /// 直接放到 x，之后从这里出发
     fn put(&self, key: &str, x: f32) { self.v.borrow_mut().insert(key.into(), Go { from: x, to: x, at: Instant::now(), live: false }); }
     /// 同 at，并记下它占的地方
@@ -183,6 +185,13 @@ mod tests {
         assert!(at(0.0, 120) < mid);
         assert_eq!(at(0.0, 900), 0.0);
         assert!(!g.moving());
+    }
+    #[test]
+    fn forgets() {
+        let g = Glide::default();
+        for k in ["#3左", "#3宽", "#tab3"] { g.at(k, 5.0); }
+        g.forget("#3");
+        assert_eq!((g.at("#3左", 0.0), g.at("#3宽", 1.0), g.at("#tab3", 0.0)), (0.0, 1.0, 5.0));
     }
     #[test]
     fn carries_and_settles() {

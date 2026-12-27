@@ -35,8 +35,12 @@ export function gate(c, vectors) {
   if (Object.values(c.app).some(h => Object.values(c.store).includes(h))) e.push('主程序和商店要用不同的密钥');
   return e;
 }
-/** 说明里的前几行，与程序里 update.rs 的 parse 一致 */
-export const notes = s => String(s ?? '').split(/\r?\n/).filter(l => !l.trimStart().startsWith('#')).map(l => l.replace(/^[\s*-]+|[\s*-]+$/g, '').replaceAll('**', '').replaceAll('`', '')).filter(Boolean).slice(0, 5).map(l => [...l].length > 42 ? [...l].slice(0, 41).join('') + '…' : l);
+/** 0.2.4 及以前的程序只显示几行：不要下载说明，有「新功能」就从那里取 */
+const pick = s => {
+  const v = String(s ?? '').split(/^(?=##? )/m).filter(x => !/^##? .*下载/.test(x));
+  return v.find(x => /^##? .*新功能/.test(x))?.split(/\r?\n/).filter(l => /^\s*[-*] /.test(l)).join('\n') || v.join('');
+};
+export const notes = s => pick(s).split(/\r?\n/).filter(l => !l.trimStart().startsWith('#')).map(l => l.replace(/^[\s*-]+|[\s*-]+$/g, '').replaceAll('**', '').replaceAll('`', '')).filter(Boolean).slice(0, 5).map(l => [...l].length > 42 ? [...l].slice(0, 41).join('') + '…' : l);
 
 /** 先写 dist-v1（提交成功序号才算数），再把同一份放到 CNB；CNB 没放成时抛出，重新运行即可补上 */
 export async function distribute({ tag, renew, mirror, init, dry, gh, cnb, branch, keys, key, now, revoked, log = console.log }) {
@@ -70,7 +74,7 @@ export async function distribute({ tag, renew, mirror, init, dry, gh, cnb, branc
       if (prev?.doc.tag === t && !same(prev.doc.assets[a], assets[a])) throw new Error(`${name} 换过内容。同一个版本不能换包，请发布新版本`);
       if (await cnb.put(t, name, b, { info: { name: `DeskGlaze ${t}`, body: `${rel.body ?? ''}\n\n官方镜像，与 GitHub 上的完全相同。`, latest: true } })) log(`${dry ? '会' : '已'}镜像 ${name}`);
     }
-    content = { version: v, tag: t, publishedAt: Math.floor(Date.parse(rel.published_at) / 1000), notes: notes(rel.body), assets, revoked: gone };
+    content = { version: v, tag: t, publishedAt: Math.floor(Date.parse(rel.published_at) / 1000), notes: notes(rel.body), body: [...(rel.body ?? '')].slice(0, 20000).join(''), assets, revoked: gone };
     const top = (await gh.latest(REPO)).json?.tag_name;
     if (top !== t) log(`⚠ GitHub 的「最新发布」是 ${top}，旧版程序会跟着它走；请确认是不是有意的`);
   }

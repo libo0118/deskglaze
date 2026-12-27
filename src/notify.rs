@@ -25,6 +25,8 @@ pub static LIST: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 pub static FRESH: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 /// 不走系统通知的应用（微信、飞书等）闪烁图标时，我们代记的一条：(通知, 是否弹横幅)；aumid 里放程序路径
 static LOCAL: Mutex<Vec<(Note, bool)>> = Mutex::new(Vec::new());
+/// 本程序自己的、要一直留在通知中心的（有更新等），见 hold
+static HELD: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 const OURS: u32 = 0xF000_0000;
 /// 插件弹的提醒用这个编号，aumid 里放插件标识；不进通知列表
 pub const PLUG: u32 = u32::MAX - 2;
@@ -50,6 +52,20 @@ pub fn local(app: &str, exe: &str, banner: bool) {
     l.push((Note { id: ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), app: app.into(), aumid: exe.into(), title: t!("notify.message").into(), body: t!("notify.message.open").into(), time }, banner));
     drop(l);
     send(Cmd::Sync);
+}
+/// 留在通知中心的换成这几条：事情办完就不在里面了。没变的保留原来的时间；不另外弹横幅
+pub fn hold(v: Vec<Note>) {
+    let mut h = HELD.lock().unwrap();
+    let new = held(&h, v, now_filetime());
+    if *h == new { return; }
+    let done: Vec<u32> = h.iter().map(|n| n.id).filter(|id| !new.iter().any(|n| n.id == *id)).collect();
+    *h = new;
+    drop(h);
+    forget(|n| done.contains(&n.id));
+    send(Cmd::Sync);
+}
+fn held(old: &[Note], new: Vec<Note>, now: i64) -> Vec<Note> {
+    new.into_iter().map(|n| Note { time: old.iter().find(|o| (o.id, &o.title, &o.body) == (n.id, &n.title, &n.body)).map_or(now, |o| o.time), ..n }).collect()
 }
 /// 有没有替这个程序记着新消息：Dock 图标上亮红点
 pub fn waiting(exe: &str) -> bool { !exe.is_empty() && LOCAL.lock().unwrap().iter().any(|(n, _)| n.aumid.eq_ignore_ascii_case(exe)) }
@@ -743,6 +759,9 @@ pub fn start(ui: HWND) {
                     };
                     gone.extend(&ids);
                     LOCAL.lock().unwrap().retain(|(n, _)| !gone.contains(&n.id));
+                    // 主人清掉的更新提醒：记下来，同一个版本不再放回来
+                    let ours: Vec<u32> = { let mut h = HELD.lock().unwrap(); let v = h.iter().map(|n| n.id).filter(|id| gone.contains(id)).collect(); h.retain(|n| !gone.contains(&n.id)); v };
+                    if !ours.is_empty() { crate::update::dismissed(&ours); }
                     // 界面先更新，不等系统
                     LIST.lock().unwrap().retain(|n| !gone.contains(&n.id));
                     tell();
@@ -798,6 +817,7 @@ pub fn start(ui: HWND) {
                     let local_snap: Vec<(Note, bool)> = LOCAL.lock().unwrap().clone();
                     let silent_ids: HashSet<u32> = local_snap.iter().filter(|(_, banner)| !*banner).map(|(n, _)| n.id).collect();
                     all.extend(local_snap.into_iter().map(|(n, _)| n));
+                    all.extend(HELD.lock().unwrap().iter().cloned());
                     gone.retain(|id| all.iter().any(|n| n.id == *id));
                     all.retain(|n| !gone.contains(&n.id));
                     all.sort_by_key(|n| -n.time);
@@ -806,7 +826,7 @@ pub fn start(ui: HWND) {
                         // 没有应用标识的是本程序自己的提示，不在系统通知里，留着
                         let mut f = FRESH.lock().unwrap();
                         f.retain(|n| n.aumid.is_empty() || (all.iter().any(|a| a.id == n.id) && !silent_ids.contains(&n.id)));
-                        if !first { f.extend(all.iter().filter(|n| !seen.contains(&n.id) && !silent_ids.contains(&n.id)).cloned()); }
+                        if !first { f.extend(all.iter().filter(|n| !seen.contains(&n.id) && !silent_ids.contains(&n.id) && !crate::update::own_note(n.id)).cloned()); }
                     }
                     // 内容也要比：下载进度之类的通知会原地更新
                     let same = !first && *LIST.lock().unwrap() == all;
@@ -816,7 +836,7 @@ pub fn start(ui: HWND) {
                     if same { match rx.recv() { Ok(c) => { cmd = Some(c); continue } Err(_) => return } }
                 }
             } else {
-                *LIST.lock().unwrap() = LOCAL.lock().unwrap().iter().map(|(n, _)| n.clone()).collect();
+                *LIST.lock().unwrap() = LOCAL.lock().unwrap().iter().map(|(n, _)| n.clone()).chain(HELD.lock().unwrap().iter().cloned()).collect();
             }
             tell();
             match rx.recv() { Ok(c) => cmd = Some(c), Err(_) => return }
@@ -982,6 +1002,13 @@ mod tests {
         assert_eq!(packed("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"), Packed::Plain);
     }
 
+    #[test]
+    fn held_notes_keep_their_time() {
+        let n = |id, title: &str, time| Note { id, app: "DeskGlaze".into(), aumid: String::new(), title: title.into(), body: String::new(), time };
+        let v = held(&[n(1, "a", 5), n(2, "b", 6)], vec![n(1, "a", 0), n(2, "c", 0), n(3, "d", 0)], 9);
+        assert_eq!(v, [n(1, "a", 5), n(2, "c", 9), n(3, "d", 9)]);
+        assert!(held(&v, vec![], 9).is_empty());
+    }
     #[test]
     fn target_and_local_cleanup() {
         assert_eq!(target("C:\\App\\a.exe"), "C:\\App\\a.exe");

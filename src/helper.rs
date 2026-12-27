@@ -95,6 +95,27 @@ pub fn pick_file() {
         print!("{}", String::from_utf16_lossy(&b[..n]));
     }
 }
+/// 备份存到哪里，或者导入哪个备份
+pub fn pick_backup(save: bool) {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::UI::Controls::Dialogs::*;
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (kinds, title, ext) = (wide(&format!("{}\0*.zip\0", t!("pick.backup"))), wide(if save { t!("set.backup.save") } else { t!("set.backup.load") }), wide("zip"));
+    let mut b = [0u16; 1024];
+    if save {
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        for (o, c) in b.iter_mut().zip(format!("DeskGlaze-{}-{:02}-{:02}.zip", t.wYear, t.wMonth, t.wDay).encode_utf16()) { *o = c; }
+    }
+    let mut o = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32, lpstrFile: PWSTR(b.as_mut_ptr()), nMaxFile: b.len() as u32,
+        lpstrFilter: PCWSTR(kinds.as_ptr()), lpstrTitle: PCWSTR(title.as_ptr()), lpstrDefExt: PCWSTR(ext.as_ptr()),
+        Flags: OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_HIDEREADONLY | if save { OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST } else { OFN_FILEMUSTEXIST }, ..Default::default()
+    };
+    if unsafe { if save { GetSaveFileNameW(&mut o) } else { GetOpenFileNameW(&mut o) } }.as_bool() {
+        let n = b.iter().position(|&c| c == 0).unwrap_or(0);
+        print!("{}", String::from_utf16_lossy(&b[..n]));
+    }
+}
 /// 选择要放进分组的文件或文件夹，可以多选；每行输出一个
 pub fn pick_many(dir: bool) {
     use windows::core::HSTRING;

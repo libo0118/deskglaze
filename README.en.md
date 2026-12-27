@@ -105,7 +105,7 @@ Click the leftmost top bar icon and open DeskGlaze settings, or right-click an e
 - **Top bar**: drag each module left, center or right, or hide it, and drag to change the order; height, width, floating mode, corner radius, font size, time format, lunar date next to the time, bold text, number of tray icons; drag plugins in the top bar or the Dock to reorder them, or drag them under Settings → Plugins; actions for the scroll wheel and for double-clicking an empty area
 - **Panels**: material, tint and corner radius for the control center, notification center, calendar, menus and app panel; the app panel also has its own layout, size and icon settings
 - **Notifications**: banner position, duration, do not disturb
-- **Hotkeys**: add them to `config.ini`, for example `hotkey=ctrl+alt+t|wt.exe`; the target can also be `:apps`, `:control`, `:monitor`, `:settings` or `:autohide`, or `:plugin:<plugin id>` to open that plugin's panel. Choose Win under Settings → Hotkeys (`hotkey=win|:apps`) to open the app panel instead of the Start menu by tapping the Win key; Win+D and other combinations still work
+- **Hotkeys**: add them to `config.ini`, for example `hotkey=ctrl+alt+t|wt.exe`; the target can also be `:apps`, `:apps:<style>` (0 grid, 1 list, 2 full screen, 3 Start menu, 4 columns, 5 compact list, 6 search; only for that opening), `:control`, `:monitor`, `:settings` or `:autohide`, or `:plugin:<plugin id>` to open that plugin's panel. Choose Win under Settings → Hotkeys (`hotkey=win|:apps`) to open the app panel instead of the Start menu by tapping the Win key; Win+D and other combinations still work
 
 Settings and logs are stored in `%APPDATA%\DeskGlaze\`.
 

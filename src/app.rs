@@ -123,8 +123,8 @@ pub struct Icons {
     none: RefCell<HashSet<String>>,
     /// 只是在后台准备缓存，面板没有打开
     warming: std::cell::Cell<bool>,
-    /// 图片文件的修改时间，一秒内不重复询问磁盘（面板、通知中心每次重画都会来取图）
-    stamp: RefCell<HashMap<String, (Instant, u128)>>,
+    /// 图片文件的修改时间与原生最大边长，一秒内不重复询问磁盘（面板、通知中心、图层重画都会来取图）
+    stamp: RefCell<HashMap<String, (Instant, u128, i32)>>,
     /// 当前 apps cache / helper 实际使用的底板开关，避免切换时把旧缓存贴上新标记
     apps_tile: std::cell::Cell<bool>,
 }
@@ -244,14 +244,16 @@ impl Icons {
         AppIcon::Wait
     }
     pub fn pic(&self, file: &str, size: i32) -> Option<ID2D1Bitmap> {
-        let known = self.stamp.borrow().get(file).filter(|s| s.0.elapsed().as_millis() < 1000).map(|s| s.1);
-        let t = known.unwrap_or_else(|| {
+        let known = self.stamp.borrow().get(file).filter(|s| s.0.elapsed().as_millis() < 1000).map(|s| (s.1, s.2));
+        let (t, max_dim) = known.unwrap_or_else(|| {
             let t = std::fs::metadata(file).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis()).unwrap_or(0);
             let mut s = self.stamp.borrow_mut();
+            let max_dim = s.get(file).filter(|s| s.1 == t).map_or_else(|| png_max_dim(file), |s| s.2);
             if s.len() > 256 { s.clear(); }
-            s.insert(file.into(), (Instant::now(), t));
-            t
+            s.insert(file.into(), (Instant::now(), t, max_dim));
+            (t, max_dim)
         });
+        let size = size.min(max_dim);
         self.get(&format!("{PIC}{size}:{t}:{file}"), file, 0, size)
     }
     /// 通知自带的头像：（图片，是否裁成圆形）。没有、还没读好、读不了都是 None，这时画应用图标
@@ -429,6 +431,8 @@ pub struct App {
     hot: usize,
     /// 被其他程序占用或写错的快捷键
     pub hot_bad: Vec<String>,
+    /// 这次打开的应用面板用哪种样式，None 是设置里选的；快捷键「:apps:样式」用。next 是即将打开的那次
+    pub apps_as: Option<u8>, pub apps_next: Option<u8>,
     icons_due: bool, status_due: bool,
     /// 设置窗口，与弹出面板互不影响
     pub prefs: Option<Popup>,
@@ -507,6 +511,19 @@ impl Drop for App {
         self.top.release();
         self.bot.release();
     }
+}
+
+/// 读取 PNG 文件头 IHDR 获取原生最大边长，避免 1024px 图集在 2048 桶里重复解码一份一模一样的 4MB 位图
+fn png_max_dim(file: &str) -> i32 {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(file) else { return 2048 };
+    let mut b = [0u8; 24];
+    if f.read_exact(&mut b).is_ok() && &b[0..8] == b"\x89PNG\r\n\x1a\n" && &b[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
+        let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
+        if w > 0 && h > 0 { return (w.max(h) as i32).clamp(64, 2048); }
+    }
+    2048
 }
 
 /// 把用不着的内存还给系统。打开一次应用面板要解开两百来个图标，关掉后这些内存已经释放，
@@ -665,7 +682,7 @@ impl App {
             pending_overlays: RefCell::default(),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, fit: Default::default(), at_corner: (0, 0),
-            plugins, hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
+            plugins, hot: 0, hot_bad: vec![], apps_as: None, apps_next: None, icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], shots: HashMap::new(), shot_i: 0,
             g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
         };
@@ -801,7 +818,11 @@ impl App {
     /// 打开一个程序、网址，或者执行「:名称」命令。快捷键、插件的 open= 和 JS 的 desk.open 都走这里
     pub fn command(&mut self, target: &str, args: &str) {
         match target {
-            ":apps" => self.open_by_code(3),
+            ":apps" => self.open_apps(None),
+            t if t.starts_with(":apps:") => match t[":apps:".len()..].parse::<u8>() {
+                Ok(v) if (v as usize) < crate::launcher::VIEWS.len() => self.open_apps(Some(v)),
+                _ => log(&format!("没有这种面板样式: {t}")),
+            },
             ":settings" => self.open_by_code(4),
             t if t.starts_with(":settings:") => self.open_plugin_settings(&t[":settings:".len()..]),
             ":control" => self.open_by_code(1),
@@ -1353,6 +1374,8 @@ impl App {
             let r = rect(self.fg);
             let n = (self.fg, unsafe { IsZoomed(tasks::hw(self.fg)) }.as_bool(), [r.left, r.top, r.right, r.bottom]);
             if n != self.fit { self.fit = n; self.over(); }
+            // 后面的窗口最大化、还原、最小化，前台窗口都没变，要单独看
+            if self.cfg.bar_max_any && self.back_max() != self.bar.back { self.over_one(); }
         }
         if self.cfg.bar_dodge() {
             let b = self.bar_area();
@@ -1390,12 +1413,22 @@ impl App {
         self.any_win(|h, r| view::mon_of(h) == self.mon && (r.left <= s.left && r.right >= s.right && r.bottom >= s.bottom || unsafe { IsZoomed(tasks::hw(h)) }.as_bool()))
     }
 
+    /// 这块屏上最大化着的窗口，不管是不是在前台；0 没有
+    fn back_max(&self) -> isize {
+        self.wins.iter().map(|w| w.hwnd).find(|&h| {
+            let w = tasks::hw(h);
+            let big = unsafe { IsZoomed(w).as_bool() && IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() };
+            big && view::mon_of(h) == self.mon && tasks::cloaked(w) == 0
+        }).unwrap_or(0)
+    }
+
     /// 前台窗口最大化（或铺满到顶栏）时按设置改变顶栏颜色
     fn over(&mut self) { self.each(|a| a.over_one()); }
     fn over_one(&mut self) {
         let k = self.cfg.bar_max;
         let mut n = None;
         let f = if k != 0 { self.front() } else { 0 };
+        self.bar.back = if k != 0 && self.cfg.bar_max_any { self.back_max() } else { 0 };
         // 点了桌面、打开了开始菜单：看它们后面的窗口，否则没有最大化的窗口顶栏也会变色
         let f = if f != 0 && view::is_shell(&tasks::class_of(tasks::hw(f))) { self.recent() } else { f };
         if self.cfg.bar_on() && !self.full && f != 0 {
@@ -1410,6 +1443,14 @@ impl App {
                 let c = if k == 2 { crate::wall::row(s.left, if low { r.bottom.min(edge) - 4 } else { r.top.max(edge) + 3 }, s.right - s.left).or(self.bar.over.map(|o| o.1)).unwrap_or(0x202020) } else { 0 };
                 n = Some((k, c));
             }
+        }
+        // 前台是普通窗口，后面还有最大化的
+        if n.is_none() && self.bar.back != 0 && self.cfg.bar_on() && !self.full {
+            let (s, mut r) = (self.screen, RECT::default());
+            unsafe { let _ = GetWindowRect(tasks::hw(self.bar.back), &mut r); }
+            let bh = (self.cfg.bar_total() * self.scale).round() as i32;
+            let c = if k == 2 { crate::wall::row(s.left, if self.cfg.low() { r.bottom.min(s.bottom - bh) - 4 } else { r.top.max(s.top + bh) + 3 }, s.right - s.left).or(self.bar.over.map(|o| o.1)).unwrap_or(0x202020) } else { 0 };
+            n = Some((k, c));
         }
         if n != self.bar.over { self.bar.over = n; self.draw_bar(); }
     }
@@ -1862,7 +1903,7 @@ impl App {
                     return self.finish_prefs();
                 }
                 if self.tray_drag.as_ref().is_some_and(|d| d.cap.0 as isize == h) { self.tray_drag_cancel(); }
-                else if self.is_pop(h) && self.apps_drag_cancel(false) {}
+                else if self.is_pop(h) && (self.grip_drop() || self.apps_drag_cancel(false)) {}
                 else if h == self.bar.surf.hwnd.0 as isize { self.bar_lost(); }
                 else if h == self.dock.surf.hwnd.0 as isize { self.dock_lost(); }
             }
@@ -2229,6 +2270,7 @@ impl App {
             NOTE_MEDIA => { self.plugins.media_changed(); self.plug_tick(); self.isle_progress(); self.island_update(); if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) { self.dirty_docks(); } self.anim(); }
             NOTE_PLUGIN => {
                 let changed = self.plugins.drain(self.ctl);
+                let hints_dirty = std::mem::take(&mut self.plugins.hints_dirty);
                 let had_sets = !self.plugins.sets_out.is_empty();
                 let dirty = self.plugins.writeback(&mut self.cfg, |id, k| self.prefs.as_ref().is_some_and(|p| p.editing_set(id, k)));
                 if had_sets { self.cfg_save_try = 0; }
@@ -2253,8 +2295,15 @@ impl App {
                         if let Some(id) = t.strip_prefix(":settings:") { self.open_plugin_settings_from_script(id); }
                         else { self.command(&t, &a); }
                     }
+                } else if hints_dirty {
+                    self.draw_prefs();
                 }
                 if !self.plugins.puts.is_empty() { self.layer_put(); }
+                if dirty && self.pop.is_none() {
+                    let live = self.live_pics();
+                    self.icons.drop_pics(self.prefs.is_some(), &live);
+                    self.timer(T_TRIM, 5000);
+                }
                 if std::mem::take(&mut self.plugins.seek.fresh) { self.seek_draw(); }
             }
             // 安装被拒绝或失败：关掉开关并保存，下次启动不再询问
@@ -2262,7 +2311,7 @@ impl App {
             NOTE_HELPER => { admin::keys_again(); fx::helper_back(); self.draw_prefs(); }
             NOTE_PICKED => {
                 let v = std::mem::take(&mut *PICKED.lock().unwrap());
-                for (k, f) in v { if let Some(n) = k.strip_prefix(crate::launcher::PICK) { self.group_picked(n, &f); } else { self.set_icon(&k, f); } }
+                for (k, f) in v { if k == crate::backup::LOADED { self.reload(); self.draw_prefs(); } else if k == crate::backup::DONE { self.draw_prefs(); } else if let Some(n) = k.strip_prefix(crate::launcher::PICK) { self.group_picked(n, &f); } else { self.set_icon(&k, f); } }
             }
             _ => {}
         }

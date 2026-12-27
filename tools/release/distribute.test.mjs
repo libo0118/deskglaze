@@ -46,7 +46,7 @@ test('首发、重跑、发新版', async () => {
   const w = new World(); w.publish('v0.2.4');
   await assert.rejects(w.go({ tag: 'v0.2.4' }), /--init/);
   await w.go({ tag: 'v0.2.4', init: true });
-  assert.deepEqual([w.live.version, w.live.serial, w.live.notes, w.cnb['v0.2.4'].latest, Object.keys(w.cnb['v0.2.4'].files).length], ['0.2.4', 1, ['一', '二'], 'true', 2]);
+  assert.deepEqual([w.live.version, w.live.serial, w.live.notes, w.live.body, w.cnb['v0.2.4'].latest, Object.keys(w.cnb['v0.2.4'].files).length], ['0.2.4', 1, ['一', '二'], w.rel['v0.2.4'].json.body, 'true', 2]);
   // 重跑什么都不变
   const n = w.n; await w.go({ tag: 'v0.2.4' }); assert.deepEqual([w.n, w.serials], [n, 1]);
   w.publish('v0.2.5'); await w.go({ tag: 'v0.2.5' }); assert.deepEqual([w.live.version, w.live.serial], ['0.2.5', 2]);
@@ -81,5 +81,7 @@ test('发版前的检查', () => {
   assert.throws(() => config('what=1'));
   config(fs.readFileSync(path.join(root, 'release.conf'), 'utf8'));
   assert.deepEqual(notes('# a\r\n\r\n- **x**：`y`\n* ' + '长'.repeat(50)), ['x：y', '长'.repeat(41) + '…']);
+  assert.deepEqual(notes('简介\n\n## 下载哪一个\n- x64\n\n## 新功能\n\n**界面**\n\n- **缩放**：放大\n- 乙\n\n## 修复\n- 丙'), ['缩放：放大', '乙']);
+  assert.deepEqual(notes('简介\n\n## 下载哪一个\n- x64\n\n## 修复\n- 丙'), ['简介', '丙']);
 });
 test('副本与插件仓库的一致', () => assert.deepEqual(changed(), []));

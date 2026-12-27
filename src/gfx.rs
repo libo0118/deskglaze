@@ -838,6 +838,9 @@ pub struct Surface {
     base: std::cell::Cell<f32>,
 }
 
+/// 本该落在整像素上、只差浮点误差的，对齐过去
+pub fn snap(v: f32) -> f32 { let n = v.round(); if (v - n).abs() < 0.01 { n } else { v } }
+
 pub fn in_rect(c: POINT, r: RECT) -> bool { c.x >= r.left && c.x < r.right && c.y >= r.top && c.y < r.bottom }
 
 pub fn transient(class: &str) -> bool {
@@ -874,6 +877,10 @@ fn scan_above<T: Copy>(mut windows: impl Iterator<Item = Result<T>>, relevant: i
     }
     Coverage::SkipRaise
 }
+
+/// 只画一块时从哪个像素开始：往前挪到 8 个逻辑像素的整倍数。
+/// 文字落在半个像素上时往哪边取整，与画布的起点有关；起点随便取的话，过渡时文字和图标会上下跳一个像素
+fn grid(v: i32, s: f32) -> i32 { let n = 8.0 * s; if n >= 1.0 && n.fract() == 0.0 { v - v % n as i32 } else { v } }
 
 impl Surface {
     /// 玻璃窗口，两种实现至多有一个
@@ -1065,10 +1072,10 @@ impl Surface {
         let r = r.unwrap_or_default();
         let v = Vector2 { X: rad * s, Y: rad * s };
         let c = &gl.clip;
-        let _ = c.SetLeft(r.x * s);
-        let _ = c.SetTop(r.y * s);
-        let _ = c.SetRight((r.x + r.w) * s);
-        let _ = c.SetBottom((r.y + r.h) * s);
+        let _ = c.SetLeft(snap(r.x * s));
+        let _ = c.SetTop(snap(r.y * s));
+        let _ = c.SetRight(snap((r.x + r.w) * s));
+        let _ = c.SetBottom(snap((r.y + r.h) * s));
         let _ = c.SetTopLeftRadius(v);
         let _ = c.SetTopRightRadius(v);
         let _ = c.SetBottomLeftRadius(v);
@@ -1214,6 +1221,7 @@ impl Surface {
             let all = RECT { left: 0, top: 0, right: self.w, bottom: self.h };
             // 只画一块时，画布也只绑这一块：绑定和收尾都要把绑住的像素整个过一遍，绑整窗的话画得再少也省不下来
             let px = part.map_or(all, |r| RECT { left: ((r.x * s).floor() as i32).max(0), top: ((r.y * s).floor() as i32).max(0), right: (((r.x + r.w) * s).ceil() as i32).min(self.w), bottom: (((r.y + r.h) * s).ceil() as i32).min(self.h) });
+            let px = RECT { left: grid(px.left, s), top: grid(px.top, s), ..px };
             if px.left >= px.right || px.top >= px.bottom { return; }
             let part = part.map(|_| R::new(px.left as f32 / s, px.top as f32 / s, (px.right - px.left) as f32 / s, (px.bottom - px.top) as f32 / s));
             #[cfg(feature = "shot")] let lap = std::time::Instant::now();

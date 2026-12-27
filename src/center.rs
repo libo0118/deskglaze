@@ -150,6 +150,7 @@ impl App {
                         match (self.icons.note(n.id), self.note_pic(n)) {
                             (Some((b, round)), _) => g.image_round(&b, q, if round { q.w / 2.0 } else { 9.0 }),
                             (_, Some(b)) => g.image(&b, q, 1.0),
+                            _ if crate::update::own_note(n.id) => { g.fill(q, 9.0, g.accent); g.glyph(self.note_icon(n), q, 17.0, rgba(0xFFFFFF, 1.0)); }
                             _ => { g.fill(q, 9.0, g.track()); g.glyph(0xEA8F, q, 17.0, g.fg2()); }
                         }
                     }
@@ -212,9 +213,10 @@ impl App {
         }
         y += 32.0;
         let cw = (w - 36.0) / 7.0;
-        for i in 0..7 { g.text(tr(WEEK_SHORT[(i + 1) % 7]), R::new(x0 + i as f32 * cw, y, cw, 20.0), 11.0, true, Al::C, g.fg2()); }
+        let ws = week_start(self.cfg.week_sun);
+        for i in 0..7 { g.text(tr(WEEK_SHORT[(i + ws) % 7]), R::new(x0 + i as f32 * cw, y, cw, 20.0), 11.0, true, Al::C, g.fg2()); }
         y += 22.0;
-        let first = (weekday(yr, mo, 1) + 6) % 7;
+        let first = week_col(weekday(yr, mo, 1), ws);
         let n = days(yr, mo);
         let prev = { let k = k - 1; days(k.div_euclid(12), k.rem_euclid(12) + 1) };
         // 固定六行，翻月时面板高度不跳动
@@ -228,7 +230,7 @@ impl App {
             hits.push((r, Act::None));
             if !today && r.has(mx, my) { g.fill(R::new(r.x + (cw - r.h) / 2.0, r.y, r.h, r.h), r.h / 2.0, g.hover()); }
             let (s, col) = if d < 1 { (prev + d, C { a: 0.25, ..g.fg() }) } else if d > n { (d - n, C { a: 0.25, ..g.fg() }) }
-                else { (d, if today { rgba(0xFFFFFF, 1.0) } else if c % 7 >= 5 { g.fg2() } else { g.fg() }) };
+                else { (d, if today { rgba(0xFFFFFF, 1.0) } else if matches!((c as usize + ws) % 7, 0 | 6) { g.fg2() } else { g.fg() }) };
             if !lunar { g.text(&s.to_string(), r, 13.0, today, Al::C, col); continue; }
             g.text(&s.to_string(), R::new(r.x, r.y + 3.0, r.w, 18.0), 13.0, today, Al::C, col);
             // 前后两个月的格子按各自的年月换算
@@ -241,9 +243,22 @@ impl App {
     }
 }
 
+/// 日历第一列是星期几（0 = 周日）
+pub fn week_start(sun: bool) -> usize { if sun { 0 } else { 1 } }
+/// 星期 d（0 = 周日）排在第几列
+pub fn week_col(d: i32, start: usize) -> i32 { (d + 7 - start as i32) % 7 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn week_columns() {
+        // 2026-12-27 是周日：周一开头时在最后一列，周日开头时在第一列
+        let d = weekday(2026, 12, 27);
+        assert_eq!((week_col(d, week_start(false)), week_col(d, week_start(true))), (6, 0));
+        // 周一开头和原来的算法一致
+        for d in 0..7 { assert_eq!((week_col(d, 1), week_col(d, 0)), ((d + 6) % 7, d)); }
+    }
     fn n(id: u32, app: &str, aumid: &str) -> Note { Note { id, app: app.into(), aumid: aumid.into(), title: String::new(), body: String::new(), time: -(id as i64) } }
     #[test]
     fn grouping() {

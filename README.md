@@ -102,7 +102,7 @@ menu=任务管理器 | open=taskmgr.exe
 - **顶栏**：每个模块可拖到左 / 中 / 右或隐藏，并可拖动调整顺序；高度、宽度、悬浮、圆角、字号、时间格式、时间旁显示农历、文字加粗、托盘图标数量；顶栏和 Dock 上的插件按住拖动就能调整先后，也可以在「设置 → 插件」里拖；滚轮和双击空白处的动作
 - **面板**：控制中心、通知中心、日历、菜单和应用面板的材质、浓度、圆角；应用面板可单独设置布局、大小和图标
 - **通知**：横幅位置、停留时间、勿扰
-- **快捷键**：在 `config.ini` 中添加，如 `hotkey=ctrl+alt+t|wt.exe`；目标还可以写 `:apps`、`:control`、`:monitor`、`:settings`、`:autohide`，或用 `:plugin:插件id` 打开某个插件的面板。在「设置 → 快捷键」里选「Win 键」（即 `hotkey=win|:apps`），单按 Win 键就打开应用面板，不再弹出系统开始菜单，Win+D 等组合键不受影响
+- **快捷键**：在 `config.ini` 中添加，如 `hotkey=ctrl+alt+t|wt.exe`；目标还可以写 `:apps`、`:apps:样式`（0 网格、1 列表、2 全屏、3 开始菜单、4 分栏、5 紧凑列表、6 聚焦搜索，只影响这一次打开）、`:control`、`:monitor`、`:settings`、`:autohide`，或用 `:plugin:插件id` 打开某个插件的面板。在「设置 → 快捷键」里选「Win 键」（即 `hotkey=win|:apps`），单按 Win 键就打开应用面板，不再弹出系统开始菜单，Win+D 等组合键不受影响
 
 配置和日志在 `%APPDATA%\DeskGlaze\`。
 

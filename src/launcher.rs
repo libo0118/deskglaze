@@ -113,6 +113,8 @@ pub struct AppsGeo {
     /// 当前悬停触发提示气泡的候选：(锚点矩形, 完整文字, 去重键)
     pub tip: Option<(R, String, String)>,
     pub own_tab: bool,
+    /// 滚动条，没有可滚的时为空
+    pub rail: Option<Rail>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -326,6 +328,8 @@ impl Item {
     pub fn new(name: &str, id: &str, path: &str, args: &str) -> Item {
         Item { name: name.into(), target: format!("{PREFIX}{id}"), tier: tier(name, id, path, args), kind: kind(name, id, path, args), py: initials(name), full: crate::pinyin::read(name), exe: if args.is_empty() { exe(path) } else { String::new() } }
     }
+    /// 开始菜单里固定的、应用列表里没有的快捷方式
+    pub fn link(name: &str, path: &str) -> Item { Item { name: name.into(), py: initials(name), full: crate::pinyin::read(name), ..Item::file(path) } }
     /// 分组里的文件或文件夹。只看路径，不访问磁盘：网络位置可能很慢
     fn file(path: &str) -> Item {
         let f = path.trim_end_matches('\\').rsplit('\\').next().filter(|f| !f.is_empty() && !f.ends_with(':')).unwrap_or(path);
@@ -758,7 +762,29 @@ impl App {
             *e = (self.cfg.groups.clone(), f.into_iter().map(|t| Item::file(t)).collect());
         }
         v.extend(e.1.iter().cloned());
+        if self.start_menu() { for i in crate::startpins::extras() { if !v.iter().any(|x| x.target == i.target) { v.push(i); } } }
         v
+    }
+    /// 应用面板现在的样式
+    pub fn view(&self) -> u8 { self.apps_as.unwrap_or(self.cfg.apps_view) }
+    /// 面板里「已固定」要不要显示系统开始菜单固定的
+    fn start_menu(&self) -> bool { self.cfg.start_pins == 1 && self.view() == 3 }
+    pub fn start_refresh(&self) { if self.start_menu() { crate::startpins::refresh(self.ctl); } }
+    /// 快捷键打开应用面板。已经开着另一种样式时换过来，同一种就关掉
+    pub fn open_apps(&mut self, v: Option<u8>) {
+        if matches!(self.pop, Some(Popup { kind: Kind::Apps, .. })) && self.view() != v.unwrap_or(self.cfg.apps_view) {
+            self.apps_as = v;
+            self.apps_top();
+            self.start_refresh();
+            return self.draw_pop();
+        }
+        self.apps_next = v;
+        self.open_by_code(3);
+        self.apps_next = None;
+    }
+    /// 换了样式：回到最上面。菜单执行时面板暂存在 sub 里
+    pub fn apps_top(&mut self) {
+        for p in [&mut self.pop, &mut self.sub].into_iter().flatten() { if matches!(p.kind, Kind::Apps) { (p.scroll, p.sel, p.tab, p.page) = (0.0, 0, 0, None); p.folder = None; p.folder_scroll = 0.0; p.folder_max = 0.0; } }
     }
     /// 当前要显示的分组
     fn shelves(&self, all: &[Item], q: &str) -> Vec<(String, Vec<usize>)> { sections(all, q, self.cfg.apps_tab, &self.cfg, &self.used, now()) }
@@ -861,7 +887,7 @@ impl App {
     }
     /// 当前面板是否直接展示「新建分组」入口（有则原地展开输入框，否则退回顶部搜索框）
     pub fn inline_new_here(&self, p: &Popup) -> bool {
-        match self.cfg.apps_view {
+        match self.view() {
             4 => true,
             3 => p.tab == 0,
             6 => false,
@@ -1367,7 +1393,7 @@ impl App {
             geo.groups.push(GroupSecGeo { group_idx: gi, name: fname.into(), header: R::default(), body: fvp, count: ids.len(), fold: false, sidebar: false, grid: false });
             self.draw_apps_drop_in_view(g, p, geo);
             g.clip(None);
-            scrollbar(g, card.x + card.w - 8.0, fvp.y, fvp.y + fvp.h, p.folder_scroll.clamp(0.0, fmax), fmax);
+            scrollbar(g, p, hits, geo, Rail { x: card.x + card.w - 8.0, top: fvp.y, bot: fvp.y + fvp.h, at: p.folder_scroll.clamp(0.0, fmax), max: fmax });
         }
         fmax
     }
@@ -1548,7 +1574,7 @@ impl App {
         let res = if let Some(n) = picking(p) {
             self.apps_pick(g, p, hits, &mut geo, n)
         } else {
-            match self.cfg.apps_view {
+            match self.view() {
                 2 => self.apps_launchpad(g, p, hits, &mut geo),
                 3 => self.apps_start(g, p, hits, &mut geo),
                 4 => self.apps_split(g, p, hits, &mut geo),
@@ -1566,7 +1592,7 @@ impl App {
     fn app_room(&self) -> (f32, f32) {
         let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / self.scale, (self.screen.bottom - self.screen.top) as f32 / self.scale);
         let (mut rw, mut rh) = (sw - 24.0, (sh - self.cfg.bar_top() - self.floor(false) - 48.0).max(300.0));
-        if self.cfg.apps_pos > 0 && self.cfg.apps_view != 2 {
+        if self.cfg.apps_pos > 0 && self.view() != 2 {
             let (l, t, r, b) = self.apps_bounds();
             rw = rw.min((r - l).max(200.0));
             rh = rh.min((b - t).max(300.0));
@@ -1583,8 +1609,8 @@ impl App {
     fn apps_pick(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, geo: &mut AppsGeo, name: &str) -> (f32, f32, f32) {
         let (mx, my) = p.mouse;
         let room = self.app_room();
-        let full = self.cfg.apps_view == 2;
-        let (w, h) = if full { ((self.screen.right - self.screen.left) as f32 / self.scale - 2.0 * M, (self.screen.bottom - self.screen.top) as f32 / self.scale - 2.0 * M) } else { (match self.cfg.apps_view { 3 => 640.0, 5 => 340.0, 6 => 620.0, _ => 760.0f32 }.min(room.0), 560.0f32.min(room.1)) };
+        let full = self.view() == 2;
+        let (w, h) = if full { ((self.screen.right - self.screen.left) as f32 / self.scale - 2.0 * M, (self.screen.bottom - self.screen.top) as f32 / self.scale - 2.0 * M) } else { (match self.view() { 3 => 640.0, 5 => 340.0, 6 => 620.0, _ => 760.0f32 }.min(room.0), 560.0f32.min(room.1)) };
         let pad = if full { (w * 0.12).max(24.0) } else { 20.0 };
         let (x0, iw, y0) = (M + pad, w - 2.0 * pad, M + if full { (h * 0.06).max(self.cfg.bar_top()) } else { 16.0 });
         self.app_search(g, p, hits, geo, R::new(x0, y0, iw - 84.0, 34.0), false);
@@ -1624,7 +1650,7 @@ impl App {
         }
         g.clip(None);
         let max = (ids.len().div_ceil(cols) as f32 * ch - (bot - top)).max(0.0);
-        scrollbar(g, M + w - 9.0, top, bot, p.scroll, max);
+        scrollbar(g, p, hits, geo, Rail { x: M + w - 9.0, top, bot, at: p.scroll, max });
         (w, h, max)
     }
 
@@ -1727,34 +1753,44 @@ impl App {
         } else {
             geo.own_tab = !self.cfg.groups.is_empty();
             title(&mut y, t!("apps.pinned"), Some((t!("apps.all.go"), 1)), hits);
-            // Dock 上固定的应用，直接用 Dock 已加载的图标
-            let pins: Vec<_> = crate::dock::flat(&self.dock.items).filter(|i| i.k == crate::dock::K::App && i.pinned).collect();
-            let cw = iw / 6.0;
-            for (i, it) in pins.iter().enumerate() {
-                let r = R::new(x0 + (i % 6) as f32 * cw, y + (i / 6) as f32 * 88.0, cw, 88.0);
-                let act = if it.args.is_empty() { Act::App(it.target.clone()) } else { Act::Launch(it.target.clone(), it.args.clone()) };
-                let nav_idx = geo.nav.len();
-                if !g.dry.get() {
-                    let yt = r.y + p.scroll - top;
-                    geo.nav.push(NavItem { x: r.x + r.w * 0.5, y_top: yt, y_bot: yt + 88.0, act: act.clone() });
+            if self.start_menu() {
+                let (ids, note): (Vec<usize>, &str) = match crate::startpins::list() {
+                    Ok(v) if v.is_empty() => (vec![], t!("apps.start.none")),
+                    Ok(v) => (v.iter().filter_map(|p| all.iter().position(|a| a.target == p.1)).collect(), ""),
+                    Err(bad) => (vec![], if bad { t!("apps.start.bad") } else { t!("apps.loading") }),
+                };
+                if !note.is_empty() { g.text(note, R::new(x0, y, iw, 40.0), 12.5, false, Al::C, g.fg2()); y += 44.0; }
+                list(&ids, &mut y, 6, false, 88.0, false, None, hits, geo);
+            } else {
+                // Dock 上固定的应用，直接用 Dock 已加载的图标
+                let pins: Vec<_> = crate::dock::flat(&self.dock.items).filter(|i| i.k == crate::dock::K::App && i.pinned).collect();
+                let cw = iw / 6.0;
+                for (i, it) in pins.iter().enumerate() {
+                    let r = R::new(x0 + (i % 6) as f32 * cw, y + (i / 6) as f32 * 88.0, cw, 88.0);
+                    let act = if it.args.is_empty() { Act::App(it.target.clone()) } else { Act::Launch(it.target.clone(), it.args.clone()) };
+                    let nav_idx = geo.nav.len();
+                    if !g.dry.get() {
+                        let yt = r.y + p.scroll - top;
+                        geo.nav.push(NavItem { x: r.x + r.w * 0.5, y_top: yt, y_bot: yt + 88.0, act: act.clone() });
+                    }
+                    if g.dry.get() || r.y + r.h < top || r.y > bot { continue; }
+                    let hov = has && r.has(mx, my);
+                    let kb = p.sel == nav_idx + 1;
+                    let q = self.app_lift(g, &it.target, r, R::new(r.x + (cw - 40.0) / 2.0, r.y + 11.0, 40.0, 40.0), 14.0, hov || kb);
+                    if kb { g.stroke(r.inset(3.0), 14.0, g.accent, 1.5); }
+                    match self.icons.get(&it.icon_key(), if it.icon.is_empty() { &it.target } else { &it.icon }, 0, 96) { Some(b) => g.image(&b, q, 1.0), None => g.fill(q.inset(2.0), 9.0, g.card()) }
+                    let tw = cw - 8.0;
+                    g.text(&it.name, R::new(r.x + 4.0, r.y + 56.0, tw, 20.0), 11.5, false, Al::C, g.fg());
+                    if hov && g.width(&it.name, 11.5, false) > tw + 0.5 && self.sub.is_none() {
+                        geo.tip = Some((r, it.name.clone(), format!("pin:{}:{}", it.key, i)));
+                    }
+                    let t = r.y.max(top);
+                    let vis = R::new(r.x, t, r.w, (r.y + r.h).min(bot) - t);
+                    hits.push((vis, act));
                 }
-                if g.dry.get() || r.y + r.h < top || r.y > bot { continue; }
-                let hov = has && r.has(mx, my);
-                let kb = p.sel == nav_idx + 1;
-                let q = self.app_lift(g, &it.target, r, R::new(r.x + (cw - 40.0) / 2.0, r.y + 11.0, 40.0, 40.0), 14.0, hov || kb);
-                if kb { g.stroke(r.inset(3.0), 14.0, g.accent, 1.5); }
-                match self.icons.get(&it.icon_key(), if it.icon.is_empty() { &it.target } else { &it.icon }, 0, 96) { Some(b) => g.image(&b, q, 1.0), None => g.fill(q.inset(2.0), 9.0, g.card()) }
-                let tw = cw - 8.0;
-                g.text(&it.name, R::new(r.x + 4.0, r.y + 56.0, tw, 20.0), 11.5, false, Al::C, g.fg());
-                if hov && g.width(&it.name, 11.5, false) > tw + 0.5 && self.sub.is_none() {
-                    geo.tip = Some((r, it.name.clone(), format!("pin:{}:{}", it.key, i)));
-                }
-                let t = r.y.max(top);
-                let vis = R::new(r.x, t, r.w, (r.y + r.h).min(bot) - t);
-                hits.push((vis, act));
+                y += pins.len().div_ceil(6) as f32 * 88.0;
+                if pins.is_empty() { g.text(t!("apps.pin.hint"), R::new(x0, y, iw, 40.0), 12.5, false, Al::C, g.fg2()); y += 44.0; }
             }
-            y += pins.len().div_ceil(6) as f32 * 88.0;
-            if pins.is_empty() { g.text(t!("apps.pin.hint"), R::new(x0, y, iw, 40.0), 12.5, false, Al::C, g.fg2()); y += 44.0; }
             y += 8.0;
             let gs = sections(&all, "", 4, &self.cfg, &self.used, now());
             if !gs.is_empty() {
@@ -1794,7 +1830,7 @@ impl App {
         self.draw_apps_drop_in_view(g, p, geo);
         g.clip(None);
         let max = (y + p.scroll - bot).max(0.0);
-        scrollbar(g, M + w - 9.0, top, bot, p.scroll, max);
+        scrollbar(g, p, hits, geo, Rail { x: M + w - 9.0, top, bot, at: p.scroll, max });
         (w, h, max)
     }
 
@@ -1929,7 +1965,7 @@ impl App {
         self.draw_apps_drop_in_view(g, p, geo);
         g.clip(None);
         let max = (y + p.scroll - bot).max(0.0);
-        scrollbar(g, M + w - 9.0, top, bot, p.scroll, max);
+        scrollbar(g, p, hits, geo, Rail { x: M + w - 9.0, top, bot, at: p.scroll, max });
         (w, h, max)
     }
 
@@ -2113,6 +2149,7 @@ impl App {
         let (mx, my) = p.mouse;
         let dragging = p.apps_drag.as_ref().is_some_and(|d| d.on);
         let mut c = self.cfg.o;
+        c.apps_view = self.view();
         let slim = c.apps_view == 5;
         if slim { (c.apps_w, c.apps_h) = (340.0, 620.0); }
         let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / self.scale, (self.screen.bottom - self.screen.top) as f32 / self.scale);
@@ -2251,21 +2288,63 @@ impl App {
                 hits.push((r, Act::AppsJump(at.min(max))));
             }
         }
-        scrollbar(g, M + w - 8.0, top, top + vh, p.scroll, max);
+        scrollbar(g, p, hits, geo, Rail { x: M + w - 8.0, top, bot: top + vh, at: p.scroll, max });
         (w, h, max)
     }
 }
 
-fn scrollbar(g: &Gfx, x: f32, top: f32, bot: f32, at: f32, max: f32) {
-    if max <= 0.0 { return; }
-    let vh = bot - top;
-    let k = vh / (vh + max);
-    g.fill(R::new(x, top + (vh * (1.0 - k)) * at / max, 4.0, vh * k - 6.0), 2.0, g.fg2());
+/// 滚动条的位置和现在滚到哪
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rail { pub x: f32, pub top: f32, pub bot: f32, pub at: f32, pub max: f32 }
+impl Rail {
+    /// 滑块：内容再多也留够按得住的长度
+    pub fn thumb(&self) -> R {
+        let vh = self.bot - self.top;
+        let h = (vh * vh / (vh + self.max) - 6.0).max(28.0).min(vh);
+        R::new(self.x, self.top + (vh - 6.0 - h).max(0.0) * (self.at / self.max).clamp(0.0, 1.0), 4.0, h)
+    }
+    /// 按得到的范围，比看见的宽
+    pub fn zone(&self) -> R { R::new(self.x - 5.0, self.top, 14.0, self.bot - self.top) }
+    /// 在 y 处按下：抓住滑块的哪里；按在滑块外面时抓正中，滑块会直接过来
+    pub fn grab(&self, y: f32) -> f32 { let t = self.thumb(); if y >= t.y && y <= t.y + t.h { y - t.y } else { t.h / 2.0 } }
+    /// 抓着 grab 处拖到 y 时滚到哪
+    pub fn to(&self, y: f32, grab: f32) -> f32 {
+        let room = self.bot - self.top - 6.0 - self.thumb().h;
+        if room <= 0.0 { return self.at; }
+        ((y - grab - self.top) / room).clamp(0.0, 1.0) * self.max
+    }
+}
+fn scrollbar(g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, geo: &mut AppsGeo, r: Rail) {
+    if r.max <= 0.0 { return; }
+    let (t, hot) = (r.thumb(), p.grip.is_some() || p.apps_drag.is_none() && r.zone().has(p.mouse.0, p.mouse.1));
+    if hot { g.fill(R::new(t.x - 1.0, t.y, 6.0, t.h), 3.0, g.fg()); } else { g.fill(t, 2.0, g.fg2()); }
+    // 登记一下：鼠标移上来时重画，点在这里也不会点到下面的应用
+    hits.push((r.zone(), Act::None));
+    geo.rail = Some(r);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scrollbar_follows_the_mouse() {
+        let r = Rail { x: 700.0, top: 60.0, bot: 460.0, at: 300.0, max: 600.0 };
+        let t = r.thumb();
+        // 按住不动时不滚；拖过头停在两端
+        let k = r.grab(t.y + 10.0);
+        assert!((r.to(t.y + 10.0, k) - 300.0).abs() < 0.01);
+        assert_eq!((r.to(-500.0, k), r.to(5000.0, k)), (0.0, 600.0));
+        // 滑块跟着鼠标走同样的距离
+        let b = Rail { at: r.to(t.y + 60.0, k), ..r };
+        assert!((b.thumb().y - t.y - 50.0).abs() < 0.01);
+        // 按在滑块外面：滑块中间过来
+        let y = 100.0;
+        let b = Rail { at: r.to(y, r.grab(y)), ..r };
+        assert!((b.thumb().y + b.thumb().h / 2.0 - y).abs() < 0.01 || b.at == 0.0);
+        // 内容特别多时滑块仍按得住，两端都到得了
+        let l = Rail { at: 90000.0, max: 90000.0, ..r };
+        assert!(l.thumb().h == 28.0 && l.thumb().y + l.thumb().h <= l.bot);
+    }
     fn it(n: &str, id: &str, p: &str, a: &str) -> Item { Item::new(n, id, p, a) }
 
     #[test]
@@ -2454,7 +2533,7 @@ mod tests {
                 NavItem { x: 60.0, y_top: 126.0, y_bot: 216.0, act: Act::App(c.target.clone()) },
             ],
             tip: None,
-            own_tab: true,
+            own_tab: true, rail: None
         };
         let drag_a = AppsDragKind::Item { group: "G1".into(), item: a.clone(), rows: false, ic: 48.0, size: (100.0, 90.0) };
         // 落在自己原来位置两侧视为无变化
@@ -2485,7 +2564,7 @@ mod tests {
             cells: vec![],
             nav: vec![],
             tip: None,
-            own_tab: true,
+            own_tab: true, rail: None
         };
         let drag_g3 = AppsDragKind::Group { name: "G3".into() };
         assert!(matches!(compute_apps_drop(&drag_g3, (60.0, 106.0), &side_geo, &groups), AppsDrop::GroupAt { idx: 0, sidebar: true, .. }));
@@ -2504,7 +2583,7 @@ mod tests {
             cells: vec![],
             nav: vec![],
             tip: None,
-            own_tab: true,
+            own_tab: true, rail: None
         };
         assert!(matches!(compute_apps_drop(&drag_g1, (320.0, 130.0), &grid_geo, &groups), AppsDrop::GroupAt { idx: 2, sidebar: false, .. }));
         assert!(matches!(compute_apps_drop(&drag_g3, (40.0, 130.0), &grid_geo, &groups), AppsDrop::GroupAt { idx: 0, sidebar: false, .. }));

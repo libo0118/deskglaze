@@ -532,7 +532,7 @@ impl App {
         self.each(|a| a.sync_one(&tray_live));
         // 释放已关闭应用的图标；各屏的 Dock 共用一份缓存，都用不到的才释放。在别的虚拟桌面上的留着，切过去时不用重新读
         let live: Vec<String> = self.rest.iter().map(|v| &v.dock).chain([&self.dock]).flat_map(|d| flat(&d.items).chain(&d.others).map(|i| i.icon_key().into_owned())).collect();
-        let store = self.on_pop(|a| a.panel_id().is_some()) || self.home(|a| a.prefs_mut().is_some_and(|p| p.page.as_deref() == Some(crate::store::PAGE) || p.tab == crate::settings::PLUG));
+        let store = self.on_pop(|a| a.panel_id().is_some()) || self.home(|a| a.prefs_mut().is_some_and(|p| p.page.as_deref() == Some(crate::store::PAGE) || matches!(p.tab, crate::settings::PLUG | crate::settings::ABOUT)));
         let isle = self.live_pics();
         self.icons.retain(|k| k.starts_with("bin:") || self.icons.pic_used(k, &isle) || store && k.starts_with(crate::app::PIC) || live.iter().any(|l| l == k));
     }
@@ -868,7 +868,7 @@ impl App {
                 if !it.wins.is_empty() || it.k == K::Prefs || tray_alive {
                     let on = it.wins.contains(&fg_win);
                     let q = out(R::new(cx, py + ph - c.dock_h / 2.0 - 4.6, 0.0, 0.0));
-                    crate::bar::mark(g, &c, if c.dot_style == 0 { 1 } else { c.dot_style }, (q.x, q.y), c.icon * 0.72, on, pos != 0, false);
+                    crate::bar::mark(g, &c, if c.dot_style == 0 { 1 } else { c.dot_style }, (q.x, q.y), c.icon * 0.72, on, pos != 0, false, it.wins.len());
                 }
                 // 进度条
                 let p = it.wins.iter().filter_map(|h| tk.get(h)).find(|t| t.state != 0);

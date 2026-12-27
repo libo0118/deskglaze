@@ -917,8 +917,8 @@ impl App {
             catch(shape);
             let Some(path) = (if notch { g.notch(shape, neck, rad, false) } else { g.round(shape, rad) }) else { return };
             if let Some(o) = if notch { g.notch(shape, neck, rad, true) } else { Some(path.clone()) } {
-                // 投影随展开加深
-                if p > 0.02 { for k in (1..=6).rev() { g.line_path(&o, rgba(0, 0.055 * p), k as f32 * 4.2); } }
+                // 投影随展开加深。岛本身就是深色的，浓淡、宽窄与面板的投影相当就够，也跟着「阴影」设置走
+                if p > 0.02 { for k in (1..=6).rev() { g.line_path(&o, rgba(0, 0.018 * p * g.shadow), k as f32 * 3.0); } }
                 g.path(&path, base);
                 if !soft { g.line_path(&o, rgba(0xFFFFFF, if notch { 0.09 } else { 0.12 }), 1.0); }
             }
@@ -1187,14 +1187,15 @@ impl App {
                         let n = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
                         g.text(&crate::config::fmt_time("HH:mm", &n), R::new(x, y0 - 4.0, 120.0, 40.0), 31.0, true, Al::L, white);
                         g.text(&crate::config::fmt_time(t!("date.weekday"), &n), R::new(x, y0 + 34.0, 130.0, 18.0), 12.0, false, Al::L, dim);
-                        // 本周：周一到周日，今天高亮
+                        // 本周：今天高亮
                         let (dw, wx) = (((iw - 140.0) / 7.0).min(36.0), r.x + r.w - 18.0);
-                        let today = (n.wDayOfWeek as i32 + 6) % 7;
+                        let ws = crate::center::week_start(self.cfg.week_sun);
+                        let today = crate::center::week_col(n.wDayOfWeek as i32, ws);
                         for k in 0..7 {
                             let q = R::new(wx - (7 - k) as f32 * dw, y0, dw, 50.0);
                             let on = k == today;
                             if on { g.fill(R::new(q.x + (dw - 27.0) / 2.0, q.y + 20.0, 27.0, 27.0), 13.5, vol); }
-                            g.text(crate::lang::tr(crate::center::WEEK_SHORT[(k as usize + 1) % 7]), R::new(q.x, q.y, dw, 18.0), 10.5, false, Al::C, if k > 4 { rgba(0xFFFFFF, 0.4) } else { dim });
+                            g.text(crate::lang::tr(crate::center::WEEK_SHORT[(k as usize + ws) % 7]), R::new(q.x, q.y, dw, 18.0), 10.5, false, Al::C, if matches!((k as usize + ws) % 7, 0 | 6) { rgba(0xFFFFFF, 0.4) } else { dim });
                             g.text(&day_near(&n, k - today).to_string(), R::new(q.x, q.y + 20.0, dw, 27.0), 12.5, on, Al::C, if on { rgba(0, 0.9) } else { white });
                         }
                         // 快捷开关

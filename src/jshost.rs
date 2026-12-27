@@ -6,7 +6,7 @@ use rquickjs::allocator::{Allocator, RustAllocator};
 use rquickjs::context::EvalOptions;
 use rquickjs::{Array, CatchResultExt, Coerced, Context, Ctx, Exception, Function, Object, Persistent, Runtime, Value};
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -62,6 +62,11 @@ const WAIT: usize = 64;
 const TIMERS: usize = 200;
 const SAYS: usize = 100;
 const SETS: usize = 64;
+const HINTS: usize = 32;
+const PEER_PUT: usize = 16 << 10;
+const PEERS: usize = 16;
+/// 插件互相跟着动时，多久通知一次位置
+const PEER_GAP: Duration = Duration::from_millis(16);
 const KEYS: [&str; 6] = ["bar", "sub", "menu", "ui", "island", "control"];
 const UI: usize = 3;
 
@@ -99,7 +104,7 @@ enum Work {
     Run { cmd: String, secs: u32 },
     Fetch { cfg: String, body: Option<String>, head: bool },
     CopyData { class: String, title: Option<String>, dw_data: u64, data: Vec<u8>, reply_at: Option<usize>, reply_dw: Option<u64>, timeout_ms: u32, want_bytes: bool, expect_reply: bool },
-    Pipe { name: String, data: Vec<u8>, message_mode: bool, timeout_ms: u32, want_bytes: bool },
+    Pipe { name: String, data: Vec<u8>, message_mode: bool, write_only: bool, timeout_ms: u32, want_bytes: bool },
     ListPipes { prefix: String },
 }
 struct Job { call: u32, work: Work }
@@ -326,12 +331,13 @@ fn wait_ov(h: HANDLE, ev: HANDLE, ov: &mut OVERLAPPED, deadline: Instant) -> Res
         Err(e) => Err((e.code().0 as u32) & 0xFFFF),
     }
 }
-fn ipc_pipe_exchange(path: &str, data: &[u8], message_mode: bool, timeout_ms: u32) -> (bool, bool, u32, Vec<u8>, bool) {
+fn ipc_pipe_exchange(path: &str, data: &[u8], message_mode: bool, write_only: bool, timeout_ms: u32) -> (bool, bool, u32, Vec<u8>, bool) {
     let wide = wide_z(path);
     let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+    let access = if write_only { GENERIC_WRITE.0 } else { GENERIC_READ.0 | GENERIC_WRITE.0 };
     let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
     let h = loop {
-        match unsafe { CreateFileW(PCWSTR(wide.as_ptr()), GENERIC_READ.0 | GENERIC_WRITE.0, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None) } {
+        match unsafe { CreateFileW(PCWSTR(wide.as_ptr()), access, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None) } {
             Ok(h) => break OwnHandle(h),
             Err(e) => {
                 let code = (e.code().0 as u32) & 0xFFFF;
@@ -349,7 +355,7 @@ fn ipc_pipe_exchange(path: &str, data: &[u8], message_mode: bool, timeout_ms: u3
         return (true, false, unsafe { GetLastError().0 }, vec![], false);
     };
     let ev = OwnHandle(ev);
-    if message_mode {
+    if message_mode && !write_only {
         let mode = PIPE_READMODE_MESSAGE;
         if let Err(e) = unsafe { SetNamedPipeHandleState(h.0, Some(&mode), None, None) } {
             return (true, false, (e.code().0 as u32) & 0xFFFF, vec![], false);
@@ -372,6 +378,7 @@ fn ipc_pipe_exchange(path: &str, data: &[u8], message_mode: bool, timeout_ms: u3
         if n == 0 { return (true, false, ERROR_BROKEN_PIPE.0, vec![], false); }
         sent += n as usize;
     }
+    if write_only { return (true, true, 0, vec![], false); }
     let mut buf = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
     let mut truncated = false;
@@ -416,8 +423,8 @@ fn ipc_pipe_exchange(path: &str, data: &[u8], message_mode: bool, timeout_ms: u3
     }
     (true, true, 0, buf, truncated)
 }
-fn ipc_pipe(path: &str, data: Vec<u8>, message_mode: bool, timeout_ms: u32, want_bytes: bool) -> Answer {
-    let (found, ok, err, bytes, truncated) = ipc_pipe_exchange(path, &data, message_mode, timeout_ms);
+fn ipc_pipe(path: &str, data: Vec<u8>, message_mode: bool, write_only: bool, timeout_ms: u32, want_bytes: bool) -> Answer {
+    let (found, ok, err, bytes, truncated) = ipc_pipe_exchange(path, &data, message_mode, write_only, timeout_ms);
     let (text, b64) = if want_bytes { (String::new(), b64_encode(&bytes)) } else { (String::from_utf8_lossy(&bytes).into_owned(), String::new()) };
     Ok((0, format!(
         "{{\"found\":{found},\"ok\":{ok},\"error\":{err},\"text\":{},\"b64\":{},\"truncated\":{truncated}}}",
@@ -518,19 +525,41 @@ unsafe impl Allocator for Capped {
 // ---------- 一个插件 ----------
 
 struct Timer { id: u32, at: Instant, every: Option<Duration> }
+#[derive(Clone, Debug, PartialEq)]
+struct PeerLayer { name: String, x: f32, y: f32, w: f32, h: f32, hit: bool }
+type PeerMap = Rc<RefCell<HashMap<String, Vec<PeerLayer>>>>;
+type DirtyPeers = Rc<RefCell<Vec<String>>>;
+
+fn peers_json(map: &HashMap<String, Vec<PeerLayer>>, self_id: &str, filter_id: &str) -> String {
+    let mut keys: Vec<&String> = map.keys().filter(|k| k.as_str() != self_id && (filter_id.is_empty() || k.as_str() == filter_id)).collect();
+    keys.sort();
+    let mut items = Vec::new();
+    for pid in keys {
+        if let Some(list) = map.get(pid) {
+            for l in list.iter().filter(|l| l.w >= 1.0 && l.h >= 1.0) {
+                items.push(format!("{{\"id\":{},\"name\":{},\"x\":{:.1},\"y\":{:.1},\"w\":{:.1},\"h\":{:.1},\"hit\":{}}}", quote(pid), quote(&l.name), l.x, l.y, l.w, l.h, l.hit));
+            }
+        }
+    }
+    format!("[{}]", items.join(","))
+}
+
 /// 脚本和宿主共用的部分；只在各接口里短暂借用
 #[derive(Default)]
 struct Shared {
     id: String, dir: PathBuf, data: PathBuf, perms: Vec<String>, rev: u32,
     /// 这一轮写的、上次发出去的
     now: Vec<(usize, String)>, last: [Option<String>; KEYS.len()],
-    says: Vec<String>, sets: Vec<(String, String)>, store: Option<String>, timers: Vec<Timer>, jobs: VecDeque<Job>, busy: usize,
+    says: Vec<String>, sets: Vec<(String, String)>, hints: Vec<(String, String)>, peers: Vec<(String, String)>,
+    peer_layers: PeerMap, peers_dirty: DirtyPeers, want_peers: bool,
+    store: Option<String>, timers: Vec<Timer>, jobs: VecDeque<Job>, busy: usize,
     /// 没人处理的 Promise 错误
     lost: Vec<String>,
 }
 impl Shared {
     fn may(&self, p: &str) -> bool { self.perms.iter().any(|x| x == p) }
-    fn say(&mut self, t: &str, rest: &str) { if self.says.len() < SAYS { self.says.push(format!("{{\"t\":\"{t}\",\"id\":{}{rest}}}", quote(&self.id))); } }
+    /// 这一轮说得太多时不收，返回收没收下
+    fn say(&mut self, t: &str, rest: &str) -> bool { let ok = self.says.len() < SAYS; if ok { self.says.push(format!("{{\"t\":\"{t}\",\"id\":{}{rest}}}", quote(&self.id))); } ok }
     fn fail(&mut self, s: &str) { self.say("error", &format!(",\"text\":{}", quote(&cut(s, 500)))); }
 }
 type Share = Rc<RefCell<Shared>>;
@@ -656,8 +685,8 @@ impl Plug {
                     Work::CopyData { class, title, dw_data, data, reply_at, reply_dw, timeout_ms, want_bytes, expect_reply } => {
                         copy_data(class, title.as_deref(), *dw_data, data.clone(), *reply_at, *reply_dw, *timeout_ms, *want_bytes, *expect_reply)
                     }
-                    Work::Pipe { name, data, message_mode, timeout_ms, want_bytes } => {
-                        ipc_pipe(name, data.clone(), *message_mode, *timeout_ms, *want_bytes)
+                    Work::Pipe { name, data, message_mode, write_only, timeout_ms, want_bytes } => {
+                        ipc_pipe(name, data.clone(), *message_mode, *write_only, *timeout_ms, *want_bytes)
                     }
                     Work::ListPipes { prefix } => ipc_list_pipes(prefix),
                 })).unwrap_or_else(|_| Err("worker panic".into()));
@@ -682,6 +711,7 @@ impl Plug {
         }
         if !o.is_empty() { out.push(format!("{{\"t\":\"out\",\"id\":{}{o}}}", quote(&s.id))); }
         out.extend(s.sets.drain(..).map(|(_, line)| line));
+        out.extend(s.hints.drain(..).map(|(_, line)| line));
         out.append(&mut s.says);
     }
 }
@@ -725,11 +755,78 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
         Ok(())
     })?)?;
     let q = s.clone();
-    o.set("layer", Function::new(c.clone(), move |c: Ctx<'js>, name: String, v: String| -> rquickjs::Result<()> {
+    o.set("layer", Function::new(c.clone(), move |c: Ctx<'js>, name: String, v: String, meta: String| -> rquickjs::Result<()> {
         let mut q = q.borrow_mut();
         if !q.may("layer") { return Err(oops(&c, &(tr("没有权限，请在 plugin.ini 里写上 permissions=", "Permission denied. Add to plugin.ini: permissions=") + "layer"))); }
         if v.len() > PUT { return Err(oops(&c, &tr("内容超过 256 KB", "Content is larger than 256 KB"))); }
-        q.say("layer", &format!(",\"name\":{},\"v\":{v}", quote(&cut(&name, 40))));
+        let short = cut(&name, 40);
+        // 主程序收不到的，也不告诉别的插件
+        if !q.say("layer", &format!(",\"name\":{},\"v\":{v}", quote(&short))) { return Ok(()); }
+        let mut moved = false;
+        {
+            let mut map = q.peer_layers.borrow_mut();
+            if meta.is_empty() {
+                if let Some(list) = map.get_mut(&q.id) {
+                    let before = list.len();
+                    list.retain(|l| l.name != short);
+                    moved = list.len() != before;
+                }
+            } else {
+                let mut it = meta.split(',');
+                let num = |s: Option<&str>, lo: f32, hi: f32| s.and_then(|t| t.parse::<f32>().ok()).filter(|n| n.is_finite()).map(|n| n.clamp(lo, hi));
+                let (nx, ny, nw, nh) = (num(it.next(), -20000.0, 20000.0), num(it.next(), -20000.0, 20000.0), num(it.next(), 0.0, 20000.0), num(it.next(), 0.0, 20000.0));
+                let nhit = it.next().and_then(|t| match t { "1" => Some(true), "0" => Some(false), _ => None });
+                let list = map.entry(q.id.clone()).or_default();
+                if let Some(item) = list.iter_mut().find(|l| l.name == short) {
+                    let prev = item.clone();
+                    if let Some(x) = nx { item.x = x; }
+                    if let Some(y) = ny { item.y = y; }
+                    if let Some(w) = nw { item.w = w; }
+                    if let Some(h) = nh { item.h = h; }
+                    if let Some(hit) = nhit { item.hit = hit; }
+                    moved = *item != prev;
+                } else if list.len() < 16 {
+                    list.push(PeerLayer { name: short, x: nx.unwrap_or(0.0), y: ny.unwrap_or(0.0), w: nw.unwrap_or(0.0), h: nh.unwrap_or(0.0), hit: nhit.unwrap_or(true) });
+                    moved = true;
+                }
+            }
+        }
+        if moved {
+            let id = q.id.clone();
+            let mut dirty = q.peers_dirty.borrow_mut();
+            if !dirty.iter().any(|x| x == &id) { dirty.push(id); }
+        }
+        Ok(())
+    })?)?;
+    let q = s.clone();
+    o.set("peers", Function::new(c.clone(), move |c: Ctx<'js>, filter: String| -> rquickjs::Result<String> {
+        let q = q.borrow();
+        if !q.may("layer") { return Err(oops(&c, &(tr("没有权限，请在 plugin.ini 里写上 permissions=", "Permission denied. Add to plugin.ini: permissions=") + "layer"))); }
+        let out = peers_json(&q.peer_layers.borrow(), &q.id, filter.trim());
+        Ok(out)
+    })?)?;
+    let q = s.clone();
+    o.set("wantPeers", Function::new(c.clone(), move |on: bool| { q.borrow_mut().want_peers = on; })?)?;
+    let q = s.clone();
+    o.set("send", Function::new(c.clone(), move |c: Ctx<'js>, to: String, v: String| -> rquickjs::Result<()> {
+        let mut q = q.borrow_mut();
+        if !q.may("layer") { return Err(oops(&c, &(tr("没有权限，请在 plugin.ini 里写上 permissions=", "Permission denied. Add to plugin.ini: permissions=") + "layer"))); }
+        if v.len() > PEER_PUT { return Err(oops(&c, &tr("消息内容超过 16 KB", "Message is larger than 16 KB"))); }
+        let target = cut(to.trim(), 40);
+        if !target.is_empty() && q.peers.len() < PEERS { q.peers.push((target, v)); }
+        Ok(())
+    })?)?;
+    let q = s.clone();
+    o.set("hints", Function::new(c.clone(), move |c: Ctx<'js>, k: String, v: String| -> rquickjs::Result<()> {
+        if !crate::plugin::write_key(&k) { return Ok(()); }
+        if v.len() > 32 * 1024 { return Err(oops(&c, &tr("下拉建议太大", "Too many hint bytes"))); }
+        let mut s = q.borrow_mut();
+        let line = format!("{{\"t\":\"hints\",\"id\":{},\"rev\":{},\"k\":{},\"list\":{v}}}", quote(&s.id), s.rev, quote(&k));
+        if let Some(entry) = s.hints.iter_mut().find(|entry| entry.0 == k) { entry.1 = line; }
+        else {
+            if s.hints.len() >= HINTS { return Ok(()); }
+            s.hints.push((k, line));
+        }
         Ok(())
     })?)?;
     // 先取文字再借用：取的时候可能运行脚本里的 getter
@@ -797,12 +894,13 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
         let req_text: Option<String> = cfg.get("text")?;
         let req_b64: Option<String> = cfg.get("b64")?;
         let message_mode: bool = cfg.get::<_, Option<bool>>("messageMode")?.unwrap_or(true);
+        let write_only: bool = cfg.get::<_, Option<bool>>("writeOnly")?.unwrap_or(false);
         let timeout_ms: f64 = cfg.get::<_, Option<f64>>("timeout")?.unwrap_or(1500.0);
         let want_bytes: bool = cfg.get::<_, Option<bool>>("wantBytes")?.unwrap_or(false);
         add(&q, "ipc", call, || {
             let name = pipe_path(&name)?;
             let data = parse_ipc_payload(req_text, req_b64)?;
-            Ok(Work::Pipe { name, data, message_mode, timeout_ms: parse_ipc_timeout(timeout_ms), want_bytes })
+            Ok(Work::Pipe { name, data, message_mode, write_only, timeout_ms: parse_ipc_timeout(timeout_ms), want_bytes })
         }).map_err(|e| oops(&c, &e))
     })?)?;
     let q = s.clone();
@@ -866,15 +964,25 @@ const toBytes = x => x instanceof Uint8Array ? x : ArrayBuffer.isView(x) ? new U
 const desk = {
   lang: i.lang, dark: !!i.dark, api: i.api, settings: i.sets ?? {},
   bar: v => put(0, v), sub: v => put(1, text(v)), menu: v => list(2, v), panel: v => list(3, v), island: v => put(4, v), control: v => put(5, v),
-  layer: (name, v) => n.layer(S(name), stringify(v ?? null)),
+  layer: (name, v) => {
+    const m = v == null || typeof v !== 'object' ? '' : `${v.x ?? ''},${v.y ?? ''},${v.w ?? ''},${v.h ?? ''},${v.hit === undefined ? '' : (v.hit ? 1 : 0)}`;
+    n.layer(S(name), stringify(v ?? null), m);
+  },
+  peers: (id = '') => parse(n.peers(text(id))),
+  send: (to, v) => n.send(S(to), stringify(v === undefined ? null : v) ?? 'null'),
+  hints: (k, v) => n.hints(S(k), stringify(Array.isArray(v) ? v : []) ?? '[]'),
   notify: v => { if (typeof v !== 'object' || !v) v = { title: v }; n.notify(text(v.title), text(v.sub), text(v.icon)); },
   open: (t, a) => n.open(text(t), text(a)),
   set: (k, v) => n.set(S(k), v == null ? '' : typeof v === 'boolean' ? (v ? '1' : '0') : S(v)),
   on(name, fn) {
     if (typeof fn !== 'function') throw new TypeError('function expected');
+    if (name === 'peers') n.wantPeers(true);
     if (!on.has(name)) on.set(name, []);
     on.get(name).push(fn);
-    return () => { on.set(name, on.get(name).filter(f => f !== fn)); };
+    return () => {
+      on.set(name, on.get(name).filter(f => f !== fn));
+      if (name === 'peers' && !on.get(name).length) n.wantPeers(false);
+    };
   },
   storage: {
     get: (k, d) => has(k) ? data[k] : d,
@@ -901,12 +1009,13 @@ const desk = {
     },
     pipe(o = {}) {
       const wantBytes = o.encoding === 'bytes';
+      const writeOnly = !!o.writeOnly;
       let reqText = null, reqB64 = null;
       if (o.data != null) reqB64 = b64enc(toBytes(o.data));
       else reqText = o.text == null ? '' : S(o.text);
-      return call(id => n.pipe(id, { name: S(o.name ?? ''), text: reqText, b64: reqB64, messageMode: o.messageMode !== false, timeout: o.timeout == null ? 1500 : Number(o.timeout), wantBytes: wantBytes })).then(r => {
+      return call(id => n.pipe(id, { name: S(o.name ?? ''), text: reqText, b64: reqB64, messageMode: o.messageMode !== false, writeOnly, timeout: o.timeout == null ? 1500 : Number(o.timeout), wantBytes: wantBytes })).then(r => {
         const p = parse(r.body);
-        return { found: p.found, ok: p.ok, error: p.error, text: p.text, bytes: wantBytes && p.ok ? b64dec(p.b64) : null, truncated: p.truncated };
+        return { found: p.found, ok: p.ok, error: p.error, text: p.text, bytes: wantBytes && p.ok && !writeOnly ? b64dec(p.b64) : null, truncated: p.truncated };
       });
     },
     listPipes: prefix => call(id => n.listPipes(id, S(prefix ?? ''))).then(r => parse(r.body)),
@@ -966,7 +1075,7 @@ impl Door {
         Ok(())
     }
 }
-struct Host { list: Vec<Plug>, /** 只用来拆主程序发来的 JSON */ sort: Context, tx: Door, hr: isize, out: Vec<String>, gen: u32 }
+struct Host { list: Vec<Plug>, /** 只用来拆主程序发来的 JSON */ sort: Context, tx: Door, hr: isize, out: Vec<String>, gen: u32, peer_layers: PeerMap, peers_dirty: DirtyPeers, /** 回调里又动了图层，下一次通知的时间 */ peers_at: Option<Instant> }
 impl Drop for Host {
     fn drop(&mut self) {
         unsafe {
@@ -982,10 +1091,16 @@ impl Host {
         let ev = unsafe { CreateEventW(None, false, false, None) }.map(|h| h.0 as isize).unwrap_or(0);
         // 仅在短定时 (< 40ms) 时启用高精度等待，平时不改系统全局时钟精度
         let hr = unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }.map(|h| h.0 as isize).unwrap_or(0);
-        Some((Host { list: vec![], sort, tx: Door { tx, ev: Arc::new(Wake(ev)) }, hr, out: vec![], gen: 0 }, rx))
+        Some((Host { list: vec![], sort, tx: Door { tx, ev: Arc::new(Wake(ev)) }, hr, out: vec![], gen: 0, peer_layers: PeerMap::default(), peers_dirty: DirtyPeers::default(), peers_at: None }, rx))
     }
     fn at(&mut self, id: &str) -> Option<&mut Plug> { self.list.iter_mut().find(|p| p.s.borrow().id == id) }
-    fn unload(&mut self, id: &str) { self.list.retain(|p| p.s.borrow().id != id); }
+    fn unload(&mut self, id: &str) {
+        self.list.retain(|p| p.s.borrow().id != id);
+        if self.peer_layers.borrow_mut().remove(id).is_some() {
+            let mut d = self.peers_dirty.borrow_mut();
+            if !d.iter().any(|x| x == id) { d.push(id.into()); }
+        }
+    }
     fn line(&mut self, l: &str) {
         // (类型, 标识, 事件名, 事件内容或数据目录, 载入时的字段)
         let got = self.sort.with(|c| {
@@ -1004,10 +1119,10 @@ impl Host {
             "load" => {
                 self.unload(&id);
                 self.gen += 1;
-                let s = Shared { id: id.clone(), dir: dir.into(), data: data.into(), perms, rev, ..Default::default() };
+                let s = Shared { id: id.clone(), dir: dir.into(), data: data.into(), perms, rev, peer_layers: self.peer_layers.clone(), peers_dirty: self.peers_dirty.clone(), ..Default::default() };
                 match Plug::new(l, &file, s, self.gen) {
                     Ok(p) => self.list.push(p),
-                    Err(e) => { let mut s = Shared { id, ..Default::default() }; s.fail(&e); self.out.append(&mut s.says); }
+                    Err(e) => { self.unload(&id); let mut s = Shared { id, ..Default::default() }; s.fail(&e); self.out.append(&mut s.says); }
                 }
             }
             "unload" => self.unload(&id),
@@ -1025,17 +1140,56 @@ impl Host {
         }
         true
     }
-    /// 一轮的收尾：到期的定时器、联网、输出
+    /// 一轮的收尾：到期的定时器、同宿主图层插件联动消息、联网、输出
     fn settle(&mut self) {
         for p in &mut self.list {
             if p.due().is_some_and(|t| t <= Instant::now()) { p.tick(); }
+        }
+        // 先说谁动了，回调里发的消息赶得上下面的分发
+        if self.peers_at.is_none_or(|t| t <= Instant::now()) {
+            let moved: Vec<String> = self.peers_dirty.borrow_mut().drain(..).collect();
+            if !moved.is_empty() {
+                let snap = self.peer_layers.borrow().clone();
+                for p in &mut self.list {
+                    if p.strikes >= STRIKES { continue; }
+                    let want = { let s = p.s.borrow(); (s.want_peers && s.may("layer") && moved.iter().any(|m| m != &s.id)).then(|| s.id.clone()) };
+                    if let Some(id) = want { p.event("peers", &peers_json(&snap, &id, "")); }
+                }
+            }
+            self.peers_at = None;
+        }
+        for _ in 0..2 {
+            let mut batch: Vec<(String, String, String)> = Vec::new();
+            for p in &mut self.list {
+                let mut s = p.s.borrow_mut();
+                if p.strikes >= STRIKES || !s.may("layer") { s.peers.clear(); continue; }
+                let from = s.id.clone();
+                batch.extend(s.peers.drain(..).map(|(to, data)| (from.clone(), to, data)));
+            }
+            if batch.is_empty() { break; }
+            for (from, to, data) in batch {
+                let payload = format!("{{\"from\":{},\"data\":{data}}}", quote(&from));
+                for p in &mut self.list {
+                    if p.strikes >= STRIKES { continue; }
+                    let hit = { let s = p.s.borrow(); s.id != from && s.may("layer") && (to == "*" || to == s.id) };
+                    if hit { p.event("peer", &payload); }
+                }
+            }
+        }
+        for p in &mut self.list {
+            p.s.borrow_mut().peers.clear();
             if p.strikes >= STRIKES { p.s.borrow_mut().fail(&tr("连续超时，已停止这个插件", "Stopped after repeated timeouts")); }
             p.pump(&self.tx);
             p.flush(&mut self.out);
         }
-        self.list.retain(|p| p.strikes < STRIKES);
+        // 停掉的插件，它的图层位置也不留
+        let dead: Vec<String> = self.list.iter().filter(|p| p.strikes >= STRIKES).map(|p| p.s.borrow().id.clone()).collect();
+        for id in dead { self.unload(&id); }
+        if self.peers_dirty.borrow().is_empty() { self.peers_at = None; }
+        else if self.list.iter().any(|p| p.s.borrow().want_peers) { self.peers_at.get_or_insert_with(|| Instant::now() + PEER_GAP); }
+        else { self.peers_dirty.borrow_mut().clear(); self.peers_at = None; }
     }
-    fn due(&self) -> Option<Instant> { self.list.iter().filter_map(Plug::due).min() }
+    fn due(&self) -> Option<Instant> { self.list.iter().filter_map(Plug::due).chain(self.peers_at).min() }
     fn drain(&mut self, rx: &Receiver<Msg>, first: Msg) -> bool {
         if !self.take(first) { return false; }
         for _ in 0..64 { let Ok(m) = rx.try_recv() else { break }; if !self.take(m) { return false; } }
@@ -1472,5 +1626,82 @@ mod tests {
         let o = t.wait();
         th.join().unwrap();
         assert_eq!(o, r#"{"t":"out","id":"a","sub":"true:true:got:ping:false"}"#);
+    }
+    #[test]
+    fn ipc_pipe_write_only() {
+        use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT};
+        use windows::Win32::Storage::FileSystem::PIPE_ACCESS_INBOUND;
+        let short = format!("deskglaze_ipc_wo_{}", std::process::id());
+        let full = format!(r"\\.\pipe\{short}");
+        let wname = wide_z(&full);
+        let (tx, rx) = channel();
+        let (dtx, drx) = channel();
+        let th = std::thread::spawn(move || unsafe {
+            let h = CreateNamedPipeW(PCWSTR(wname.as_ptr()), PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 0, 4096, 0, None);
+            assert!(!h.is_invalid());
+            tx.send(()).unwrap();
+            let _ = ConnectNamedPipe(h, None);
+            let mut b = [0u8; 256];
+            let mut n = 0u32;
+            let _ = ReadFile(h, Some(&mut b), Some(&mut n), None);
+            dtx.send(String::from_utf8_lossy(&b[..n as usize]).into_owned()).unwrap();
+            let _ = CloseHandle(h);
+        });
+        rx.recv().unwrap();
+        let mut t = T::new("ipc_wo");
+        t.load("a", &format!(r#"
+            (async () => {{
+                const rw = await desk.ipc.pipe({{ name: '{short}', text: 'x', messageMode: false, writeOnly: false }});
+                const wo = await desk.ipc.pipe({{ name: '{short}', text: 'hello\r\n', messageMode: true, writeOnly: true, encoding: 'bytes' }});
+                desk.sub(`${{rw.error}}:${{wo.ok}}:${{wo.bytes === null}}`);
+            }})();
+        "#), "\"ipc\"");
+        let o = t.wait();
+        let got = drx.recv().unwrap();
+        th.join().unwrap();
+        assert_eq!(got, "hello\r\n");
+        assert_eq!(o, r#"{"t":"out","id":"a","sub":"5:true:true"}"#);
+    }
+    #[test]
+    fn peer_messages() {
+        let mut t = T::new("peer_messages");
+        t.load("a", "const log = []; desk.on('peer', ({ from, data }) => { log.push(from + ':' + data.t); desk.sub(log.join(',')); if (data.t === 'ping') desk.send(from, { t: 'pong' }); }); desk.on('act', e => { if (e.act === 'hi') desk.send('b', { t: 'hello' }); if (e.act === 'all') desk.send('*', { t: 'broadcast' }); if (e.act === 'loop') desk.send('b', { t: 'ping' }); });", "\"layer\"");
+        t.load("b", "const log = []; desk.on('peer', ({ from, data }) => { log.push(from + ':' + data.t); desk.sub(log.join(',')); if (data.t === 'hello') desk.send(from, { t: 'welcome' }); if (data.t === 'ping') desk.send(from, { t: 'ping' }); });", "\"layer\"");
+        t.load("c", "desk.on('peer', () => desk.sub('nope')); desk.on('act', () => desk.send('a', { t: 'bad' }));", "");
+        // 定向请求与同轮回复
+        let o = t.act("a", "hi");
+        assert!(o.contains(r#""id":"b","sub":"a:hello""#) && o.contains(r#""id":"a","sub":"b:welcome""#), "{o}");
+        // 广播只发给其他带 layer 权限的插件，不回显给自己也不发给无 layer 权限的 c
+        let o = t.act("a", "all");
+        assert!(o.contains(r#""id":"b","sub":"a:hello,a:broadcast""#) && !o.contains(r#""id":"a""#) && !o.contains(r#""id":"c""#), "{o}");
+        // 无 layer 权限调用 desk.send 被拒绝
+        assert!(t.act("c", "x").contains("permissions=layer"));
+        // 互相无限回显在 2 轮上限内安全收敛
+        let o = t.act("a", "loop");
+        assert!(o.contains(r#""id":"b""#) && o.contains(r#""id":"a""#) && !o.contains("\"error\""), "{o}");
+        // 同宿主图层快照：订阅 peers 的插件可实时感知其他插件图层位移与移除，未订阅者零唤醒
+        t.load("a", "desk.on('act', e => { if (e.act === 'put') desk.layer('pet0', { x: 100, y: 200, w: 80, h: 70, hit: true }); if (e.act === 'mv') desk.layer('pet0', { x: 145 }); if (e.act === 'del') desk.layer('pet0', null); });", "\"layer\"");
+        t.load("b", "desk.on('peers', list => desk.sub('p:' + list.map(l => `${l.id}/${l.name}@${l.x},${l.y},${l.w}`).join('|'))); desk.on('act', () => desk.sub('q:' + desk.peers('a').length));", "\"layer\"");
+        assert!(t.act("a", "put").contains(r#""id":"b","sub":"p:a/pet0@100,200,80""#));
+        assert!(t.act("a", "mv").contains(r#""id":"b","sub":"p:a/pet0@145,200,80""#));
+        assert!(t.act("b", "q").contains(r#""sub":"q:1""#));
+        assert!(t.act("a", "del").contains(r#""id":"b","sub":"p:""#));
+    }
+    #[test]
+    fn peer_layers_follow() {
+        let mut t = T::new("peer_follow");
+        // b 跟着 a 动，还在回调里发消息；c 看着 b。取消订阅后不再收到
+        t.load("a", "desk.on('peer', e => desk.sub('m:' + e.data)); desk.on('act', e => { if (e.act === 'flood') for (let i = 0; i < 200; i++) console.log(i); desk.layer('p', { x: e.act === 'flood' ? 99 : 7, y: 0, w: 10, h: 10 }); });", "\"layer\"");
+        t.load("b", "desk.on('peers', l => { const a = l.find(p => p.id === 'a'); if (a) { desk.layer('q', { x: a.x + 1, y: 0, w: 10, h: 10 }); desk.send('a', a.x); } });", "\"layer\"");
+        t.load("c", "const off = desk.on('peers', l => desk.sub(l.map(p => p.id + p.x).join())); desk.on('act', off);", "\"layer\"");
+        assert!(t.act("a", "go").contains(r#""id":"a","sub":"m:7""#));
+        let (t0, mut o) = (Instant::now(), String::new());
+        while !o.contains("a7,b8") && t0.elapsed() < Duration::from_secs(5) { o += &t.wait(); }
+        assert!(o.contains(r#""id":"c","sub":"a7,b8""#), "{o}");
+        // 说得太多、主程序收不到的那次，别的插件也不知道
+        assert!(!t.act("a", "flood").contains("a99"));
+        assert!(t.h.peers_at.is_none() && t.h.due().is_none());
+        t.act("c", "off");
+        assert!(!t.h.at("c").unwrap().s.borrow().want_peers && t.h.at("b").unwrap().s.borrow().want_peers);
     }
 }

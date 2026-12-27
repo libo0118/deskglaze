@@ -24,7 +24,7 @@ pub(crate) const QUEUE: usize = 256;
 #[derive(Debug, Default, PartialEq)]
 pub struct Out { pub bar: Option<Line>, pub sub: Option<String>, pub menu: Option<Vec<Line>>, pub ui: Option<Vec<El>>, pub isle: Option<Option<El>>, /** 控制中心里的内容 */ pub ctl: Option<Option<El>> }
 #[derive(Debug, PartialEq)]
-pub enum What { Out(Box<Out>), Note(String, String, u32), Open(String, String), /** 脚本回写自己的设置：(版本, 键, 值) */ Set(u32, String, String), Log(String, String), Err(String), /** 搜索结果：第几次问的 */ Found(u32, Vec<crate::seek::Found>), /** 改一块图层 */ Layer(crate::layer::Put), /** 子进程没了 */ Dead }
+pub enum What { Out(Box<Out>), Note(String, String, u32), Open(String, String), /** 脚本回写自己的设置：(版本, 键, 值) */ Set(u32, String, String), /** 文本设置项的下拉建议：(版本, 键, [(显示名, 值)]) */ Hints(u32, String, Vec<(String, String)>), Log(String, String), Err(String), /** 搜索结果：第几次问的 */ Found(u32, Vec<crate::seek::Found>), /** 改一块图层 */ Layer(crate::layer::Put), /** 子进程没了 */ Dead }
 #[derive(Debug, PartialEq)]
 pub struct Msg { pub id: String, pub what: What }
 /// 同一个子进程中也会重载、重置单个插件。版本和待收消息在同一把锁下更新。
@@ -47,18 +47,26 @@ impl Inbox {
         fields.clone_into(cached);
         self.queue.retain(|(_, m)| match &m.what {
             What::Set(_, k, v) if m.id == id => crate::plugin::check_write(fields, k, v).is_some(),
+            What::Hints(_, k, _) if m.id == id => fields.iter().any(|f| f.key == *k && f.ctl == crate::plugin::Ctl::Text),
             _ => true,
         });
     }
     fn forget(&mut self, id: &str) {
         self.fields.remove(id);
-        self.queue.retain(|(_, m)| m.id != id || !matches!(m.what, What::Set(..)));
+        self.queue.retain(|(_, m)| m.id != id || !matches!(m.what, What::Set(..) | What::Hints(..)));
     }
     fn receive(&mut self, gen: u32, m: Msg) -> bool {
-        if let What::Set(rev, k, v) = &m.what {
-            let Some((current, fields)) = self.fields.get(&m.id) else { return false };
-            // 先校验再合并，否则一个坏值会挤掉前一个合法值。
-            if rev != current || crate::plugin::check_write(fields, k, v).is_none() { return false; }
+        match &m.what {
+            What::Set(rev, k, v) => {
+                let Some((current, fields)) = self.fields.get(&m.id) else { return false };
+                // 先校验再合并，否则一个坏值会挤掉前一个合法值。
+                if rev != current || crate::plugin::check_write(fields, k, v).is_none() { return false; }
+            }
+            What::Hints(rev, k, _) => {
+                let Some((current, fields)) = self.fields.get(&m.id) else { return false };
+                if rev != current || !fields.iter().any(|f| f.key == *k && f.ctl == crate::plugin::Ctl::Text) { return false; }
+            }
+            _ => {}
         }
         push(&mut self.queue, gen, m)
     }
@@ -99,7 +107,7 @@ fn text(v: &IJsonValue) -> Option<String> {
 fn word(o: &JsonObject, k: &str) -> String { get(o, k).and_then(|v| text(&v)).unwrap_or_default() }
 fn list(v: &IJsonValue, max: usize) -> Vec<JsonObject> { v.GetArray().map(|a| (0..a.Size().unwrap_or(0)).filter_map(|i| a.GetObjectAt(i).ok()).take(max).collect()).unwrap_or_default() }
 
-const KEYS: [&str; 32] = ["right", "sub", "value", "icon", "color", "open", "args", "act", "check", "dim", "bold", "fit", "size", "cols", "data", "labels", "level", "refresh", "min", "max", "step", "options", "w", "draw", "bare", "live", "aux_icon", "aux_act", "aux_open", "aux_args", "copy", "drop"];
+const KEYS: [&str; 35] = ["right", "sub", "value", "icon", "color", "open", "args", "act", "check", "dim", "bold", "fit", "size", "cols", "data", "labels", "level", "refresh", "min", "max", "step", "options", "w", "draw", "bare", "live", "aux_icon", "aux_act", "aux_open", "aux_args", "copy", "drop", "preview_act", "sel_act", "esc_act"];
 /// 画布的指令：一整段，或一条一个的数组。数组里的分号换成全角，一条不会变成两条
 fn ops(v: &IJsonValue) -> Option<String> {
     let Ok(a) = v.GetArray() else { return text(v) };
@@ -185,6 +193,27 @@ pub fn parse(s: &str) -> Option<Msg> {
             return Some(Msg { id, what: What::Set(rev as u32, k, v.chars().take(2048).collect()) });
         }
         "log" => What::Log(short("level", 8), short("text", 500)),
+        "hints" => {
+            let id = get(&o, "id")?.GetString().ok()?.to_string();
+            let rev = get(&o, "rev")?.GetNumber().ok()?;
+            let k = get(&o, "k")?.GetString().ok()?.to_string();
+            if id.is_empty() || rev != rev as u32 as f64 || !crate::plugin::write_key(&k) { return None; }
+            let arr = get(&o, "list")?.GetArray().ok()?;
+            let clean = |s: String, n: usize| s.chars().filter(|c| !c.is_control()).take(n).collect::<String>();
+            let mut items = Vec::new();
+            for i in 0..arr.Size().unwrap_or(0).min(128) {
+                if items.len() >= 16 { break; }
+                let Ok(it) = arr.GetObjectAt(i) else { continue };
+                let Some(lv) = get(&it, "label").filter(|v| v.ValueType().ok() == Some(JsonValueType::String)) else { continue };
+                let Some(vv) = get(&it, "value").filter(|v| v.ValueType().ok() == Some(JsonValueType::String)) else { continue };
+                let (Ok(ls), Ok(vs)) = (lv.GetString(), vv.GetString()) else { continue };
+                let label = clean(ls.to_string(), 48).trim().to_string();
+                if label.is_empty() { continue; }
+                let value = clean(vs.to_string(), 300);
+                items.push((label, value));
+            }
+            return Some(Msg { id, what: What::Hints(rev as u32, k, items) });
+        }
         "layer" => What::Layer(layer(&o)),
         "error" => What::Err(short("text", 500)),
         "results" => What::Found(word(&o, "n").parse().ok()?, get(&o, "list").map(|v| list(&v, crate::seek::MOST).iter().filter_map(found).collect()).unwrap_or_default()),
@@ -223,6 +252,11 @@ fn push(v: &mut Vec<(u32, Msg)>, gen: u32, m: Msg) -> bool {
             let old = v.iter_mut().rev().find_map(|x| match &mut x.1.what { What::Set(r, ok, ov) if x.0 == gen && x.1.id == id && *r == rev && *ok == k => Some(ov), _ => None });
             if let Some(ov) = old { *ov = val; return false; }
             What::Set(rev, k, val)
+        }
+        What::Hints(rev, k, items) => {
+            let old = v.iter_mut().rev().find_map(|x| match &mut x.1.what { What::Hints(r, ok, ov) if x.0 == gen && x.1.id == id && *r == rev && *ok == k => Some(ov), _ => None });
+            if let Some(ov) = old { *ov = items; return false; }
+            What::Hints(rev, k, items)
         }
         w => w,
     };
@@ -455,6 +489,39 @@ mod tests {
         i.queue.clear();
         assert!(!i.receive(1, write("a", a, "label")));
         assert!(i.receive(1, write("a", a, "sw")));
+    }
+    #[test]
+    fn hints() {
+        let m = parse(r#"{"t":"hints","id":"a","rev":1,"k":"cmd","list":[{"label":"Auto\n","value":""},{"label":"Tool","value":"tool\t1"},{"label":"   ","value":"ws"},{"label":123,"value":"num"},{"label":"","value":"skip"},{"label":"Bad","value":{}}]}"#).unwrap();
+        let What::Hints(1, k, list) = m.what else { panic!() };
+        assert_eq!(k, "cmd");
+        assert_eq!(list, [("Auto".into(), String::new()), ("Tool".into(), "tool1".into())]);
+        for bad in [
+            r#"{"t":"hints","id":"a","rev":1,"k":"","list":[]}"#,
+            r#"{"t":"hints","id":"a","rev":1,"k":":bad","list":[]}"#,
+            r#"{"t":"hints","id":"a","rev":1.5,"k":"cmd","list":[]}"#,
+            r#"{"t":"hints","id":"a","rev":1,"k":"cmd","list":"bad"}"#,
+            r#"{"t":"hints","id":"a","rev":1,"k":"cmd"}"#,
+        ] {
+            assert!(parse(bad).is_none(), "{bad}");
+        }
+        let many = format!(r#"{{"t":"hints","id":"a","rev":1,"k":"cmd","list":[{}]}}"#, vec![format!(r#"{{"label":"{}","value":"{}"}}"#, "L".repeat(60), "V".repeat(350)); 20].join(","));
+        let What::Hints(1, _, list) = parse(&many).unwrap().what else { panic!() };
+        assert_eq!((list.len(), list[0].0.len(), list[0].1.len()), (16, 48, 300));
+        let mut q = vec![];
+        assert!(push(&mut q, 1, parse(r#"{"t":"hints","id":"a","rev":1,"k":"cmd","list":[{"label":"One","value":"1"}]}"#).unwrap()));
+        assert!(!push(&mut q, 1, parse(r#"{"t":"hints","id":"a","rev":1,"k":"cmd","list":[{"label":"Two","value":"2"}]}"#).unwrap()));
+        assert_eq!(q.len(), 1);
+        assert!(matches!(&q[0].1.what, What::Hints(1, k, v) if k == "cmd" && v == &[("Two".into(), "2".into())]));
+        let fields = [crate::plugin::field("cmd | 命令 | text").unwrap(), crate::plugin::field("sw | 开关 | switch 0").unwrap()];
+        let mut inbox = Inbox::default();
+        let rev = inbox.register("a", &fields);
+        let hint = |r, k: &str| Msg { id: "a".into(), what: What::Hints(r, k.into(), vec![("X".into(), "x".into())]) };
+        assert!(!inbox.receive(1, hint(rev, "sw")));
+        assert!(!inbox.receive(1, hint(rev + 1, "cmd")));
+        assert!(inbox.receive(1, hint(rev, "cmd")));
+        inbox.forget("a");
+        assert!(inbox.queue.is_empty());
     }
     #[test]
     fn opening() {

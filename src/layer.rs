@@ -18,6 +18,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const MOST: usize = 16;
 /// 多久看一次周围的布局（毫秒）
 const LOOK: u32 = 120;
+/// 左键已经松开、却一直没收到松开消息，等这么久再补（毫秒）
+const LOST: u128 = 220;
 
 /// 要改的几项；gone 是拿掉
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -37,7 +39,7 @@ pub struct Layer {
     /// 上次告诉插件的鼠标位置，不在附近时为空
     met: Option<(f32, f32)>,
     /// 要重画：内容变了，或者图片还没读好
-    dirty: bool, down: bool, over: bool, moved: Instant,
+    dirty: bool, down: bool, over: bool, moved: Instant, down_at: Instant,
 }
 impl Layer {
     /// 样子变了就换一个窗口：穿透、玻璃都是建窗口时定下的
@@ -51,7 +53,8 @@ impl Layer {
     fn high(&self, s: f32, tall: i32) -> i32 { ((self.size.1 * s).ceil() as i32).max(if self.deep { 0 } else { tall }) }
     fn renew(&mut self, g: &Gfx, scale: f32) { if let Some(s) = Self::window(g, scale, self.hit, self.deep, self.glass.is_some()) { (self.surf, self.dirty) = (s, true); } }
     fn new(g: &Gfx, plug: &str, name: &str, scale: f32) -> Option<Layer> {
-        Some(Layer { plug: plug.into(), name: name.into(), surf: Self::window(g, scale, true, false, false)?, at: (0.0, 0.0), size: (0.0, 0.0), draw: vec![], hit: true, deep: false, glass: None, near: 0.0, met: None, dirty: true, down: false, over: false, moved: Instant::now() })
+        let now = Instant::now();
+        Some(Layer { plug: plug.into(), name: name.into(), surf: Self::window(g, scale, true, false, false)?, at: (0.0, 0.0), size: (0.0, 0.0), draw: vec![], hit: true, deep: false, glass: None, near: 0.0, met: None, dirty: true, down: false, over: false, moved: now, down_at: now })
     }
 }
 
@@ -82,15 +85,22 @@ impl App {
             if l.surf.shown.get() && l.surf.h != l.high(scale, tall) { l.dirty = true; }
             if full && l.surf.shown.get() { l.surf.show(false); l.dirty = true; }
         }
-        let (now, wins) = (self.space(), if self.plugins.wants_layout() { self.space_wins() } else { String::new() });
+        let now = self.space();
+        let wins = if self.plugins.wants_layout() { self.space_wins() } else { String::new() };
         self.plugins.space(&now, &wins);
         self.layer_near();
         self.layer_draw();
     }
-    /// 关掉的、重新载入的插件，它的图层都收掉
+    /// 关掉的、重新载入的插件，它的图层都收掉，用过的图也不留
     fn layer_clean(&mut self) {
         let born = std::mem::take(&mut self.plugins.born);
+        let before = self.layers.len();
         self.layers.retain(|l| !born.contains(&l.plug) && self.plugins.list.iter().any(|p| p.on && p.id == l.plug));
+        if (self.layers.len() < before || !born.is_empty()) && self.pop.is_none() {
+            let live = self.live_pics();
+            self.icons.drop_pics(self.prefs.is_some(), &live);
+            self.timer(T_TRIM, 5000);
+        }
     }
 
     /// 周围的布局。看不见的不写：全屏、自动隐藏收起了的
@@ -119,18 +129,31 @@ impl App {
         }
         o
     }
-    /// 看得见的窗口的位置，没有标题和程序名。去掉系统留的隐形边框
+    /// 看得见的窗口的位置，没有标题和程序名。去掉系统留的隐形边框；按真实屏幕从前到后（Z 序）排列，并过滤被前方单窗或多窗完全盖住的后台窗
     fn space_wins(&self) -> String {
         let (s, q) = (self.scale, self.screen);
-        self.wins.iter().filter_map(|w| {
+        let z_rank = win_z_ranks();
+        let mut ordered: Vec<(usize, isize, RECT)> = self.wins.iter().filter_map(|w| {
             let (h, mut r) = (crate::tasks::hw(w.hwnd), RECT::default());
             unsafe {
                 if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || crate::tasks::cloaked(h) != 0 { return None; }
                 if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as _, size_of::<RECT>() as u32).is_err() { GetWindowRect(h, &mut r).ok()?; }
             }
             if r.right <= q.left || r.left >= q.right || r.bottom <= q.top || r.top >= q.bottom || r.right <= r.left || r.bottom <= r.top { return None; }
-            Some(format!("{{\"id\":\"{:x}\",{}}}", w.hwnd, rect((r.left - q.left) as f32 / s, (r.top - q.top) as f32 / s, (r.right - r.left) as f32 / s, (r.bottom - r.top) as f32 / s)))
-        }).take(64).collect::<Vec<_>>().join(",")
+            Some((z_rank.get(&w.hwnd).copied().unwrap_or(usize::MAX), w.hwnd, r))
+        }).collect();
+        ordered.sort_by_key(|(rank, hwnd, _)| (*rank, *hwnd));
+
+        let mut front_rects: Vec<RECT> = Vec::with_capacity(ordered.len());
+        let mut out: Vec<String> = Vec::with_capacity(ordered.len().min(64));
+        for (_, hwnd, r) in ordered {
+            if out.len() >= 64 { break; }
+            let seen = RECT { left: r.left.max(q.left), top: r.top.max(q.top), right: r.right.min(q.right), bottom: r.bottom.min(q.bottom) };
+            if rect_covered_by_front(seen, &front_rects) { continue; }
+            front_rects.push(r);
+            out.push(format!("{{\"id\":\"{:x}\",{}}}", hwnd, rect((r.left - q.left) as f32 / s, (r.top - q.top) as f32 / s, (r.right - r.left) as f32 / s, (r.bottom - r.top) as f32 / s)));
+        }
+        out.join(",")
     }
 
     /// 插件改了图层
@@ -223,11 +246,23 @@ impl App {
 
     /// 鼠标到了要留意的图层附近：动了才说，走远了说一次
     fn layer_near(&mut self) {
+        // 截图工具会吞掉松开的消息，图层就一直以为还按着：补一次 up，插件照常收尾
+        if self.layers.iter().any(|l| l.down && l.down_at.elapsed().as_millis() >= LOST) && !crate::dock::button_down() {
+            let c = crate::dock::cursor_pt();
+            let (x, y) = ((c.0 - self.screen.left) as f32 / self.scale, (c.1 - self.screen.top) as f32 / self.scale);
+            for l in &mut self.layers {
+                if !std::mem::take(&mut l.down) { continue; }
+                unsafe { let _ = ReleaseCapture(); }
+                self.plugins.layer_event(&l.plug, &format!("{{\"name\":{},\"type\":\"up\",\"x\":{x:.1},\"y\":{y:.1},\"button\":0}}", crate::live::quote(&l.name)));
+            }
+        }
         let mut c = POINT::default();
         if !self.layers.iter().any(|l| l.near > 0.0 || l.met.is_some()) || unsafe { GetCursorPos(&mut c) }.is_err() { return; }
         let m = in_rect(c, self.screen).then(|| ((c.x - self.screen.left) as f32 / self.scale, (c.y - self.screen.top) as f32 / self.scale));
         for l in &mut self.layers {
-            let now = m.filter(|m| l.near > 0.0 && !l.down && l.surf.shown.get() && gap(*m, l.at, l.size) <= l.near);
+            // 拖着的时候不说 far，松手后再看
+            if l.down { continue; }
+            let now = m.filter(|m| l.near > 0.0 && l.surf.shown.get() && gap(*m, l.at, l.size) <= l.near);
             if now == l.met { continue; }
             // 移到别的屏时只发一次 far，沿用上次在主位屏上的坐标。
             let Some((x, y)) = m.or(l.met) else { continue };
@@ -252,7 +287,7 @@ impl App {
         let l = &mut self.layers[k];
         let mut say = what;
         match what {
-            "down" if b == 0 => { l.down = true; unsafe { SetCapture(l.surf.hwnd); } }
+            "down" if b == 0 => { l.down = true; l.down_at = Instant::now(); unsafe { SetCapture(l.surf.hwnd); } }
             "up" if b == 0 => { if !std::mem::take(&mut l.down) { return true; } unsafe { let _ = ReleaseCapture(); } }
             // 按着时被系统打断，也当作松开
             "cancel" => { if !std::mem::take(&mut l.down) { return true; } say = "up"; }
@@ -272,6 +307,65 @@ impl App {
         self.plugins.layer_event(&plug, &format!("{{\"name\":{},\"type\":\"{say}\",\"x\":{x:.1},\"y\":{y:.1},\"button\":{b}}}", crate::live::quote(&name)));
         true
     }
+}
+/// 遍历 Win32 顶层窗口链表，返回从最前（0）到最后的实时 Z 序排名
+fn win_z_ranks() -> std::collections::HashMap<isize, usize> {
+    let mut map = std::collections::HashMap::with_capacity(128);
+    unsafe {
+        let mut cur = GetTopWindow(None).unwrap_or_default();
+        let mut rank = 0usize;
+        while !cur.0.is_null() && rank < 2048 {
+            if map.insert(cur.0 as isize, rank).is_none() {
+                rank += 1;
+            } else {
+                break;
+            }
+            cur = GetWindow(cur, GW_HWNDNEXT).unwrap_or_default();
+        }
+    }
+    map
+}
+/// 判断目标窗口矩形（向内缩 4px 忽略阴影/边框误差）是否已被前方窗口集合 front 的 2D 并集完全盖住
+fn rect_covered_by_front(target: RECT, front: &[RECT]) -> bool {
+    let inner = RECT {
+        left: target.left + 4,
+        top: target.top + 4,
+        right: target.right - 4,
+        bottom: target.bottom - 4,
+    };
+    // 太小的不判断，照常告诉插件
+    if inner.right - inner.left < 12 || inner.bottom - inner.top < 12 { return false; }
+    let mut pieces = vec![inner];
+    for f in front {
+        if pieces.is_empty() { return true; }
+        let mut next = Vec::with_capacity(pieces.len() + 3);
+        for p in pieces {
+            if f.right <= p.left || f.left >= p.right || f.bottom <= p.top || f.top >= p.bottom {
+                next.push(p);
+                continue;
+            }
+            if f.top > p.top {
+                next.push(RECT { left: p.left, top: p.top, right: p.right, bottom: f.top });
+            }
+            if f.bottom < p.bottom {
+                next.push(RECT { left: p.left, top: f.bottom, right: p.right, bottom: p.bottom });
+            }
+            let mid_top = p.top.max(f.top);
+            let mid_bot = p.bottom.min(f.bottom);
+            if mid_bot > mid_top {
+                if f.left > p.left {
+                    next.push(RECT { left: p.left, top: mid_top, right: f.left, bottom: mid_bot });
+                }
+                if f.right < p.right {
+                    next.push(RECT { left: f.right, top: mid_top, right: p.right, bottom: mid_bot });
+                }
+            }
+        }
+        next.retain(|q| q.right - q.left >= 12 && q.bottom - q.top >= 12);
+        pieces = next;
+        if pieces.len() > 128 { break; }
+    }
+    pieces.is_empty()
 }
 /// 点到矩形的距离，在里面是 0
 fn gap(m: (f32, f32), at: (f32, f32), size: (f32, f32)) -> f32 { (at.0 - m.0).max(m.0 - at.0 - size.0).max(0.0).hypot((at.1 - m.1).max(m.1 - at.1 - size.1).max(0.0)) }
@@ -312,5 +406,27 @@ mod tests {
         assert_eq!((a.x, a.y, a.hit), (Some(5.0), Some(2.0), Some(false)));
         // 别的图层、拿掉的不合并
         assert!(!a.join(&mut Put { name: "b".into(), ..Default::default() }) && !a.join(&mut Put { name: "a".into(), gone: true, ..Default::default() }));
+    }
+    #[test]
+    fn z_occlusion_single_and_union() {
+        let rc = |l, t, r, b| RECT { left: l, top: t, right: r, bottom: b };
+        let agy = rc(100, 325, 1820, 1080);
+        let notepad = rc(648, 186, 1828, 786);
+        let chrome_hidden = rc(150, 350, 1650, 1050);
+        let wechat_union_hidden = rc(700, 220, 1600, 820);
+        let thin_sliver = rc(95, 325, 1820, 1080); // 仅左侧露出 5px（扣掉 4px 仅剩 1px < 12px）
+
+        // 单窗完全覆盖后台窗
+        assert!(rect_covered_by_front(chrome_hidden, &[agy]));
+        // 前台窗未盖住的部分（记事本上方露出 139px）保留
+        assert!(!rect_covered_by_front(notepad, &[agy]));
+        // 二者叠加（Antigravity + Notepad 联合覆盖 WeChat）判定为完全遮挡
+        assert!(rect_covered_by_front(wechat_union_hidden, &[agy, notepad]));
+        // 两个左右并排前景窗联合覆盖后台窗
+        assert!(rect_covered_by_front(rc(200, 150, 1700, 900), &[rc(0, 0, 965, 1080), rc(955, 0, 1920, 1080)]));
+        // 极细边框缝隙忽略
+        assert!(rect_covered_by_front(thin_sliver, &[agy]));
+        // 前面没有窗口时，再小也不算被盖住
+        assert!(!rect_covered_by_front(rc(0, 0, 10, 10), &[]) && !rect_covered_by_front(agy, &[]));
     }
 }
