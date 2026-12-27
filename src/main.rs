@@ -4,6 +4,7 @@
 #[macro_use]
 mod lang;
 mod layer;
+mod about;
 mod admin;
 mod app;
 mod autostart;
@@ -393,7 +394,7 @@ fn main() {
         }
         Some("--quit") => { if let Some(h) = find_ctl() { unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } } return; }
         Some("--open") => {
-            let k = match args.get(1).map(|s| s.as_str()) { Some("control") => 1, Some("clock") => 2, Some("apps") => 3, Some("settings") => 4, Some("tray") => 5, Some("menu") => 6, Some("monitor") => 10, Some("dockmenu") => 7, Some("preview") => 8, Some("dump") => 99, Some(n) if n.parse::<usize>().is_ok_and(|n| n > 1000) => n.parse().unwrap(), _ => 0 };
+            let k = match args.get(1).map(|s| s.as_str()) { Some("control") => 1, Some("clock") => 2, Some("apps") => 3, Some("settings") => 4, Some("tray") => 5, Some("menu") => 6, Some("monitor") => 10, Some("about") => 11, Some("dockmenu") => 7, Some("preview") => 8, Some("dump") => 99, Some(n) if n.parse::<usize>().is_ok_and(|n| n > 1000) => n.parse().unwrap(), _ => 0 };
             if let Some(h) = find_ctl() { unsafe { let _ = PostMessageW(Some(h), WM_OPEN, WPARAM(k), LPARAM(0)); } }
             return;
         }

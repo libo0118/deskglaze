@@ -118,7 +118,7 @@ pub enum Act {
     /// 设置窗口：0 关闭 1 最小化 2 最大化；拖边调大小（1 左 2 右 4 上 8 下）；小节；搜索结果
     Win(u8), WinMove, WinSize(u8), Sec(usize), Jump(usize), FindClear, /** 在线更新：0 检查 1 下载 2 安装 */ Update(u8), /** 反馈问题，见 feedback.rs */ Bug(u8),
     /// 打开设置的某一页；控制中心模块开关、排序、恢复；应用面板样式；倒计时等灵动岛操作
-    Goto(usize), Ctl(u8), CtlMove(u8, i32), CtlReset, Monitor, /** 方案：(第几个, 是否保存) */ Slot(u8, bool), AppsView(u8), AppsViews, AppsSort(u8), AppsSortMenu, Layout(usize), IconDir, IconReset, Isle(crate::island::Do),
+    Goto(usize), Ctl(u8), CtlMove(u8, i32), CtlReset, Monitor, About, AboutCopy(String), Spotlight, /** 方案：(第几个, 是否保存) */ Slot(u8, bool), AppsView(u8), AppsViews, AppsSort(u8), AppsSortMenu, Layout(usize), IconDir, IconReset, Isle(crate::island::Do),
     /** 面板里的动作 */ Ui(String), /** 开关、分段：(动作, 新的值) */ UiSet(String, String), /** 紧凑下拉选项菜单：(动作, 选项, 当前值) */ UiDrop(String, Vec<String>, String), /** 滑块 */ UiSlide(String), /** 画布：(动作, 位置, 倍数) */ UiAt(String, R, f32), /** 点了插件的提醒 */ PlugOpen(String), /** 插件前移 / 后移 */ PlugShift(String, i32), /** 按住拖动，给插件排序 */ PlugGrip(String), /** 允许 / 不许上灵动岛 */ IsleAllow(String), /** 这个应用的播放 / 进度不上灵动岛，再点一次恢复：(是进度, 应用, 显示名) */ IsleHush(bool, String, String), /** 岛上的活动前移 / 后移 */ IsleShift(String, i32), PlugPage(String), PlugSet(String, String), PlugSlide(String), PlugFocus(String), PlugReset, StoreGet(String), StoreList, /** 商店里选分类 */ StoreTab(String), /** 插件页只看哪一类 */ PlugKind(String), StoreClear, PlugDrop(String),
     /** 某块屏上的顶栏（假）/ Dock（真） */ Screen(String, bool), /** 托盘、灵动岛、通知放在哪块屏 */ Home(String),
 }
@@ -134,12 +134,12 @@ impl Mi {
 }
 
 #[derive(Clone, Debug)]
-pub enum Kind { Menu(Vec<Mi>), Control, Tray, Clock, Notes, Apps, Settings, Preview(String), Toast(Note), Monitor, Wifi, /** 插件自己的面板 */ Panel(String), /** 从 Dock 上展开的分组、文件夹 */ Fan(crate::fan::Fan) }
+pub enum Kind { Menu(Vec<Mi>), Control, Tray, Clock, Notes, Apps, Settings, Preview(String), Toast(Note), Monitor, About, Wifi, /** 插件自己的面板 */ Panel(String), /** 从 Dock 上展开的分组、文件夹 */ Fan(crate::fan::Fan) }
 impl Kind {
     /// 不用打字的面板不抢焦点，见 quiet.rs
-    pub fn quiet(&self) -> bool { matches!(self, Kind::Control | Kind::Clock | Kind::Notes | Kind::Monitor) }
+    pub fn quiet(&self) -> bool { matches!(self, Kind::Control | Kind::Clock | Kind::Notes | Kind::Monitor | Kind::About) }
     pub fn id(&self) -> u32 {
-        match self { Kind::Menu(_) => 1, Kind::Control => 2, Kind::Tray => 3, Kind::Clock => 4, Kind::Apps => 5, Kind::Settings => 6, Kind::Preview(_) => 7, Kind::Toast(_) => 8, Kind::Panel(s) => 100 + s.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 1_000_000, Kind::Notes => 9, Kind::Monitor => 10, Kind::Wifi => 11, Kind::Fan(_) => 12 }
+        match self { Kind::Menu(_) => 1, Kind::Control => 2, Kind::Tray => 3, Kind::Clock => 4, Kind::Apps => 5, Kind::Settings => 6, Kind::Preview(_) => 7, Kind::Toast(_) => 8, Kind::Panel(s) => 100 + s.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 1_000_000, Kind::Notes => 9, Kind::Monitor => 10, Kind::Wifi => 11, Kind::Fan(_) => 12, Kind::About => 13 }
     }
 }
 
@@ -484,7 +484,7 @@ fn shorten(s: &str, n: usize) -> String { if s.chars().count() > n { s.chars().t
 impl App {
     pub fn system_menu(&self) -> Vec<Mi> {
         with_hibernate(vec![
-            mi(t!("menu.about"), l("ms-settings:about")), sep(), mi(t!("menu.system"), l("ms-settings:")), mi(t!("menu.store"), l("ms-windows-store:")), mi(t!("menu.settings"), Act::Settings), sep(),
+            mi(t!("menu.about"), Act::About), sep(), mi(t!("menu.system"), l("ms-settings:")), mi(t!("menu.store"), l("ms-windows-store:")), mi(t!("menu.settings"), Act::Settings), sep(),
             mi(t!("monitor.taskmgr"), l("taskmgr.exe")).hint("Ctrl+Shift+Esc"), mi(t!("menu.run"), Act::Keys(vec![VK_LWIN, VK_R])).hint("Win+R"), mi(t!("menu.terminal"), l(tasks::terminal())), sep(),
             mi(t!("menu.sleep"), Act::Sleep), mi(t!("menu.restart"), Act::Confirm(t!("ask.restart").into(), Box::new(Act::Shut("/r")))), mi(t!("menu.shutdown"), Act::Confirm(t!("ask.shutdown").into(), Box::new(Act::Shut("/s")))), sep(),
             mi(t!("menu.lock"), Act::Lock).hint("Win+L"), mi(t!("menu.signout"), Act::Confirm(t!("ask.signout").into(), Box::new(Act::Shut("/l")))), sep(),
@@ -524,6 +524,65 @@ impl App {
             for x in self.wins.iter().filter(|x| x.key == w.key).take(12) { v.push(mi(&shorten(&x.title, 36), Act::Activate(x.hwnd)).check(x.hwnd == f)); }
         }
         v
+    }
+
+    pub fn file_menu(&self) -> Vec<Mi> {
+        let c = |t: &str, k: VIRTUAL_KEY, h: &str| mi(t, Act::Keys(vec![VK_CONTROL, k])).hint(h);
+        let Some(w) = self.active() else {
+            return vec![
+                mi(t!("menu.explorer"), l("explorer.exe")).hint("Win+E"),
+                mi(t!("menu.downloads"), Act::Launch("explorer.exe".into(), "shell:Downloads".into())),
+                mi(t!("menu.documents"), Act::Launch("explorer.exe".into(), "shell:Personal".into())),
+                sep(),
+                mi(t!("menu.terminal"), l(tasks::terminal())),
+                mi(t!("menu.run"), Act::Keys(vec![VK_LWIN, VK_R])).hint("Win+R"),
+            ];
+        };
+        let mut v = vec![
+            c(t!("menu.window.new"), VK_N, "Ctrl+N"),
+            c(t!("menu.tab.new"), VK_T, "Ctrl+T"),
+            c(t!("menu.open_file"), VK_O, "Ctrl+O"),
+            sep(),
+            c(t!("menu.save"), VK_S, "Ctrl+S"),
+            c(t!("menu.print"), VK_P, "Ctrl+P"),
+            sep(),
+            c(t!("menu.tab.close"), VK_W, "Ctrl+W"),
+            mi(t!("menu.window.close"), Act::CloseWin(w.hwnd)).hint("Alt+F4"),
+        ];
+        if !w.exe.is_empty() && !w.aumid.contains('!') {
+            v.push(sep());
+            v.push(mi(t!("menu.reveal"), Act::Launch("explorer.exe".into(), format!("/select,\"{}\"", w.exe))));
+        }
+        v
+    }
+
+    pub fn view_menu(&self) -> Vec<Mi> {
+        let c = |t: &str, k: VIRTUAL_KEY, h: &str| mi(t, Act::Keys(vec![VK_CONTROL, k])).hint(h);
+        vec![
+            c(t!("menu.zoom_in"), VK_OEM_PLUS, "Ctrl++"),
+            c(t!("menu.zoom_out"), VK_OEM_MINUS, "Ctrl+-"),
+            c(t!("menu.zoom_reset"), VK_0, "Ctrl+0"),
+            sep(),
+            mi(t!("menu.reload"), Act::Keys(vec![VK_F5])).hint("F5"),
+            mi(t!("menu.fullscreen"), Act::Keys(vec![VK_F11])).hint("F11"),
+            sep(),
+            mi(t!("menu.dark"), Act::Dark).check(self.g.dark),
+            mi(t!("menu.dock.hide"), Act::Toggle("autohide")).check(self.cfg.autohide),
+            mi(t!("menu.bar.hide"), Act::Toggle("bar_autohide")).check(self.cfg.bar_autohide),
+        ]
+    }
+
+    pub fn help_menu(&self) -> Vec<Mi> {
+        vec![
+            mi(t!("menu.spotlight"), Act::Spotlight),
+            sep(),
+            mi(t!("menu.monitor"), Act::Monitor),
+            mi(t!("monitor.taskmgr"), l("taskmgr.exe")).hint("Ctrl+Shift+Esc"),
+            mi(t!("menu.system"), l("ms-settings:")),
+            sep(),
+            mi(t!("menu.settings"), Act::Settings),
+            mi(t!("menu.about"), Act::About),
+        ]
     }
 
     pub fn dock_menu(&self, i: usize) -> Vec<Mi> { self.item_menu(&self.dock.items[i]) }
@@ -745,6 +804,7 @@ impl App {
             }
             4 => self.toggle(Kind::Settings, At::Center),
             10 => self.open_monitor(At::BelowRight(w - 8.0)),
+            11 => self.toggle(Kind::About, At::Center),
             5 => self.toggle(Kind::Tray, At::BelowRight(w - 300.0)),
             6 => { let m = self.system_menu(); self.toggle(Kind::Menu(m), At::Below(8.0)) }
             7 | 8 => {
@@ -1014,6 +1074,7 @@ impl App {
             Kind::Menu(_) => if soft { 13.0 } else { 9.0 },
             Kind::Preview(_) => if soft { 14.0 } else { 11.0 },
             Kind::Notes => if soft { 22.0 } else { 16.0 },
+            Kind::About => if soft { 22.0 } else { 18.0 },
             _ => if soft { 24.0 } else { 16.0 },
         }
     }
@@ -1215,6 +1276,7 @@ impl App {
             Kind::Control => self.control(g, p, hits),
             Kind::Clock => self.clock(g, p, hits),
             Kind::Monitor => self.monitor(g, p, hits),
+            Kind::About => self.about(g, p, hits),
             Kind::Wifi => self.wifi(g, p, hits),
             Kind::Panel(id) => self.panel(g, p, id, hits),
             Kind::Fan(f) => self.fan(g, p, f, hits),
@@ -1910,7 +1972,7 @@ impl App {
                 }
                 // 菜单阴影覆盖顶栏边缘时会收到离开再移入；只有换到别的标题才切换。
                 if changed {
-                    if let (Some(hit @ (Hit::Logo | Hit::App | Hit::Edit | Hit::Window | Hit::Native(_))),
+                    if let (Some(hit @ (Hit::Logo | Hit::App | Hit::File | Hit::Edit | Hit::View | Hit::Window | Hit::Help | Hit::Native(_))),
                             Some(Popup { kind: Kind::Menu(_), at: At::Below(anchor), .. })) = (&n, &self.pop) {
                         if self.bar.rect(hit).x != *anchor { self.bar_click(0, x, y); }
                     }
@@ -2683,7 +2745,7 @@ impl App {
                 return;
             }
             Act::Wlan(d) => { let d = d.clone(); return self.wifi_do(&d); }
-            Act::Dark => { sys::set_dark(!sys::dark()); return; }
+            Act::Dark => { if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); } sys::set_dark(!sys::dark()); return; }
             Act::Output(id) => { sys::set_output(id); return; }
             Act::Media(c) => { let c = *c; if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) { self.close_pop(); } self.bg(move || sys::media_cmd(c)); return; }
             Act::NoteDel(i) if !matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) => { notify::send(notify::Cmd::Remove(*i)); return; }
@@ -2769,6 +2831,25 @@ impl App {
                 let at = match &self.pop { Some(Popup { kind: Kind::Control, at, .. }) => *at, _ => At::BelowRight(w - 8.0) };
                 self.close_pop();
                 return self.open_monitor(at);
+            }
+            Act::About => {
+                self.close_pop();
+                self.toggle(Kind::About, At::Center);
+                return;
+            }
+            Act::AboutCopy(s) => {
+                tasks::copy_text(s);
+                if let Some(p) = &mut self.pop { p.tab = 1; }
+                return self.draw_pop();
+            }
+            Act::Spotlight => {
+                self.close_pop();
+                if let Some(id) = self.plugins.list.iter().find(|p| p.on && p.panel == "custom" && p.panel_float).map(|p| p.id.clone()) {
+                    self.open_panel(&id, At::Spot);
+                } else {
+                    self.toggle(Kind::Apps, At::Center);
+                }
+                return;
             }
             Act::NoteClear => { notify::send(notify::Cmd::Clear); return; }
             Act::Month(d) => { if let Some(p) = &mut self.pop { p.month += d; } return self.draw_pop(); }

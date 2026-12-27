@@ -143,7 +143,7 @@ opts! {
     pick {
         style = FROST, 4; bar_style = 0, 5; theme = 0, 4; bar_ink = 0, 3; bar_max = 0, 4; align = 1, 3; middle = 0, 3; logo = 0, 7; toast_pos = 0, 4;
         panel_style = 0, 5; apps_style = 0, 5; apps_view = 0, 7; apps_pos = 0, 10; apps_fx = 0, 4; apps_tab = 1, 5; apps_sort = 0, 4; apps_group_view = 0, 2; start_pins = 0, 2;
-        bar_pos = 0, 2; dock_pos = 0, 3; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; font = 0, 5;
+        bar_pos = 0, 2; dock_pos = 0, 3; hide_when = 0, 3; bar_hide_when = 0, 3; dot_style = 0, 6; icon_look = 0, 4; bar_pill = 0, 3; font = 0, 6;
         lang = 0, 3; palette = 0, 12; bar_user = 0, 3; bar_wheel = 0, 3; bar_dbl = 0, 4;
         hot_a = 0, 9; hot_b = 0, 9; hot_c = 0, 9; hot_d = 0, 9;
         render = 0, 4;

@@ -502,6 +502,39 @@ fn calc_sym(g: &Gfx, r: R, c: C) {
     }
 }
 
+/// 「关于本机」顶部居中 MacBook 矢量插画（圆角黑边屏幕 + Sequoia 蓝青渐变壁纸 + 金属底座）
+pub fn mac_device(g: &Gfx, r: R, dark: bool) {
+    if g.dry.get() { return; }
+    let screen_w = r.w * 0.78;
+    let screen_h = r.h * 0.80;
+    let sx = r.x + (r.w - screen_w) / 2.0;
+    let sy = r.y + 1.0;
+    let outer = R::new(sx, sy, screen_w, screen_h);
+    // 轻微底部投影
+    g.fill(R::new(r.x + 6.0, sy + screen_h + 4.5, r.w - 12.0, 5.0), 2.5, rgba(0x000000, if dark { 0.36 } else { 0.14 }));
+    // 金属外框 + 黑色屏幕边框
+    g.fill(outer, 7.0, if dark { rgba(0x525258, 1.0) } else { rgba(0xB8BCC4, 1.0) });
+    let bezel = outer.inset(1.2);
+    g.fill(bezel, 5.8, rgba(0x111216, 1.0));
+    // 屏幕内部 macOS 15 蓝紫青渐变壁纸
+    let lcd = bezel.inset(3.2);
+    g.wash(lcd, 3.0, &[rgba(0x1B4FD8, 1.0), rgba(0x2886E5, 1.0), rgba(0x3EC8C8, 1.0)]);
+    // 屏幕柔光高光带
+    g.fill(R::new(lcd.x + lcd.w * 0.12, lcd.y + lcd.h * 0.14, lcd.w * 0.76, lcd.h * 0.44), lcd.h * 0.22, rgba(0xFFFFFF, 0.14));
+    g.circle(lcd.x + lcd.w * 0.74, lcd.y + lcd.h * 0.68, lcd.h * 0.26, rgba(0x7C4DFF, 0.28));
+    // 顶部微刘海 / 摄像头圆点
+    let nw = 14.0;
+    g.fill(R::new(sx + (screen_w - nw) / 2.0, bezel.y, nw, 4.0), 1.5, rgba(0x111216, 1.0));
+    g.circle(sx + screen_w / 2.0, bezel.y + 2.0, 0.9, rgba(0x4A5568, 0.9));
+    // 底部纤薄铝合金机身 + 居中开合凹槽
+    let base = R::new(r.x + 2.0, sy + screen_h - 0.5, r.w - 4.0, 6.2);
+    let base_cols = if dark { [rgba(0x8E929B, 1.0), rgba(0x5A5E66, 1.0)] } else { [rgba(0xE8EBF0, 1.0), rgba(0xB8BDC6, 1.0)] };
+    g.wash(base, 2.8, &base_cols);
+    g.stroke(base.inset(0.4), 2.4, rgba(0xFFFFFF, if dark { 0.22 } else { 0.65 }), 0.7);
+    let lip = R::new(r.x + (r.w - 18.0) / 2.0, base.y, 18.0, 2.3);
+    g.fill(lip, 1.1, if dark { rgba(0x383B42, 0.85) } else { rgba(0x9AA0AA, 0.75) });
+}
+
 /// 供插件 `icon=mac:<name>` 使用
 pub fn draw_named(g: &Gfx, name: &str, r: R, c: C) -> bool {
     if g.dry.get() { return true; }

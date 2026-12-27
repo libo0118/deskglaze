@@ -128,7 +128,7 @@ pub struct Gfx {
     pub shadow: f32,
     font: u8,
     /// (正文, 图标) 字体；Windows 10 没有 Win11 的新字体，用旧的
-    fams: (PCWSTR, PCWSTR),
+    fams: (PCWSTR, PCWSTR, PCWSTR),
     old_icons: bool,
     /// 当前材质：风格、底色不透明度、模糊强度
     pub style: u8,
@@ -190,7 +190,9 @@ impl Gfx {
             let _ = dw.GetSystemFontCollection(&mut all, false);
             let has = |f: PCWSTR| all.as_ref().is_none_or(|c: &IDWriteFontCollection| { let (mut i, mut ok) = (0, Default::default()); c.FindFamilyName(f, &mut i, &mut ok).is_err() || ok.as_bool() });
             let or = |new: PCWSTR, old: PCWSTR| if has(new) { new } else { old };
-            let fams = (or(w!("Segoe UI Variable Text"), w!("Segoe UI")), or(w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")));
+            let ui_fam = or(w!("Segoe UI Variable Text"), w!("Segoe UI"));
+            let pf_fam = if has(w!("PingFang SC")) { w!("PingFang SC") } else if has(w!("HarmonyOS Sans SC")) { w!("HarmonyOS Sans SC") } else { ui_fam };
+            let fams = (ui_fam, or(w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")), pf_fam);
             Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, round_stroke, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), scale: std::cell::Cell::new(1.0) })
         }
     }
@@ -550,7 +552,7 @@ impl Gfx {
         let k = ((size * 4.0) as u32, weight, icon, al);
         if let Some(f) = self.fmts.borrow().get(&k) { return Some(f.clone()); }
         unsafe {
-            let fam = if icon { self.fams.1 } else { [self.fams.0, w!("Microsoft YaHei UI"), w!("DengXian"), w!("SimSun"), w!("KaiTi")][self.font as usize % 5] };
+            let fam = if icon { self.fams.1 } else { [self.fams.0, w!("Microsoft YaHei UI"), w!("DengXian"), w!("SimSun"), w!("KaiTi"), self.fams.2][self.font as usize % 6] };
             let f = self.dw.CreateTextFormat(fam, None, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("zh-CN")).ok()?;
             let _ = f.SetTextAlignment(match al { Al::L => DWRITE_TEXT_ALIGNMENT_LEADING, Al::C => DWRITE_TEXT_ALIGNMENT_CENTER, Al::R => DWRITE_TEXT_ALIGNMENT_TRAILING });
             let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
