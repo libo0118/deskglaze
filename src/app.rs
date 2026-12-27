@@ -1013,6 +1013,7 @@ impl App {
         self.sync_dock();
         self.plug_sync();
         if glass != (self.g.has_glass(), crate::lens::on()) {
+            self.osd = None;
             self.tray_drag_cancel();
             self.toast = None;
             self.sub = None;

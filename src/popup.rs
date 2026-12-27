@@ -50,10 +50,15 @@ fn tile_act(id: &str) -> Act {
 }
 
 pub fn mac_card(g: &Gfx, r: R, rad: f32) {
+    let rad = rad.min(r.h / 2.0).min(r.w / 2.0).max(1.0);
     let thin = matches!(match g.look.get() { 255 => g.style, k => k }, crate::config::LIQUID | crate::config::CLEAR);
     g.fill(R::new(r.x, r.y + 0.8, r.w, r.h), rad, rgba(0x000000, if g.dark { 0.20 } else { 0.055 }));
-    let fill = if g.dark { rgba(0xFFFFFF, if thin { 0.13 } else { 0.11 }) } else { rgba(0xFFFFFF, if thin { 0.44 } else { 0.64 }) };
-    let rim = if g.dark { rgba(0xFFFFFF, 0.17) } else { rgba(0xFFFFFF, 0.78) };
+    let fill = if g.dark { rgba(0xFFFFFF, if thin { 0.14 } else { 0.11 }) } else { rgba(0xFFFFFF, if thin { 0.46 } else { 0.64 }) };
+    let rim = if g.dark {
+        rgba(0xFFFFFF, if thin { 0.24 } else { 0.17 })
+    } else {
+        rgba(0xFFFFFF, if thin { 0.62 } else { 0.78 })
+    };
     g.fill(r, rad, fill);
     g.stroke(r.inset(0.5), (rad - 0.5).max(1.0), rim, 1.0);
 }
@@ -1470,7 +1475,7 @@ impl App {
             Kind::Toast(n) => {
                 let r = R::new(M, M, 344.0, 76.0);
                 let mac = self.cfg.mac_icons;
-                if mac {
+                if mac && self.pop_look(&p.kind).0 != crate::config::LIQUID {
                     let rad = self.pop_rad(&p.kind);
                     let rim = if g.dark { rgba(0xFFFFFF, 0.18) } else { rgba(0xFFFFFF, 0.78) };
                     g.stroke(r.inset(0.5), (rad - 0.5).max(1.0), rim, 1.0);

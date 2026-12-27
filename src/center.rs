@@ -63,7 +63,7 @@ impl App {
         let card = |r: R, rad: f32, lo: f32, hi: f32| {
             if dry { return; }
             g.plate(r, rad, look);
-            if mac {
+            if mac && look.0 != crate::config::LIQUID {
                 let rim = if g.dark { rgba(0xFFFFFF, 0.16) } else { rgba(0xFFFFFF, 0.72) };
                 g.stroke(r.inset(0.5), (rad - 0.5).max(1.0), rim, 0.9);
             }

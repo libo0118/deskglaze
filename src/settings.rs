@@ -78,7 +78,7 @@ impl Preset {
         (o.icon_look, o.bar_pill) = (self.look, self.pill);
         if o.palette != self.pal { o.set_pal(self.pal); }
         ((o.bar_style, o.bar_alpha), o.bar_gap, o.bar_radius, o.bar_w) = (self.bar, 0.0, 0.0, 100.0);
-        if self.name == "液态玻璃" || self.name == "清透玻璃" { o.mac_icons = true; o.logo = 6; }
+        if self.style == LIQUID { o.mac_icons = true; o.logo = 6; }
     }
     fn on(&self, o: &Opts) -> bool { let mut n = *o; self.put(&mut n); n == *o }
 }

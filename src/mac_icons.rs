@@ -629,7 +629,8 @@ pub fn gear_kind(g: &Gfx, kind: crate::gear::Kind, r: R, c: C) {
 /// pos: 0=底部Dock(尖角朝下), 1=左侧Dock(尖角朝左), 2=右侧Dock(尖角朝右)
 pub fn tooltip_bubble(g: &Gfx, b: R, rad: f32, pos: u8, arrow_at: f32, dark: bool) {
     if g.dry.get() { return; }
-    let r = rad.min(b.w / 2.0).min(b.h / 2.0).max(4.0);
+    let liq = g.now_style_is_liquid();
+    let r = if liq { b.h / 2.0 } else { rad }.min(b.w / 2.0).min(b.h / 2.0).max(4.0);
     let ah = 5.5f32;
     let aw = 5.5f32;
     let build = |off_y: f32| -> Option<ID2D1Geometry> {
@@ -683,10 +684,22 @@ pub fn tooltip_bubble(g: &Gfx, b: R, rad: f32, pos: u8, arrow_at: f32, dark: boo
         g.path(&sh, rgba(0x000000, if dark { 0.34 } else { 0.12 }));
     }
     if let Some(p) = build(0.0) {
-        let fill = if dark { rgba(0x2C2C30, 0.94) } else { rgba(0xF6F6F9, 0.95) };
-        let rim = if dark { rgba(0xFFFFFF, 0.22) } else { rgba(0x000000, 0.11) };
+        let fill = if liq {
+            if dark { rgba(0x28282E, 0.84) } else { rgba(0xF8F8FC, 0.88) }
+        } else if dark {
+            rgba(0x2C2C30, 0.94)
+        } else {
+            rgba(0xF6F6F9, 0.95)
+        };
+        let rim = if liq {
+            if dark { rgba(0xFFFFFF, 0.34) } else { rgba(0xFFFFFF, 0.88) }
+        } else if dark {
+            rgba(0xFFFFFF, 0.22)
+        } else {
+            rgba(0x000000, 0.11)
+        };
         g.path(&p, fill);
-        g.line_path(&p, rim, 0.85);
+        g.line_path(&p, rim, if liq { 1.0 } else { 0.85 });
     }
 }
 
