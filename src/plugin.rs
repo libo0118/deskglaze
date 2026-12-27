@@ -38,7 +38,7 @@ const SAYS: usize = 5;
 pub struct Line { pub text: String, pub icon: u32, pub mac_icon: String, pub color: Option<u32>, pub open: String, pub args: String, /** 点了交给脚本的动作 */ pub act: String, pub refresh: bool, pub sep: bool, /** 0..100 */ pub value: Option<u8> }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
-pub enum Place { #[default] Bar, Dock, Island, Clock }
+pub enum Place { #[default] Bar, Dock, Island }
 
 /// 官方的灵动岛插件：岛的外观和内置功能只听它的，没启用它就没有岛
 pub const ISLE: &str = "island";
@@ -454,7 +454,7 @@ impl Plugin {
                 "stack" => p.stack = v == "1",
                 "cover" => p.cover = v == "1",
                 "lyrics" => p.online = v == "online" || v == "1",
-                "place" => p.place = match v { "dock" => Place::Dock, "island" => Place::Island, "clock" => Place::Clock, _ => Place::Bar },
+                "place" => p.place = match v { "dock" => Place::Dock, "island" => Place::Island, _ => Place::Bar },
                 // 1 是由脚本决定，其他是活动的内容
                 "island" => { p.isle_on = !matches!(v, "" | "0"); p.isle_t = if matches!(v, "" | "0" | "1") { None } else { crate::panel::isle(v) }; }
                 "slot" => match v {
@@ -725,7 +725,7 @@ impl Plugin {
 // ---------- 内置变量 ----------
 
 #[derive(Default)]
-struct Sampler { cpu: Option<(u64, u64)>, load: u32, cpu_at: Option<Instant>, nets: Vec<Flow>, as_hwnd: isize, as_probe: Option<Instant>, as_snap: Option<(Instant, Option<(String, String)>)> }
+struct Sampler { cpu: Option<(u64, u64)>, load: u32, cpu_at: Option<Instant>, nets: Vec<Flow> }
 /// 一块网卡上次的采样：(标识, 收到, 发出) 和算出的速度
 struct Flow { nic: String, last: (u64, u64, u64), at: Instant, rate: (f64, f64) }
 
@@ -800,48 +800,11 @@ impl Sampler {
             "progress" => crate::media::get(|n| if n.dur > 0.0 { (n.position() * 100.0 / n.dur) as u32 } else { 0 }).unwrap_or(0).to_string(),
             "played" => crate::media::get(|n| crate::media::mmss(n.position())).unwrap_or_default(),
             _ if k.starts_with("time:") => crate::config::fmt_time(&k[5..], &unsafe { GetLocalTime() }),
-            "agentspeed" => self.agentspeed().map(|(n, _)| format!("{n} tok/s")).unwrap_or_default(),
-            "agentspeed_num" => self.agentspeed().map(|(n, _)| n).unwrap_or_default(),
-            "agentspeed_tier" => self.agentspeed().map(|(_, t)| t).unwrap_or_default(),
-            "agentspeed_live" => self.agentspeed().filter(|(n, _)| n != "0" && n != "0.0").map(|(n, _)| format!("{n} tok/s")).unwrap_or_default(),
             "uptime" => { let m = unsafe { GetTickCount64() } / 60_000; format!("{}h{:02}m", m / 60, m % 60) }
             // Dock 自己的私有内存（MB），方便主人监督
             "self" => (private_bytes() >> 20).to_string(),
             _ => return None,
         })
-    }
-    fn agentspeed(&mut self) -> Option<(String, String)> {
-        if let Some((at, ref cached)) = self.as_snap {
-            if at.elapsed() < Duration::from_millis(800) { return cached.clone(); }
-        }
-        use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowTextW, IsWindow};
-        let valid = |h: isize| -> bool {
-            if h == 0 { return false; }
-            unsafe {
-                if !IsWindow(Some(HWND(h as _))).as_bool() { return false; }
-                let mut cls = [0u16; 64];
-                let n = GetClassNameW(HWND(h as _), &mut cls);
-                n > 0 && String::from_utf16_lossy(&cls[..n as usize]) == "AgentSpeed.TaskbarWidget"
-            }
-        };
-        if !valid(self.as_hwnd) {
-            let can_probe = self.as_probe.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
-            if can_probe {
-                self.as_probe = Some(Instant::now());
-                self.as_hwnd = find_agentspeed_hwnd();
-            } else {
-                self.as_hwnd = 0;
-            }
-        }
-        let parsed = if self.as_hwnd != 0 {
-            let mut buf = [0u16; 256];
-            let n = unsafe { GetWindowTextW(HWND(self.as_hwnd as _), &mut buf) };
-            if n > 0 { parse_agentspeed(&String::from_utf16_lossy(&buf[..n as usize])) } else { None }
-        } else {
-            None
-        };
-        self.as_snap = Some((Instant::now(), parsed.clone()));
-        parsed
     }
     /// 把会跳动的数字换成最长的样子；没有这样的数字就是空的
     fn widest(t: &str, net: [&str; 2], total: impl FnOnce() -> String) -> String {
@@ -865,64 +828,6 @@ impl Sampler {
         }
         o + r
     }
-}
-
-/// 查找 AgentSpeed 隐藏任务栏子窗口（类名为 AgentSpeed.TaskbarWidget）
-fn find_agentspeed_hwnd() -> isize {
-    use windows::core::w;
-    use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, EnumWindows, FindWindowExW, GetClassNameW};
-    unsafe {
-        if let Some(ex) = crate::taskbar::explorer_tray() {
-            if let Ok(h) = FindWindowExW(Some(ex), None, w!("AgentSpeed.TaskbarWidget"), None) {
-                if !h.0.is_null() { return h.0 as isize; }
-            }
-        }
-        unsafe extern "system" fn cb_child(h: HWND, lp: LPARAM) -> windows::core::BOOL {
-            let mut cls = [0u16; 64];
-            let n = GetClassNameW(h, &mut cls);
-            if n > 0 && String::from_utf16_lossy(&cls[..n as usize]) == "AgentSpeed.TaskbarWidget" {
-                *(lp.0 as *mut isize) = h.0 as isize;
-                return false.into();
-            }
-            true.into()
-        }
-        unsafe extern "system" fn cb_top(h: HWND, lp: LPARAM) -> windows::core::BOOL {
-            let mut cls = [0u16; 64];
-            let n = GetClassNameW(h, &mut cls);
-            if n > 0 && String::from_utf16_lossy(&cls[..n as usize]) == "AgentSpeed.TaskbarWidget" {
-                *(lp.0 as *mut isize) = h.0 as isize;
-                return false.into();
-            }
-            let _ = EnumChildWindows(Some(h), Some(cb_child), lp);
-            (*(lp.0 as *const isize) == 0).into()
-        }
-        let mut found: isize = 0;
-        let _ = EnumWindows(Some(cb_top), LPARAM(&mut found as *mut _ as isize));
-        found
-    }
-}
-
-/// 解析 AgentSpeed 标题：支持中英文速率与空闲文案，返回 (数值字符串, 等级文案)
-pub fn parse_agentspeed(title: &str) -> Option<(String, String)> {
-    let t = title.trim();
-    if t.is_empty() { return None; }
-    let body = t.split_once(':').or_else(|| t.split_once('：')).map(|x| x.1.trim()).unwrap_or(t);
-    let low = body.to_lowercase();
-    if low == "idle" || body == "空闲" || body.contains("未运行") {
-        return Some(("0".into(), String::new()));
-    }
-    let chars: Vec<char> = body.chars().collect();
-    let mut i = 0;
-    while i < chars.len() && !chars[i].is_ascii_digit() { i += 1; }
-    if i >= chars.len() { return None; }
-    let mut j = i;
-    while j < chars.len() && (chars[j].is_ascii_digit() || chars[j] == '.' || chars[j] == ',') { j += 1; }
-    let mut num: String = chars[i..j].iter().filter(|c| **c != ',').collect();
-    if j < chars.len() && matches!(chars[j], 'K' | 'k' | 'M' | 'm' | 'B' | 'b') {
-        num.push(chars[j].to_ascii_uppercase());
-    }
-    let tier = body.split(['，', ',']).nth(1).map(|s| s.trim().to_string()).unwrap_or_default();
-    Some((num, tier))
 }
 
 pub fn private_bytes() -> usize {
@@ -1299,11 +1204,11 @@ impl Host {
                 // 停用过再启用的还没安排；失败停下的等主人刷新
                 if p.fails >= 3 || !timed && p.next.is_some() { continue; }
                 // 重新载入从头开始：子进程只发变了的部分，旧内容留着会对不上
-                if self.live.has(&p.id) { p.reset(); (changed[match p.place { Place::Dock => 1, Place::Island => 2, _ => 0 }], changed[2]) = (true, true); }
+                if self.live.has(&p.id) { p.reset(); (changed[p.place as usize], changed[2]) = (true, true); }
                 p.next = None;
                 p.space.clear();
                 self.born.push(p.id.clone());
-                if let Err(e) = self.live.load(ui.0 as isize, &p.id, &p.load_msg(&self.sets), &p.fields) { p.fails = 3; p.err = e; changed[match p.place { Place::Dock => 1, Place::Island => 2, _ => 0 }] = true; }
+                if let Err(e) = self.live.load(ui.0 as isize, &p.id, &p.load_msg(&self.sets), &p.fields) { p.fails = 3; p.err = e; changed[p.place as usize] = true; }
                 continue;
             }
             if !timed && !wake { continue; }
@@ -1321,15 +1226,7 @@ impl Host {
                 let (mut b, mut sub) = (Line::default(), String::new());
                 if !music || crate::media::get(|_| ()).is_some() {
                     // 变量内容（歌名、歌词）是外部文字，不按参数语法解析
-                    let txt: String = self.s.expand(&p.text, nic).chars().filter(|c| !c.is_control()).take(80).collect();
-                    let hide_icon = p.text.contains("{agentspeed") && txt.trim().is_empty();
-                    b = Line {
-                        text: txt,
-                        icon: if hide_icon { 0 } else { p.icon },
-                        mac_icon: if hide_icon { String::new() } else { p.mac_icon.clone() },
-                        color: p.color,
-                        ..Default::default()
-                    };
+                    b = Line { text: self.s.expand(&p.text, nic).chars().filter(|c| !c.is_control()).take(80).collect(), icon: p.icon, mac_icon: p.mac_icon.clone(), color: p.color, ..Default::default() };
                     let r = if p.text.contains("{down}") || p.text.contains("{up}") { self.s.net(nic) } else { (0.0, 0.0) };
                     let t = Instant::now();
                     let net = [p.nets[0].fit(r.0, t), p.nets[1].fit(r.1, t)];
@@ -1796,21 +1693,11 @@ mod tests {
     #[test]
     fn gbk() { assert_eq!(from_cp(&[0xC4, 0xE3, 0xBA, 0xC3], 936), "你好"); }
     #[test]
-    fn agentspeed_parse_and_manifest() {
-        assert_eq!(parse_agentspeed("Agent Speed: 每秒 420 个 token，赛车"), Some(("420".into(), "赛车".into())));
-        assert_eq!(parse_agentspeed("Agent Speed: 每秒 1.5K 个 token，火箭"), Some(("1.5K".into(), "火箭".into())));
-        assert_eq!(parse_agentspeed("Agent Speed: 每秒 0 个 token"), Some(("0".into(), "".into())));
-        assert_eq!(parse_agentspeed("Agent Speed: 空闲"), Some(("0".into(), "".into())));
-        assert_eq!(parse_agentspeed("Agent Speed: 156 tok/s"), Some(("156".into(), "".into())));
-        assert_eq!(parse_agentspeed("Agent Speed: 156 tokens/s, Car"), Some(("156".into(), "Car".into())));
-        assert_eq!(parse_agentspeed("Agent Speed: Idle"), Some(("0".into(), "".into())));
-        assert_eq!(parse_agentspeed(""), None);
-        let p = Plugin::parse("agent-speed", "C:\\p".into(), "name=AS\nicon=mac:gauge\nclick=tray:agentspeed.exe\ntext={agentspeed}\nevery=1".into(), &[]);
-        assert_eq!(p.mac_icon, "gauge");
-        assert_eq!(p.click, "tray:agentspeed.exe");
-        assert_eq!(p.every, 1);
-        let c = Plugin::parse("youxiao-calendar", "C:\\p".into(), "name=YX\nplace=clock\nclick=keys:ctrl+alt+x".into(), &[]);
-        assert_eq!(c.place, Place::Clock);
+    fn native_slot_and_clock_replaces_manifest() {
+        let p = Plugin::parse("agent-speed", "C:\\p".into(), "name=AS\nslot=tray_child\nslot_class=AgentSpeed.TaskbarWidget\nslot_max=200".into(), &[]);
+        assert!(p.is_slot() && p.slot_class == "AgentSpeed.TaskbarWidget" && p.err.is_empty());
+        let c = Plugin::parse("youxiao-calendar", "C:\\p".into(), "name=YX\nreplaces=clock\nclick=keys:ctrl+alt+x".into(), &[]);
+        assert_eq!(c.replaces, vec!["clock".to_string()]);
         assert_eq!(c.click, "keys:ctrl+alt+x");
     }
 

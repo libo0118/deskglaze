@@ -338,22 +338,12 @@ impl App {
             }
             // 够高时分两行：时间在上，日期在下
             "clock" if c.bar_h >= 40.0 && c.clock.contains("  ") => {
-                if let Some(p) = self.plugins.list.iter().find(|p| p.on && p.place == plugin::Place::Clock && !p.bar.text.is_empty()) {
-                    if let Some((d, h)) = p.bar.text.split_once("  ") {
-                        let (d, h) = (d.trim().to_string(), h.trim().to_string());
-                        return vec![Piece { w: g.width(&d, f - 1.0, false).max(g.width(&h, f - 1.0, false)) + 22.0, hit: Hit::Clock, d: D::Clock(h, d) }];
-                    }
-                    return vec![text(p.bar.text.clone(), false, 500.0, Hit::Clock)];
-                }
                 let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
                 let (d, h) = c.clock.split_once("  ").unwrap();
                 let (d, h) = (crate::config::fmt_time(d.trim(), &t), crate::config::fmt_time(h.trim(), &t));
                 vec![Piece { w: g.width(&d, f - 1.0, false).max(g.width(&h, f - 1.0, false)) + 22.0, hit: Hit::Clock, d: D::Clock(h, d) }]
             }
             "clock" => {
-                if let Some(p) = self.plugins.list.iter().find(|p| p.on && p.place == plugin::Place::Clock && !p.bar.text.is_empty()) {
-                    return vec![text(p.bar.text.clone(), false, 500.0, Hit::Clock)];
-                }
                 let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
                 vec![text(crate::config::fmt_time(&c.clock, &t), false, 500.0, Hit::Clock)]
             }
@@ -966,30 +956,7 @@ impl App {
             return match btn { 1 => { let m = match &h { Hit::Win(w) => self.item_menu(self.dock.items[i].of(*w)), _ => self.dock_menu(i) }; self.open(Kind::Menu(m), At::Mid(r.x + r.w / 2.0)) } 2 => self.dock_middle(i), _ => self.dock_click(i) };
         }
         if btn == 1 && h == Hit::Start { let m = self.system_menu(); return self.toggle(Kind::Menu(m), At::Below(r.x)); }
-        if h == Hit::Clock {
-            if let Some((pi, _)) = self.plugins.list.iter().enumerate().find(|(_, p)| p.on && p.place == plugin::Place::Clock) {
-                if btn == 1 {
-                    let m = self.plugin_menu(pi);
-                    return self.toggle(Kind::Menu(m), At::BelowRight(r.x + r.w));
-                }
-                let click = self.plugins.list[pi].click.clone();
-                if !click.is_empty() {
-                    let s = self.scale;
-                    let sr = RECT {
-                        left: self.screen.left + (r.x * s) as i32,
-                        top: self.bar.surf.y,
-                        right: self.screen.left + ((r.x + r.w) * s) as i32,
-                        bottom: self.bar.surf.y + self.bar.surf.h,
-                    };
-                    if !self.trigger_custom_action(&click, Some(sr)) {
-                        self.close_pop();
-                        tasks::launch(click.strip_prefix("open:").unwrap_or(&click).trim(), "");
-                    }
-                    return;
-                }
-            }
-            if btn == 1 { return self.open_notes(); }
-        }
+        if btn == 1 && h == Hit::Clock { return self.open_notes(); }
         if btn == 1 && h == Hit::More {
             let mut m = vec![mi(t!("bar.tray.drag"), Act::Toggle("tray_drag")).check(self.cfg.tray_drag)];
             if !self.cfg.trays.is_empty() || !self.cfg.tray_order.is_empty() { m.push(mi(t!("bar.tray.reset"), Act::TrayAuto)); }
