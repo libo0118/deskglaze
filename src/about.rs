@@ -158,7 +158,7 @@ impl App {
     pub fn about(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
         let (mx, my) = p.mouse;
         let sp = specs();
-        let w = 324.0;
+        let w = 356.0;
         let x0 = M;
         let mut y = M;
 
@@ -205,7 +205,7 @@ impl App {
             (t!("about.os"), &sp.os),
             (t!("about.uptime"), &uptime),
         ];
-        let lw = 68.0;
+        let lw = 62.0;
         let rx = x0 + 20.0 + lw + 12.0;
         let rw = w - 20.0 - lw - 12.0 - 20.0;
         for (k, v) in rows {
