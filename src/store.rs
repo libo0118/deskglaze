@@ -1,7 +1,10 @@
 //! 插件商店。
 //!
 //! 插件在单独的仓库里，合并后自动生成清单 index.txt，记着提交号和每个文件的 SHA-256。
+//! 配好了签名清单（release.conf）时改用 catalog.rs 的新目录，下面这种只用来离线浏览。
 //! 清单只从 GitHub 或 jsDelivr 取；文件可以走任意加速源，但校验值对不上就丢弃，所以加速源不需要被信任。
+use crate::catalog::{self, Pick, StoreDoc};
+use crate::dist::{self, Role};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -12,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 pub const PAGE: &str = ":store";
 /// 下载源：自动、GitHub、jsDelivr、加速 1、加速 2、自定义
 pub const SOURCES: [&str; 6] = ["source.auto", "GitHub", "jsDelivr", "source.mirror1", "source.mirror2", "source.custom"];
-const REPO: &str = "perfree/deskglaze-plugins";
+pub const REPO: &str = "perfree/deskglaze-plugins";
 pub const HOME: &str = "https://github.com/perfree/deskglaze-plugins";
 const FAST: [&str; 2] = ["https://gh-proxy.com/", "https://ghproxy.net/"];
 /// 有哪些分类由清单决定（开头的 tag= 行，以及插件自己写的）。这里只是旧清单、离线时的先后和译名，新增分类不用改
@@ -30,30 +33,36 @@ pub fn kind(s: &str) -> String {
 /// 清单开头列出的一个分类：插件里写的名字，以及各语言的译名（语言, 名称）
 #[derive(Clone, Debug, PartialEq)]
 pub struct Kind { key: String, names: Vec<(String, String)> }
-/// 单个文件最大多少。插件仓库只收到 1 MB：0.2.2 及更早的版本遇到更大的，整个商店都打不开
-const BIG: usize = 4 << 20;
+impl Kind { pub fn new(k: &str, en: &str) -> Kind { Kind { key: kind(k), names: vec![("en".into(), en.chars().take(24).collect())] } } }
+/// 一次下载最大多少，也是一个插件所有文件加起来的上限；单个文件不另外限制。
+/// 旧清单 index.txt 里仍不能放超过 1 MB 的：0.2.2 及更早的版本遇到了，整个商店都打不开
+const BIG: usize = 20 << 20;
+/// 商店里的图片：滚动时就会下载，不能太大
+const PIC: usize = 4 << 20;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Have { No, Same, Differs }
+pub enum Have { No, Same, Differs, /** 装着的比目录里的新 */ Newer, /** 主人改过，或者不知道是哪来的 */ Edited }
 #[derive(Clone, Debug, PartialEq)]
 pub struct File { pub name: String, pub sha: String, pub size: usize }
 #[derive(Clone, Debug, PartialEq)]
-pub struct Entry { pub id: String, pub name: String, pub desc: String, pub by: String, /** 分类，照清单里写的 */ pub kind: String, pub run: bool, pub version: String, /** 至少需要的能力版本 */ pub api: u32, /** 声明的权限 */ pub perms: Vec<String>, pub files: Vec<File>, pub icon: Option<File>, pub preview: Option<File>, pub have: Have }
+pub struct Entry { pub id: String, pub name: String, pub desc: String, pub by: String, /** 分类，照清单里写的 */ pub kind: String, pub run: bool, pub version: String, /** 至少需要的能力版本 */ pub api: u32, /** 声明的权限 */ pub perms: Vec<String>, pub files: Vec<File>, pub icon: Option<File>, pub preview: Option<File>, pub have: Have, /** 签名目录里选中的版本；旧清单没有 */ pub pick: Option<Pick>, /** 要更新的程序才能用 */ pub old: bool }
 #[derive(Default)]
-pub struct Shop { pub list: Vec<Entry>, pub loading: bool, pub err: String, pub late: bool, /** 已经下载好的图片（校验值） */ pub pics: Vec<String>, /** 没下载到的（下载源 + 校验值，什么时候），过一会儿、刷新或换源后再试 */ fail: Vec<(String, Instant)>, pub busy: Option<String>, tag: String, kinds: Vec<Kind>, /** 清单开头 top= 指定的推荐插件 */ pub top: String, when: Option<Instant> }
-pub static SHOP: Mutex<Shop> = Mutex::new(Shop { list: vec![], loading: false, err: String::new(), late: false, pics: vec![], fail: vec![], busy: None, tag: String::new(), kinds: vec![], top: String::new(), when: None });
+pub struct Shop { pub list: Vec<Entry>, pub loading: bool, pub err: String, pub late: bool, /** 已经下载好的图片（校验值） */ pub pics: Vec<String>, /** 没下载到的（下载源 + 校验值，什么时候），过一会儿、刷新或换源后再试 */ fail: Vec<(String, Instant)>, pub busy: Option<String>, tag: String, kinds: Vec<Kind>, /** 清单开头 top= 指定的推荐插件 */ pub top: String, when: Option<Instant>, /** 只能看：目录过期了，或者只有旧清单 */ pub look: bool, /** 装着的里面被撤销的 (插件, 原因) */ pub banned: Vec<(String, String)>, /** 等主人再点一次确认的，见 catalog::key */ pub ask: String }
+pub static SHOP: Mutex<Shop> = Mutex::new(Shop { list: vec![], loading: false, err: String::new(), late: false, pics: vec![], fail: vec![], busy: None, tag: String::new(), kinds: vec![], top: String::new(), when: None, look: false, banned: vec![], ask: String::new() });
 
 fn old_dir() -> PathBuf { crate::config::dir().join("plugins-old") }
-fn pic_dir() -> PathBuf { crate::config::dir().join("store-cache") }
+fn old_pics() -> PathBuf { crate::config::dir().join("store-cache") }
+/// 新目录的图片单独放：旧版本的缓存原样留着，换回旧版本还能用
+fn pic_dir() -> PathBuf { if dist::on(Role::Store) { crate::config::dir().join("store-images-v2") } else { old_pics() } }
 /// 图片在本地的缓存文件，以校验值命名
 pub fn pic(f: &File) -> PathBuf { pic_dir().join(format!("{}{}", f.sha, &f.name[f.name.len() - 4..])) }
 fn tmp_dir() -> PathBuf { crate::config::dir().join("plugins-tmp") }
 /// 文件夹名、文件名都只允许这些字符：既不会跑出插件目录，也不会影响命令行
-fn plain(s: &str) -> bool { !s.is_empty() && s.len() <= 64 && !s.starts_with('.') && !s.ends_with('.') && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) }
+pub fn plain(s: &str) -> bool { !s.is_empty() && s.len() <= 64 && !s.starts_with('.') && !s.ends_with('.') && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) }
 
 impl Entry {
     /// 这个程序太旧，装了也用不了
-    pub fn too_new(&self) -> bool { crate::plugin::above(self.api) }
+    pub fn too_new(&self) -> bool { self.old || crate::plugin::above(self.api) }
 }
 impl Shop {
     /// 分类显示的名称：清单里的译名，其次是程序自带的，都没有就照原样
@@ -83,7 +92,7 @@ fn parse_in(code: &str, s: &str) -> Option<Index> {
     for l in s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         if let Some(id) = l.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             if !plain(id) { return None; }
-            v.push(Entry { id: id.into(), name: id.into(), desc: String::new(), by: String::new(), kind: OTHER.into(), run: false, version: String::new(), api: 0, perms: vec![], files: vec![], icon: None, preview: None, have: Have::No });
+            v.push(Entry { id: id.into(), name: id.into(), desc: String::new(), by: String::new(), kind: OTHER.into(), run: false, version: String::new(), api: 0, perms: vec![], files: vec![], icon: None, preview: None, have: Have::No, pick: None, old: false });
             continue;
         }
         let (k, x) = l.split_once('=')?;
@@ -127,9 +136,9 @@ fn parse_in(code: &str, s: &str) -> Option<Index> {
     }
     let ok = |e: &Entry| (1..=20).contains(&e.files.len()) && e.files.iter().any(|f| f.name == "plugin.ini");
     if !plain(&tag) || !v.iter().all(ok) { return None; }
-    // 文件太大的只跳过那一个插件，图片太大就不显示，其他的照常
-    let fits = |f: &File| f.size <= BIG;
-    v.retain(|e| e.files.iter().all(fits));
+    // 总共太大的只跳过那一个插件，图片太大就不显示，其他的照常
+    let fits = |f: &File| f.size <= PIC;
+    v.retain(|e| e.files.iter().try_fold(0usize, |a, f| a.checked_add(f.size)).is_some_and(|n| n <= BIG));
     for e in &mut v { e.icon = e.icon.take().filter(fits); e.preview = e.preview.take().filter(fits); }
     Some(Index { tag, time, top, kinds, list: v })
 }
@@ -142,7 +151,8 @@ pub fn sha(b: &[u8]) -> String {
 }
 
 /// 已装的与清单是否一致
-fn check(e: &Entry) -> Have {
+fn check(e: &mut Entry) -> Have {
+    if e.pick.is_some() { return catalog::compare(&crate::config::dir(), e); }
     let d = crate::plugin::user_dir().join(&e.id);
     if !d.join("plugin.ini").is_file() { return Have::No; }
     if e.files.iter().all(|f| std::fs::read(d.join(&f.name)).is_ok_and(|b| sha(&b) == f.sha)) { Have::Same } else { Have::Differs }
@@ -151,7 +161,7 @@ fn check(e: &Entry) -> Have {
 pub fn scan() { for e in &mut SHOP.lock().unwrap().list { e.have = check(e); } }
 
 /// 自己填的加速地址：必须是 https，不含会影响命令行的字符
-fn custom(s: &str) -> Option<String> {
+pub fn custom(s: &str) -> Option<String> {
     let s = s.trim();
     let ok = s.len() > 12 && s.starts_with("https://") && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '.' | '-' | '_'));
     ok.then(|| format!("{}/", s.trim_end_matches('/')))
@@ -159,7 +169,7 @@ fn custom(s: &str) -> Option<String> {
 fn raw(tag: &str, p: &str) -> String { format!("https://raw.githubusercontent.com/{REPO}/{tag}/{p}") }
 fn cdn(tag: &str, p: &str) -> String { format!("https://cdn.jsdelivr.net/gh/{REPO}@{tag}/{p}") }
 /// 依次尝试的地址：选中的在最前，不通时退回官方源；「自动」最后才用加速站
-fn urls(src: usize, own: &str, tag: &str, p: &str) -> Vec<String> {
+pub fn urls(src: usize, own: &str, tag: &str, p: &str) -> Vec<String> {
     let (g, j) = (raw(tag, p), cdn(tag, p));
     match src {
         1 => vec![g, j],
@@ -188,7 +198,7 @@ pub fn grab(v: &[String], dir: &Path, max: usize, secs: u32, kind: &str, good: i
     for (i, u) in v.iter().enumerate() {
         // 自检：模拟连不上某些地址
         #[cfg(feature = "shot")]
-        if std::env::var("DESKGLAZE_BLOCK").is_ok_and(|b| u.contains(&b)) { continue; }
+        if dist::fixtures().is_some() || std::env::var("DESKGLAZE_BLOCK").is_ok_and(|b| u.contains(&b)) { continue; }
         let _ = std::fs::remove_file(dir.join("download"));
         // 只允许 https，跳转后也一样
         let r = crate::plugin::exec(&format!("curl.exe -sfL --proto =https --proto-redir =https --connect-timeout 4 --max-time {secs} --speed-limit 4096 --speed-time 12 --max-filesize {max} -H \"Accept: {kind}\" -o download \"{u}\""), dir, secs + 13, 64);
@@ -204,7 +214,7 @@ fn go(ui: isize, f: impl FnOnce() + Send + 'static) -> bool { std::thread::Build
 /// 图片没下载到，隔多久再试：网络只是断了一下的，不用等到重新打开
 const AGAIN: Duration = Duration::from_secs(20);
 /// 一张要显示的图片
-struct Want { id: String, file: File, tag: String, src: usize, own: String }
+struct Want { file: File, urls: Vec<String>, src: usize, /** 新目录的，见 dist::take */ own: Option<String> }
 /// 等着下载的和正在下载的
 struct Line { q: Vec<Want>, now: Vec<String>, running: usize }
 static LINE: Mutex<Line> = Mutex::new(Line { q: vec![], now: vec![], running: 0 });
@@ -215,7 +225,8 @@ pub fn want(s: &Shop, ui: isize, id: &str, f: &File, src: usize, own: &str) -> b
     if s.fail.iter().any(|x| x.0 == key && x.1.elapsed() < AGAIN) { return false; }
     let mut l = LINE.lock().unwrap();
     if l.now.contains(&f.sha) || l.q.iter().any(|w| w.file.sha == f.sha) { return true; }
-    l.q.push(Want { id: id.into(), file: f.clone(), tag: s.tag.clone(), src, own: own.into() });
+    let p = s.list.iter().find(|e| e.id == id).and_then(|e| e.pick.as_ref());
+    l.q.push(Want { file: f.clone(), urls: p.map_or_else(|| urls(src, own, &s.tag, &format!("plugins/{id}/{}", f.name)), |p| p.links(id, &f.name, src, own)), src, own: p.map(|_| own.into()) });
     // 最多三路同时下载，先好的先显示
     if l.running < 3 {
         let ok = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || loop {
@@ -246,14 +257,19 @@ fn pics(mut left: Vec<Want>) {
         if ok { SHOP.lock().unwrap().pics.push(w.file.sha.clone()); }
         !ok
     });
+    // 旧缓存里有同一张就不用下载
+    if d != old_pics() { for w in &left { let p = pic(&w.file); if let Some(b) = p.file_name().and_then(|n| std::fs::read(old_pics().join(n)).ok()).filter(|b| sha(b) == w.file.sha) { let _ = dist::write(&p, &b); } } }
+    mark(&mut left);
+    // 新目录的地址里有作者写的内容，不能拼成命令行
+    for w in &left { if let Some(own) = &w.own { if let Ok(b) = dist::take(&w.urls, w.file.size, 12, own, |b| b.len() == w.file.size && sha(b) == w.file.sha) { let _ = dist::write(&pic(&w.file), &b); } } }
     mark(&mut left);
     for k in 0..6 {
-        let v: Vec<(String, &File)> = left.iter().filter_map(|w| Some((urls(w.src, &w.own, &w.tag, &format!("plugins/{}/{}", w.id, w.file.name)).into_iter().nth(k)?, &w.file))).collect();
+        let v: Vec<(String, &File)> = left.iter().filter(|w| w.own.is_none()).filter_map(|w| Some((w.urls.get(k)?.clone(), &w.file))).collect();
         if v.is_empty() { break; }
         #[cfg(feature = "shot")]
         if let Ok(b) = std::env::var("DESKGLAZE_BLOCK") { if v.iter().any(|x| x.0.contains(&b)) { std::thread::sleep(Duration::from_millis(400)); continue; } }
         let to: String = v.iter().map(|(u, f)| format!(" -o {}.part \"{u}\"", f.sha)).collect();
-        let _ = crate::plugin::exec(&format!("curl.exe -sfL -Z --parallel-max 6 --proto =https --proto-redir =https --connect-timeout 4 --max-time 12 --max-filesize {BIG}{to}"), &d, 20, 96);
+        let _ = crate::plugin::exec(&format!("curl.exe -sfL -Z --parallel-max 6 --proto =https --proto-redir =https --connect-timeout 4 --max-time 12 --max-filesize {PIC}{to}"), &d, 20, 96);
         for (_, f) in v {
             let p = d.join(format!("{}.part", f.sha));
             if std::fs::read(&p).is_ok_and(|b| b.len() == f.size && sha(&b) == f.sha) { let _ = std::fs::rename(&p, pic(f)); } else { let _ = std::fs::remove_file(&p); }
@@ -275,11 +291,42 @@ fn show(x: &Index) {
     let mut s = SHOP.lock().unwrap();
     (s.tag, s.top, s.kinds, s.list) = (x.tag.clone(), x.top.clone(), x.kinds.clone(), x.list.clone());
     for e in &mut s.list { e.have = check(e); }
+    // 有了签名目录，旧清单就只能看
+    s.look = dist::on(Role::Store);
+}
+fn show_signed(g: &dist::Good<StoreDoc>) {
+    let root = crate::config::dir();
+    let (mut list, banned) = (g.doc.list(crate::lang::code()), g.doc.banned(&root));
+    for e in &mut list {
+        e.have = check(e);
+        // 装着的那个被撤销了：旧一点的也可以换上
+        if e.have == Have::Newer && banned.iter().any(|b| b.0 == e.id) { e.have = Have::Differs; }
+        if !g.late { catalog::claim(&root, e); }
+    }
+    let mut s = SHOP.lock().unwrap();
+    (s.tag, s.top, s.kinds, s.list, s.banned, s.look) = (String::new(), g.doc.top(), g.doc.kinds(), list, banned, g.late);
+}
+fn kept_old() -> Option<Index> { std::fs::read_to_string(old_pics().join(INDEX)).ok().and_then(|t| parse(&t)) }
+/// 取签名目录。取不到就继续用上次的
+fn refresh_signed(ui: isize, src: usize, own: &str, asked: bool) {
+    let kept = dist::cached::<StoreDoc>();
+    match &kept { Some(g) => show_signed(g), None => if let Some(x) = kept_old() { show(&x) } }
+    tell(ui, crate::NOTE_STORE);
+    let r = dist::latest::<StoreDoc>(src, own, asked);
+    if let Ok(g) = &r { show_signed(g); }
+    let mut s = SHOP.lock().unwrap();
+    s.loading = false;
+    match r {
+        Ok(_) => { s.when = Some(Instant::now()); let list = s.list.clone(); drop(s); tidy(&list); }
+        Err(dist::Bad::Net) => s.err = if s.list.is_empty() { t!("store.err.list") } else { t!("store.err.old") }.into(),
+        Err(e) => s.err = e.text().into(),
+    }
 }
 /// 插件页也要用分类和还有几个没装：商店还没打开过时，先用上次存下的清单，不联网
 pub fn warm() {
     if !SHOP.lock().unwrap().list.is_empty() { return scan(); }
-    if let Some(x) = std::fs::read_to_string(pic_dir().join(INDEX)).ok().and_then(|t| parse(&t)) { show(&x); }
+    if dist::on(Role::Store) { if let Some(g) = dist::cached::<StoreDoc>() { return show_signed(&g); } }
+    if let Some(x) = kept_old() { show(&x); }
 }
 /// 最新的清单 (内容, 是否可能过时)。都来自 GitHub 或 jsDelivr
 fn latest() -> Option<(String, bool)> {
@@ -298,15 +345,17 @@ fn latest() -> Option<(String, bool)> {
     get(cdn("main", INDEX)).map(|t| (t, true))
 }
 
-/// 取清单；一分钟内取过就不再取
-pub fn refresh(ui: isize, force: bool) {
+/// 取清单；gap 秒内取过就不再取。force 是主人自己点的刷新
+pub fn refresh(ui: isize, force: bool, gap: u64, src: usize, own: &str) {
     {
         let mut s = SHOP.lock().unwrap();
-        if s.loading || s.busy.is_some() || !force && s.when.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) { return; }
+        if s.loading || s.busy.is_some() || !force && s.when.is_some_and(|t| t.elapsed() < Duration::from_secs(gap)) { return; }
         (s.loading, s.err) = (true, String::new());
         s.fail.clear();
     }
+    let own = own.to_string();
     let ok = go(ui, move || {
+        if dist::on(Role::Store) { return refresh_signed(ui, src, &own, force); }
         // 先显示上次的，再去取新的
         let kept = std::fs::read_to_string(pic_dir().join(INDEX)).ok().and_then(|t| parse(&t));
         if let Some(k) = &kept { show(k); tell(ui, crate::NOTE_STORE); }
@@ -335,16 +384,22 @@ pub fn install(ui: isize, id: &str, src: usize, own: &str) {
         let mut s = SHOP.lock().unwrap();
         if s.busy.is_some() { return; }
         let Some(e) = s.list.iter().find(|e| e.id == id && !e.too_new()).cloned() else { return };
+        if s.look { return; }
+        // 有风险的要点两次；第二次点的必须还是同一份
+        if catalog::doubt(&e) && s.ask != catalog::key(&e) { s.ask = catalog::key(&e); return; }
+        s.ask.clear();
         (s.busy, s.err) = (Some(id.into()), String::new());
         (e, s.tag.clone())
     };
     let own = own.to_string();
+    let mut e = e;
     let ok = go(ui, move || {
-        let r = put(&e, |f| load(&urls(src, &own, &tag, &format!("plugins/{}/{}", e.id, f.name)), &tmp_dir(), f.size, |b| b.len() == f.size && sha(b) == f.sha).map(|x| x.0));
+        let r = if e.pick.is_some() { catalog::install(&e, src, &own) } else { put(&e, |f| load(&urls(src, &own, &tag, &format!("plugins/{}/{}", e.id, f.name)), &tmp_dir(), f.size, |b| b.len() == f.size && sha(b) == f.sha).map(|x| x.0)) };
         let mut s = SHOP.lock().unwrap();
         s.busy = None;
         if let Err(x) = r { s.err = t!("store.err.install", e.name, x); }
-        let h = check(&e);
+        let h = check(&mut e);
+        if h == Have::Same { s.banned.retain(|b| b.0 != e.id); }
         if let Some(x) = s.list.iter_mut().find(|x| x.id == e.id) { x.have = h; }
     });
     if !ok { SHOP.lock().unwrap().busy = None; }
@@ -373,7 +428,7 @@ fn aside(id: &str) -> std::io::Result<PathBuf> {
     std::fs::rename(crate::plugin::user_dir().join(id), &to)?;
     Ok(to)
 }
-pub fn remove(id: &str) -> bool { !id.is_empty() && !id.contains(['/', '\\', ':']) && id != ".." && id != "." && aside(id).is_ok() }
+pub fn remove(id: &str) -> bool { !id.is_empty() && !id.contains(['/', '\\', ':']) && id != ".." && id != "." && aside(id).is_ok() && { catalog::forget(id); SHOP.lock().unwrap().banned.retain(|b| b.0 != id); true } }
 
 #[cfg(test)]
 mod tests {
@@ -419,7 +474,7 @@ mod tests {
     #[test]
     fn large() {
         let h = "a".repeat(64);
-        let v = parse(&format!("ref=v\n[a]\nfile=plugin.ini|{h}|5\nfile=b.png|{h}|3000000\n[b]\nfile=plugin.ini|{h}|5\nfile=b.png|{h}|99000000\n[c]\nicon=icon.png|{h}|99000000\nfile=plugin.ini|{h}|5\n")).unwrap().list;
+        let v = parse(&format!("ref=v\n[a]\nfile=plugin.ini|{h}|5\nfile=b.png|{h}|15000000\n[b]\nfile=plugin.ini|{h}|5\nfile=b.png|{h}|99000000\n[c]\nicon=icon.png|{h}|99000000\nfile=plugin.ini|{h}|5\n")).unwrap().list;
         assert_eq!(v.iter().map(|e| (e.id.as_str(), e.icon.is_some())).collect::<Vec<_>>(), [("a", false), ("c", false)]);
     }
     #[test]

@@ -1,4 +1,4 @@
-//! 面板的打开与关闭动画：淡入淡出，同时从来处滑出一小段。只改窗口的不透明度和位置，不重画内容。
+//! 面板的打开与关闭动画：原地淡入淡出，关得比开得快；只有通知横幅同时从屏幕边上滑进来。只改窗口的不透明度和位置，不重画内容。
 //! 关闭时面板的窗口照旧马上销毁（焦点、点击都不用等动画），画面移交给一个鼠标穿透的窗口继续淡出。
 use crate::gfx::Surface;
 use std::cell::{Cell, RefCell};
@@ -7,10 +7,8 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::*;
 
 /// 打开、关闭各用多少秒；滑多远（逻辑像素）
-const IN: f32 = 0.22;
-const OUT: f32 = 0.20;
-/// 进度到这里时已经完全不透明
-const FULL: f32 = 0.67;
+const IN: f32 = 0.16;
+const OUT: f32 = 0.13;
 pub const SLIDE: f32 = 14.0;
 
 thread_local! {
@@ -31,28 +29,30 @@ impl Fade {
     pub fn gone(&self) -> bool { self.out && self.t <= 0.0 }
     /// 重新出现；fresh：窗口已经藏起来了，从头开始
     pub fn enter(&mut self, fresh: bool) {
+        // 关到一半又打开：两条曲线不一样，换算到同样的不透明度，不跳变
+        if self.out { self.t = 1.0 - (1.0 - self.t * self.t).cbrt(); }
         self.out = false;
         self.last = None;
         if !on() { self.t = 1.0 } else if fresh { self.t = 0.0 }
     }
     /// 从现在的位置往回收
     pub fn leave(&mut self) {
+        if !self.out { self.t = (1.0 - (1.0 - self.t).powi(3)).sqrt(); }
         self.out = true;
         self.last = None;
-        // 打开的最后一段不透明度已经满了，只剩不到一像素的滑动。往回走时跳过它，一关就开始变淡
-        self.t = self.t.min(FULL);
     }
     pub fn step(&mut self) {
         // 第一帧往往很慢（正在画内容），不能算进动画里，否则一上来就跳掉一截
-        let dt = self.last.replace(Instant::now()).map_or(if self.out { 0.016 } else { 0.0 }, |t| t.elapsed().as_secs_f32().min(0.034));
+        // 但也不能从零开始：那样点下去的头一帧什么都看不见，显得不跟手
+        let dt = self.last.replace(Instant::now()).map_or(0.016, |t| t.elapsed().as_secs_f32().min(0.034));
         self.go(dt * SPEED.get().max(0.5));
     }
     fn go(&mut self, dt: f32) { self.t = (self.t + if self.out { -dt / OUT } else { dt / IN }).clamp(0.0, 1.0); }
     /// (不透明度, 偏移)，偏移按 scale 换成物理像素
     pub fn pose(&self, scale: f32) -> (f32, i32, i32) {
         let far = (1.0 - self.t).powi(3) * scale;
-        // 不透明度走得比位置快，尾段只剩一点点滑动，看着利落
-        let a = 1.0 - (1.0 - (self.t / FULL).min(1.0)).powi(2);
+        // 打开：头一帧就看得见三成，两三帧过半，后面慢慢补满，点下去立刻有反应。关闭：一关就开始变淡
+        let a = if self.out { self.t * self.t } else { 1.0 - (1.0 - self.t).powi(3) };
         (a, (self.from.0 * far).round() as i32, (self.from.1 * far).round() as i32)
     }
 }
@@ -134,7 +134,7 @@ mod tests {
         f.go(0.05);
         let half = f.pose(1.0);
         f.leave();
-        assert_eq!(f.pose(1.0), half);
+        assert!((f.pose(1.0).0 - half.0).abs() < 1e-4);
         while f.moving() { f.go(0.016); }
         assert!(f.gone() && f.pose(1.0).0 == 0.0);
         f.enter(true);

@@ -25,7 +25,7 @@ const STACK: usize = 256 << 10;
 const TURN: Duration = Duration::from_secs(2);
 /// 连着超时几次就停掉：同一个进程里的其他插件要跟着等
 const STRIKES: u8 = 3;
-/// 一次发给主程序的单项内容、读取的文件和存的数据、联网发送和收到的内容各自的上限
+/// 一次发给主程序的单项内容、存的数据、联网发送和收到的内容各自的上限
 const PUT: usize = 256 << 10;
 const FILE: usize = 1 << 20;
 const BODY: usize = 256 << 10;
@@ -51,7 +51,7 @@ fn quote(s: &str) -> String {
     o
 }
 /// 只能是插件文件夹里的文件名：不含路径，也不是 NUL、COM1 这类设备名
-fn plain(s: &str) -> bool {
+pub(crate) fn plain(s: &str) -> bool {
     let stem = s.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
     let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.chars().count() == 4;
     !s.is_empty() && !s.starts_with('.') && !s.ends_with(['.', ' ']) && !device && !s.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) && !s.chars().any(char::is_control)
@@ -61,7 +61,7 @@ fn read(dir: &Path, name: &str) -> Result<String, String> {
     let f = dir.join(name);
     let bad = |e: String| format!("{name}: {e}");
     let m = std::fs::metadata(&f).map_err(|e| bad(e.to_string()))?;
-    if !m.is_file() || m.len() > FILE as u64 { return Err(bad(tr("不是文件，或者超过 1 MB", "not a file, or larger than 1 MB"))); }
+    if !m.is_file() || m.len() > MEMORY as u64 { return Err(bad(tr("不是文件，或者超过插件的内存上限 32 MB", "not a file, or larger than the 32 MB plugin memory limit"))); }
     let b = std::fs::read(&f).map_err(|e| bad(e.to_string()))?;
     Ok(String::from_utf8_lossy(b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&b)).into_owned())
 }
@@ -162,7 +162,7 @@ struct Shared {
     id: String, dir: PathBuf, data: PathBuf, perms: Vec<String>, rev: u32,
     /// 这一轮写的、上次发出去的
     now: Vec<(usize, String)>, last: [Option<String>; KEYS.len()],
-    says: Vec<String>, sets: Vec<String>, store: Option<String>, timers: Vec<Timer>, jobs: VecDeque<Job>, busy: usize,
+    says: Vec<String>, sets: Vec<(String, String)>, store: Option<String>, timers: Vec<Timer>, jobs: VecDeque<Job>, busy: usize,
     /// 没人处理的 Promise 错误
     lost: Vec<String>,
 }
@@ -310,7 +310,7 @@ impl Plug {
             s.last[k] = Some(v);
         }
         if !o.is_empty() { out.push(format!("{{\"t\":\"out\",\"id\":{}{o}}}", quote(&s.id))); }
-        out.append(&mut s.sets);
+        out.extend(s.sets.drain(..).map(|(_, line)| line));
         out.append(&mut s.says);
     }
 }
@@ -337,10 +337,13 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
         if !crate::plugin::write_key(&k) { return; }
         let mut s = q.borrow_mut();
         // 使用独立队列避免被大量日志挤丢；保留最多 2048 字符，供主进程先剥离控制字符再按字段限长。
-        if s.sets.len() >= SETS { return; }
         let rev = s.rev;
         let line = format!("{{\"t\":\"set\",\"id\":{},\"rev\":{rev},\"k\":{},\"v\":{}}}", quote(&s.id), quote(&k), quote(&cut(&v, 2048)));
-        s.sets.push(line);
+        if let Some(entry) = s.sets.iter_mut().find(|entry| entry.0 == k) { entry.1 = line; }
+        else {
+            if s.sets.len() >= SETS { return; }
+            s.sets.push((k, line));
+        }
     })?)?;
     let q = s.clone();
     o.set("log", Function::new(c.clone(), move |l: String, t: String| q.borrow_mut().say("log", &format!(",\"level\":{},\"text\":{}", quote(&l), quote(&cut(&t, 500)))))?)?;
@@ -808,6 +811,15 @@ mod tests {
         for n in 1..=3 { let o = t.wait(); assert!(o.contains(&format!("\"sub\":\"{n}\"")), "{o}"); }
         assert!(s.elapsed() >= Duration::from_millis(290) && t.h.due().is_none());
         assert!(t.load("b", "for (let i = 0; i < 999; i++) setTimeout(() => {}, 1e6)", "").contains("\"error\""));
+    }
+    #[test]
+    fn writeback_limit_counts_distinct_keys() {
+        let mut t = T::new("set_limit");
+        let out = t.load("a", "for (let i = 0; i < 65; i++) desk.set('count', i);", "");
+        assert_eq!(out, r#"{"t":"set","id":"a","rev":0,"k":"count","v":"64"}"#);
+        let out = t.load("b", "for (let i = 0; i < 65; i++) desk.set('k' + i, i); desk.set('k0', 'last');", "");
+        assert_eq!(out.lines().count(), SETS);
+        assert!(out.starts_with(r#"{"t":"set","id":"b","rev":0,"k":"k0","v":"last"}"#) && !out.contains("k64"));
     }
     #[test]
     fn writeback_revision_and_settings_event() {

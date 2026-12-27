@@ -1,0 +1,64 @@
+# 更新清单的续签和补传。发版时由 release.yml 自动做，这里是定时续签和手动入口。说明见 docs/distribution.md
+name: distribute
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 做什么
+        type: choice
+        options: [只续签, 发布或补传, 只补镜像, 预演]
+        default: 只续签
+      tag:
+        description: 标签，如 v0.2.4（发布、预演时要填）
+      init:
+        description: 第一次发布
+        type: boolean
+permissions:
+  contents: read
+concurrency:
+  group: distribute
+  cancel-in-progress: false
+jobs:
+  distribute:
+    if: github.ref == 'refs/heads/main' && vars.CNB_REPO != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: app-release
+    permissions:
+      contents: write
+    env:
+      MODE: ${{ inputs.mode || '只续签' }}
+      TAG: ${{ inputs.tag }}
+      INIT: ${{ inputs.init }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - run: node --test tools/release/distribute.test.mjs
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          APP_SIGNING_KEY_B64: ${{ secrets.APP_SIGNING_KEY_B64 }}
+        run: |
+          a=()
+          case "$MODE" in
+            只续签) a+=(--renew) ;;
+            只补镜像) a+=(--mirror-only) ;;
+            预演) a+=(--tag "$TAG" --dry-run) ;;
+            *) a+=(--tag "$TAG") ;;
+          esac
+          [ "$INIT" = true ] && a+=(--init)
+          node tools/release/distribute.mjs "${a[@]}"
+  # 公开仓库 60 天没有动静，GitHub 会停掉定时任务，清单 90 天后就过期。每次运行都重新启用一下自己
+  awake:
+    if: github.ref == 'refs/heads/main' && vars.CNB_REPO != ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/distribute.yml/enable"

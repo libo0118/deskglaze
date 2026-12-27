@@ -36,7 +36,7 @@ pub enum Flash { Volume(f32, bool), Power(u8, bool), /** 图标 颜色 标题 �
 
 /// 一个活动，展开后也是一页
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum A { Timer, Watch, Job(usize), Music(usize), Plug(usize), Privacy, Shelf, Clips, Tools }
+pub enum A { Timer, Watch, Job(usize), Music(usize), Plug(usize), Privacy, Shelf, Clips, /** 最近的通知 */ Notes, Tools }
 
 #[derive(Clone, PartialEq, Debug)]
 struct Job { win: isize, name: String, pct: f32, state: u32 }
@@ -65,6 +65,8 @@ pub struct Isle {
     beat: u8,
     /// 平常显示的两格：(种类, 文字, 数值)
     rest: Vec<(u32, String, f32)>,
+    /// 通知页：(折行时的宽度, 每条和折好的正文)。只在看着这一页时更新
+    notes: (f32, Vec<(notify::Note, Vec<String>)>),
 }
 impl Isle {
     fn left(&self) -> Option<f32> { self.timer.map(|t| t.2.unwrap_or_else(|| t.0.saturating_duration_since(Instant::now()).as_secs_f32())) }
@@ -112,6 +114,8 @@ impl Island {
         Ok(Island { surf, cur: (0.0, 0.0), to: (0.0, 0.0), canvas: (0.0, 0.0), open: false, mouse: None, hits: vec![], acts: vec![], flash: None, cover: None, last: Instant::now(), vel: (0.0, 0.0), springy: true, full: (0.0, 0.0), eq: None, drag: None, live: false, beat_c: rgba(0xFFFFFF, 1.0), grab: None })
     }
     pub fn moving(&self) -> bool { self.cur != self.to }
+    /// 画布重建后封面要重新读
+    pub fn forget_cover(&mut self) { self.cover = None; }
     pub fn visible(&self) -> bool { self.to.0 > 0.0 }
     /// 正要变成的大小
     pub fn size(&self) -> (f32, f32) { self.to }
@@ -173,6 +177,9 @@ pub fn bars_px(px: &mut [u8], (w, h): (i32, i32), r: R, s: f32, v: &[f32; crate:
 const LINE_BOX: (f32, f32) = (120.0, 6.0);
 /// 平常显示的一格里，图标占的宽度
 fn lead_w(k: u32) -> f32 { if k == 6 { 32.0 } else { 21.0 } }
+/// 通知页：文字从图标右边多远开始；一条多高，没有正文的也留出图标的高度
+const NOTE_X: f32 = 40.0;
+fn note_h(body: &[String]) -> f32 { 30.0 + body.len().max(1) as f32 * 17.0 }
 fn mix(a: C, b: C, t: f32) -> C { let f = |a: f32, b: f32| a + (b - a) * t; C { r: f(a.r, b.r), g: f(a.g, b.g), b: f(a.b, b.b), a: f(a.a, b.a) } }
 
 fn ease(x: f32) -> f32 { let x = x.clamp(0.0, 1.0); 1.0 - (1.0 - x).powi(3) }
@@ -310,17 +317,18 @@ impl App {
     }
     /// 清单里 opt_名称= 的值
     fn isle_opt(&self, k: &str) -> u32 { self.plugins.isle().and_then(|p| p.opts.iter().find(|o| o.0 == k)).and_then(|o| o.1.parse().ok()).unwrap_or(0) }
-    /// 展开后的页签；没有活动时也能翻到文件和剪贴板
+    /// 展开后的页签；没有活动时也能翻到文件、剪贴板和最近的通知
     fn pages(&self) -> Vec<A> {
         let v = self.acts();
         let mut o = vec![A::Tools];
         o.extend(v.iter().copied().filter(|a| matches!(a, A::Music(_))));
         o.extend(v.iter().copied().filter(|a| !matches!(a, A::Music(_) | A::Tools | A::Shelf) && !matches!(a, A::Job(k) if *k > 0)));
         // 页签放不下时少列几个插件
-        let most = ((self.isle_w() - 90.0) / 36.0) as usize - 2;
+        let most = ((self.isle_w() - 90.0) / 36.0) as usize - 3;
         while o.len() > most { let Some(k) = o.iter().rposition(|a| matches!(a, A::Plug(_))) else { break }; o.remove(k); }
         o.push(A::Shelf);
         if self.feat("hist") { o.push(A::Clips); }
+        o.push(A::Notes);
         o
     }
     /// 只当小圆点的插件
@@ -389,7 +397,7 @@ impl App {
         if self.isle_line() { return Some(LINE_BOX); }
         let (a, _) = self.stage();
         let w = match a {
-            A::Tools | A::Clips => if self.isle.rest.is_empty() { 80.0 } else { self.isle.rest.iter().map(|s| lead_w(s.0) + tw(&s.1, 6.0)).sum::<f32>() + (self.isle.rest.len() - 1) as f32 * 16.0 + 24.0 },
+            A::Tools | A::Clips | A::Notes => if self.isle.rest.is_empty() { 80.0 } else { self.isle.rest.iter().map(|s| lead_w(s.0) + tw(&s.1, 6.0)).sum::<f32>() + (self.isle.rest.len() - 1) as f32 * 16.0 + 24.0 },
             A::Timer => h + tw(&hms(self.isle.left().unwrap_or(0.0)), 12.0) + 14.0,
             A::Watch => h + tw(&hms(self.isle.passed().unwrap_or(0.0)), 12.0) + 14.0,
             A::Job(k) => h + tw(&self.isle.jobs[k].name, 12.0).min(150.0) + 56.0,
@@ -426,6 +434,7 @@ impl App {
             A::Job(_) => 8.0 + s.jobs.len().min(5) as f32 * 42.0,
             A::Shelf => if s.shelf.is_empty() { 92.0 } else { 46.0 + s.shelf.len().min(12).div_ceil(6) as f32 * 78.0 },
             A::Clips => if s.clips.is_empty() { 64.0 } else { 44.0 + s.clips.len().min(6).div_ceil(2) as f32 * 30.0 },
+            A::Notes => if s.notes.1.is_empty() { 64.0 } else { 8.0 + s.notes.1.iter().map(|n| note_h(&n.1)).sum::<f32>() },
             A::Plug(k) => {
                 let (els, h) = self.isle_els(k);
                 (if self.plugins.list[k].isle_bare() && !els.is_empty() { 14.0 } else { 62.0 }) + h
@@ -492,6 +501,7 @@ impl App {
         let clip = want && (self.feat("clip") || self.feat("hist"));
         if !self.feat("hist") { self.isle.clips.clear(); }
         if CLIP.replace(clip) != clip { unsafe { use windows::Win32::System::DataExchange::*; let _ = if clip { AddClipboardFormatListener(self.ctl) } else { RemoveClipboardFormatListener(self.ctl) }; } }
+        if !want { notify::forget_all(); self.isle.notes = Default::default(); }
         if !self.feat("mic") { (self.isle.mic, self.isle.cam) = (None, None); }
         self.isle_progress();
         self.isle.rest = if want { self.isle_rest() } else { vec![] };
@@ -501,10 +511,12 @@ impl App {
     /// 内容变化后重新计算目标尺寸并重绘
     pub fn island_update(&mut self) {
         if self.away() { return self.home(|a| a.island_update()); }
+        self.isle_notes_load();
         let c = self.island_compact();
         let was = self.island_gap();
         let (bw, big, springy) = (self.isle_w(), self.isle_open_h(self.stage().0), self.feat("bounce"));
         let Some(i) = &mut self.island else { return };
+        let going = i.moving();
         i.springy = springy;
         if i.open && i.flash.is_none() && c.is_some() { i.full = (bw, big); }
         i.to = match c { Some(_) if i.open && i.flash.is_none() => (bw, big), Some(c) => c, None => (0.0, 0.0) };
@@ -514,10 +526,14 @@ impl App {
         // 给回弹留一点余量
         let room = |a: f32, b: f32| a.max(b) + (a - b).abs() * 0.08 + 2.0;
         i.canvas = (room(i.cur.0, i.to.0), room(i.cur.1, i.to.1));
-        i.last = Instant::now();
-        self.island_draw();
+        // 正在动的时候只是换了内容：计时接着走，否则这一段时间就凭空丢了，看着像顿了一下
+        if !going { i.last = Instant::now(); }
+        // 还在动的话这一帧马上由 island_tick 画，不必先画一遍
+        if !i.moving() { self.island_draw(); }
         if self.island_gap() != was { self.draw_bar(); }
     }
+    /// 现在调音量，岛会不会显示；条件和 island_flash 里的一致，只在主位上调用
+    pub fn isle_volume(&self) -> bool { !self.full && self.feat("volume") && self.island.as_ref().is_some_and(|i| !i.open) }
     pub fn island_flash(&mut self, f: Flash) {
         if self.away() { return self.home(|a| a.island_flash(f)); }
         let on = match &f { Flash::Volume(..) => self.feat("volume"), Flash::Power(..) => self.feat("power"), _ => true };
@@ -632,6 +648,21 @@ impl App {
         self.island_update();
         self.draw_bar();
     }
+    /// 正展开着看通知页
+    fn isle_reads(&self) -> bool { self.island.as_ref().is_some_and(|i| i.open && i.flash.is_none()) && self.stage().0 == A::Notes }
+    fn isle_notes_load(&mut self) {
+        if !self.isle_reads() { return; }
+        let v = notify::recent(|n| self.cfg.mutes.iter().any(|m| m == crate::center::group_key(n)));
+        let w = self.isle_w() - 36.0 - NOTE_X;
+        if self.isle.notes.0 == w && self.isle.notes.1.iter().map(|n| &n.0).eq(&v) { return; }
+        let v = v.into_iter().map(|n| { let b = crate::center::wrap(&n.body, 2, w, |s| self.g.width(s, 12.0, false)); (n, b) }).collect();
+        self.isle.notes = (w, v);
+    }
+    /// 来了新通知，或者有的被清掉了
+    pub fn isle_notes_changed(&mut self) {
+        if self.away() { return self.home(|a| a.isle_notes_changed()); }
+        if self.isle_reads() { self.island_update(); }
+    }
     pub fn feat_note(&self) -> bool { self.feat("note") }
     /// 通知并入灵动岛；返回是否已处理
     pub fn isle_note(&mut self, n: &notify::Note) -> bool {
@@ -659,6 +690,14 @@ impl App {
                     Some((id, Act::Ui(x))) => { self.plugins.act(self.ctl, &id, &x, ""); self.island_draw(); }
                     // 画布要知道点在哪里，见 isle_at
                     Some((_, Act::UiAt(..))) => {}
+                    // 点了一条通知：岛先收起，不挡着要打开的窗口
+                    Some((id, a)) if id.is_empty() => {
+                        if let Some(i) = &mut self.island { (i.open, i.mouse) = (false, None); }
+                        self.isle.page = None;
+                        self.island_update();
+                        self.anim();
+                        self.run(a);
+                    }
                     Some((_, a)) => self.run(a),
                     None => {}
                 }
@@ -743,9 +782,17 @@ impl App {
         let (dnd, muted, dark, bat, bar_bold) = (self.cfg.dnd, self.st.vol.is_some_and(|v| v.1), self.g.dark, self.st.battery, self.cfg.bar_bold);
         // 文件图标：读好之前先画通用图标
         let pics: Vec<_> = if matches!(act, A::Shelf) && self.island.as_ref().is_some_and(|i| i.open) { self.isle.shelf.iter().rev().take(12).map(|f| self.icons.get(&format!("{}{f}", crate::app::SHELF), f, 0, 64)).collect() } else { vec![] };
+        // 通知的图标：先用它自带的头像，再用应用图标
+        let faces: Vec<_> = if act == A::Notes && self.island.as_ref().is_some_and(|i| i.open || i.moving()) {
+            self.isle.notes.1.iter().map(|(n, _)| {
+                let t = notify::target(&n.aumid);
+                let b = self.icons.note(n.id).or_else(|| if n.aumid.is_empty() || n.plug().is_some() { None } else { self.icons.get(&t, &t, 0, 64).map(|b| (b, false)) });
+                (b, self.note_icon(n))
+            }).collect()
+        } else { vec![] };
         let els = match act { A::Plug(k) if self.island.as_ref().is_some_and(|i| i.open || i.moving()) => self.isle_els(k).0, _ => vec![] };
         let (g, s, st, plugins, icons) = (&self.g, self.scale, &self.isle, &self.plugins.list, &self.icons);
-        let (notch, blend, hid) = (self.notch(), self.isle_opt("blend"), self.bar.hidden());
+        let (notch, blend, hid, tall) = (self.notch(), self.isle_opt("blend"), self.bar.hidden(), self.slot_tall());
         let Some(i) = &mut self.island else { return };
         if full || i.cur.0 < 1.0 || (!i.visible() && !i.moving()) {
             if i.surf.shown.get() { i.surf.show(false); }
@@ -759,7 +806,7 @@ impl App {
             // 窗口就是感应区：比线大一圈，鼠标靠近就算；没有顶栏时矮一些，少挡下面窗口的标题栏
             let (zw, zh) = (cw * 2.0, if top_bar { (self.cfg.bar_gap + self.cfg.bar_h * 0.45).clamp(8.0, 20.0) } else { 8.0 });
             let (pw, ph) = ((zw * s).round() as i32, (zh * s).round() as i32);
-            i.surf.place(self.screen.left + (self.screen.right - self.screen.left - pw) / 2, self.screen.top, pw, ph);
+            i.surf.place(self.screen.left + (self.screen.right - self.screen.left - pw) / 2, self.screen.top, pw, ph.max(tall));
             g.ink.set(self.bar.ink);
             let ink = g.fg();
             g.ink.set(0);
@@ -768,7 +815,7 @@ impl App {
             let mut c = POINT::default();
             unsafe { let _ = GetCursorPos(&mut c); }
             let q = &i.surf;
-            if !(c.x >= q.x && c.x < q.x + q.w && c.y >= q.y && c.y < q.y + q.h) { i.mouse = None; }
+            if !(c.x >= q.x && c.x < q.x + q.w && c.y >= q.y && c.y < q.y + ph) { i.mouse = None; }
             let hot = i.mouse.is_some();
             i.surf.draw(g, |g| {
                 // 全透明的地方鼠标会穿过去，铺一层看不出来的底才能感应
@@ -789,7 +836,7 @@ impl App {
         let lead = off.max(0) as f32 / s;
         let (w, h) = (cw + 2.0 * (SIDE + bub), ch + 18.0 + lead);
         let (pw, ph) = ((w * s).round() as i32, (h * s).round() as i32);
-        i.surf.place(self.screen.left + (self.screen.right - self.screen.left - pw) / 2, self.screen.top + off.min(0), pw, ph);
+        i.surf.place(self.screen.left + (self.screen.right - self.screen.left - pw) / 2, self.screen.top + off.min(0), pw, ph.max(tall));
         let r = R::new((w - i.cur.0) / 2.0, if notch { 0.0 } else { 2.0 + lead }, i.cur.0, i.cur.1);
         // 展开了多少：0 收起，1 完全展开
         let p = if i.full.1 > hh { ((i.cur.1 - hh) / (i.full.1 - hh)).clamp(0.0, 1.0) } else { 0.0 };
@@ -842,7 +889,7 @@ impl App {
             A::Job(k) => ring(g, q, st.jobs[k].pct, tint(&st.jobs[k])),
             A::Shelf => g.glyph(0xE8B7, q, q.w * 0.64, rgba(0x64D2FF, 1.0)),
             A::Privacy => g.glyph(if st.cam.is_some() { 0xE714 } else { 0xE720 }, q, q.w * 0.62, rgba(if st.cam.is_some() { GREEN } else { ORANGE }, 1.0)),
-            A::Tools | A::Clips => g.glyph(0xE823, q, q.w * 0.6, dim),
+            A::Tools | A::Clips | A::Notes => g.glyph(0xE823, q, q.w * 0.6, dim),
             A::Music(k) | A::Plug(k) => {
                 let (p, b) = (&plugins[k], plugins[k].isle_bar());
                 let c = b.color.map(|c| rgba(c, 1.0));
@@ -932,7 +979,7 @@ impl App {
                     let q = R::new(r.x + 14.0 + k as f32 * 36.0, r.y + 6.0, 32.0, 28.0);
                     let on = *a == act;
                     if on { g.fill(q, 14.0, rgba(0xFFFFFF, 0.20)); } else if over(q) { g.fill(q, 14.0, rgba(0xFFFFFF, 0.10)); }
-                    let ic = match a { A::Tools => 0xE80F, A::Music(_) => 0xE8D6, A::Timer => 0xE916, A::Watch => 0xEC92, A::Job(_) => 0xE896, A::Privacy => 0xE720, A::Shelf => 0xE8B7, A::Clips => 0xE77F, A::Plug(i) => match plugins[*i].isle_bar().icon { 0 => 0xEA86, c => c } };
+                    let ic = match a { A::Tools => 0xE80F, A::Music(_) => 0xE8D6, A::Timer => 0xE916, A::Watch => 0xEC92, A::Job(_) => 0xE896, A::Privacy => 0xE720, A::Shelf => 0xE8B7, A::Clips => 0xE77F, A::Notes => 0xEA8F, A::Plug(i) => match plugins[*i].isle_bar().icon { 0 => 0xEA86, c => c } };
                     g.glyph(ic, q, 14.0, if on { white } else { dim });
                     // 正在进行的活动点一个小点
                     if !on && matches!(a, A::Timer | A::Watch | A::Job(_) | A::Privacy) || matches!(a, A::Shelf) && !on && !st.shelf.is_empty() { g.circle(q.x + 25.0, q.y + 6.0, 2.4, or); }
@@ -1065,6 +1112,33 @@ impl App {
                         }
                         if !st.clips.is_empty() { btn(g, &mut hits, R::new(r.x + r.w / 2.0 - 60.0, y0 + st.clips.len().min(6).div_ceil(2) as f32 * 30.0 + 4.0, 120.0, 28.0), t!("island.clips.clear"), rgba(RED, 1.0), Do::ClearClips); }
                     }
+                    A::Notes if st.notes.1.is_empty() => {
+                        // 没有权限时读不到通知，点一下去授权
+                        let ok = notify::allowed();
+                        let q = R::new(x, y0 + 8.0, iw, 28.0);
+                        if !ok && over(q) { g.fill(q, 9.0, rgba(0xFFFFFF, 0.10)); }
+                        g.text(if ok { t!("island.notes.empty") } else { t!("island.notes.ask") }, q, 12.5, false, Al::C, if ok { dim } else { blue });
+                        if !ok { hits.push((q, Do::El(acts.len()))); acts.push((String::new(), Act::NoteAsk)); }
+                    }
+                    A::Notes => {
+                        let mut y = y0;
+                        for (k, (n, body)) in st.notes.1.iter().enumerate() {
+                            let q = R::new(r.x + 10.0, y, r.w - 20.0, note_h(body) - 2.0);
+                            if over(q) { g.fill(q, 12.0, rgba(0xFFFFFF, 0.10)); }
+                            let f = R::new(x, y + 7.0, 28.0, 28.0);
+                            match faces.get(k) {
+                                Some((Some((b, round)), _)) => g.image_round(b, f, if *round { 14.0 } else { 7.0 }),
+                                p => { g.fill(f, 14.0, rgba(0x0A84FF, 0.24)); g.glyph(p.map_or(0xEA8F, |p| p.1), f, 14.0, rgba(0x0A84FF, 1.0)); }
+                            }
+                            let (tx, tw, ty) = (x + NOTE_X, iw - NOTE_X, if body.is_empty() { y + 11.5 } else { y + 4.0 });
+                            g.text(&t!("island.note", n.app, n.title), R::new(tx, ty, tw - 78.0, 19.0), 12.5, true, Al::L, white);
+                            g.text(&crate::popup::ago(n.time), R::new(tx + tw - 74.0, ty, 74.0, 19.0), 11.0, false, Al::R, dim);
+                            for (i, l) in body.iter().enumerate() { g.text(l, R::new(tx, y + 23.0 + i as f32 * 17.0, tw, 17.0), 12.0, false, Al::L, dim); }
+                            hits.push((q, Do::El(acts.len())));
+                            acts.push((String::new(), n.act()));
+                            y += note_h(body);
+                        }
+                    }
                     A::Privacy => for (k, (ic, c, n, t)) in [(0xE714, GREEN, &st.cam, t!("island.cam")), (0xE720, ORANGE, &st.mic, t!("island.mic"))].into_iter().filter(|x| x.2.is_some()).enumerate() {
                         let y = y0 + k as f32 * 36.0;
                         g.glyph(ic, R::new(x, y, 30.0, 34.0), 17.0, rgba(c, 1.0));
@@ -1148,7 +1222,7 @@ impl App {
                 let line = |g: &Gfx, s: &str, c: C, x: f32, e: f32| g.text(s, R::new(x, r.y, e - x, r.h), 12.5, bar_bold, Al::L, c);
                 let e = r.x + r.w - 10.0;
                 match act {
-                    A::Tools | A::Clips if !st.rest.is_empty() => {
+                    A::Tools | A::Clips | A::Notes if !st.rest.is_empty() => {
                         let mut x = r.x + 12.0;
                         for (n, (k, t, v)) in st.rest.iter().enumerate() {
                             if n > 0 { g.fill(R::new(x - 8.5, r.y + r.h * 0.3, 1.0, r.h * 0.4), 0.0, faint); }
@@ -1177,7 +1251,7 @@ impl App {
                             x += lead + w + 16.0;
                         }
                     }
-                    A::Tools | A::Clips => { let n = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }; g.text(&crate::config::fmt_time("HH:mm", &n), r, 12.5, bar_bold, Al::C, white); }
+                    A::Tools | A::Clips | A::Notes => { let n = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }; g.text(&crate::config::fmt_time("HH:mm", &n), r, 12.5, bar_bold, Al::C, white); }
                     A::Timer => { badge(g, act, q); line(g, &hms(st.left().unwrap_or(0.0).ceil()), or, tx, e); }
                     A::Watch => { badge(g, act, q); line(g, &hms(st.passed().unwrap_or(0.0)), or, tx, e); }
                     A::Job(k) => { badge(g, act, q); line(g, &st.jobs[k].name, white, tx, e - 42.0); if st.jobs[k].pct >= 0.0 { g.text(&format!("{:.0}%", st.jobs[k].pct * 100.0), R::new(e - 42.0, r.y, 40.0, r.h), 12.0, true, Al::R, tint(&st.jobs[k])); } }
@@ -1284,7 +1358,7 @@ impl App {
         if over != i.open && !dot && i.flash.is_none() {
             i.open = over;
             // 收起后回到最要紧的活动，不停在工具页
-            if !over && self.isle.page.is_some_and(|a| matches!(a, A::Tools | A::Clips | A::Shelf) || self.minor(a)) { self.isle.page = None; }
+            if !over && self.isle.page.is_some_and(|a| matches!(a, A::Tools | A::Clips | A::Notes | A::Shelf) || self.minor(a)) { self.isle.page = None; }
             self.island_update();
             self.anim();
             self.isle_show();

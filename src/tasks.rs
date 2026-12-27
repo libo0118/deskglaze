@@ -213,6 +213,60 @@ pub fn start_rect() -> Option<RECT> {
     }
 }
 
+/// 几何与样式判定：是不是应用自己画的贴边置顶消息弹窗（如 QQ、微信、飞书、Telegram 等的右下角/角落通知卡片）
+pub fn is_floating_popup_window(r: RECT, mon: RECT, scale: f32, ex: u32, non_taskbar: bool, is_menu: bool) -> bool {
+    if is_menu || ex & WS_EX_TOPMOST.0 == 0 || !non_taskbar { return false; }
+    let s = scale.max(0.5);
+    let (w, h) = ((r.right - r.left) as f32 / s, (r.bottom - r.top) as f32 / s);
+    if !(120.0..=640.0).contains(&w) || !(40.0..=320.0).contains(&h) { return false; }
+    let dl = (r.left - mon.left) as f32 / s;
+    let dr = (mon.right - r.right) as f32 / s;
+    let dt = (r.top - mon.top) as f32 / s;
+    let db = (mon.bottom - r.bottom) as f32 / s;
+    let near_corner = (dl <= 120.0 || dr <= 120.0) && (dt <= 420.0 || db <= 420.0);
+    let top_center = dt <= 160.0 && (((r.left + r.right) - (mon.left + mon.right)).abs() as f32 / (2.0 * s)) <= 140.0;
+    near_corner || top_center
+}
+
+/// 该桌面程序此刻是否已在屏幕上显示着自己的浮动消息弹窗（用于避免闪烁代记与原生自绘弹窗同时出现）
+pub fn has_floating_popup(exe: &str, exclude_wins: &[isize]) -> bool {
+    if cfg!(feature = "shot") || exe.is_empty() { return false; }
+    struct Probe<'a> { exe: &'a str, exclude: &'a [isize], me: u32, found: bool }
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> windows::core::BOOL {
+        let p = &mut *(l.0 as *mut Probe<'_>);
+        if p.found { return false.into(); }
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() { return true.into(); }
+        let id = h.0 as isize;
+        if p.exclude.contains(&id) { return true.into(); }
+        let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TOPMOST.0 == 0 { return true.into(); }
+        let mut r = RECT::default();
+        if GetWindowRect(h, &mut r).is_err() || r.right <= r.left || r.bottom <= r.top { return true.into(); }
+        let pid = crate::taskbar::pid_of(h);
+        if pid == 0 || pid == p.me { return true.into(); }
+        if !exe_of(pid).is_some_and(|e| e.eq_ignore_ascii_case(p.exe)) { return true.into(); }
+        if cloaked(h) != 0 { return true.into(); }
+        let st = GetWindowLongW(h, GWL_STYLE) as u32;
+        let non_taskbar = !GetPropW(h, w!("ITaskList_Deleted")).0.is_null()
+            || ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0
+            || !GetWindow(h, GW_OWNER).unwrap_or_default().0.is_null()
+            || st & WS_THICKFRAME.0 == 0;
+        let is_menu = class_of(h) == "#32768";
+        let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut info).as_bool() { return true.into(); }
+        let scale = windows::Win32::UI::HiDpi::GetDpiForWindow(h).max(96) as f32 / 96.0;
+        if is_floating_popup_window(r, info.rcMonitor, scale, ex, non_taskbar, is_menu) {
+            p.found = true;
+            return false.into();
+        }
+        true.into()
+    }
+    let mut probe = Probe { exe, exclude: exclude_wins, me: std::process::id(), found: false };
+    unsafe { let _ = EnumWindows(Some(each), LPARAM(&mut probe as *mut _ as isize)); }
+    probe.found
+}
+
 pub fn key_for(exe: &str, aumid: &str) -> String {
     if aumid.contains('!') { return aumid.to_lowercase(); }
     let e = exe.to_lowercase();
@@ -302,9 +356,37 @@ pub fn activate(h: isize) {
         // Chrome 等窗口有时会停在所有显示器之外，点 Dock 只能把焦点给一个看不见的窗口。
         // 先搬回来再排队还原：还原不能改成同步的，窗口没响应时会把整个界面一起卡住
         bring_back(w);
+        let was = GetForegroundWindow();
         if IsIconic(w).as_bool() && !ShowWindowAsync(w, SW_RESTORE).as_bool() { return admin::send(Op::Restore, h); }
-        if !SetForegroundWindow(w).as_bool() { SwitchToThisWindow(w, true); }
+        if SetForegroundWindow(w).as_bool() { return; }
+        if !IsIconic(w).as_bool() { SwitchToThisWindow(w, true); return; }
+        // 还原是异步的，窗口这时可能还最小化着。SwitchToThisWindow 会再还原它一次：第一次回到最大化，
+        // 第二次就把最大化取消了，窗口莫名变小。所以等它露面再切；等的时候主人切到了别处就算了
+        let (was, asked) = (was.0 as isize, windows::Win32::System::SystemInformation::GetTickCount());
+        std::thread::spawn(move || {
+            for _ in 0..100 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                if !IsIconic(hw(h)).as_bool() { break; }
+            }
+            if !IsIconic(hw(h)).as_bool() && left_behind(h, was, asked) { front(h); }
+        });
     }
+}
+/// 请求还原之后窗口没到前台，该再切一次。was、asked：请求那一刻的前台窗口和时间。
+/// 前台换成了别的窗口时，看主人动没动过键盘鼠标：动过，多半是自己切走的，不拉回来；
+/// 没动过，是收起、还原途中系统自己挑的下一个窗口，不能让要还原的窗口留在它后面
+pub fn left_behind(h: isize, was: isize, asked: u32) -> bool {
+    let now = unsafe { GetForegroundWindow() };
+    // 它自己弹出的对话框在前面，不算
+    let own = !now.0.is_null() && unsafe { GetAncestor(now, GA_ROOTOWNER) } == hw(h);
+    let (at, _) = crate::sys::last_input();
+    stuck(now.0 as isize, was, h, own, at.wrapping_sub(asked) as i32 > 0)
+}
+fn stuck(now: isize, was: isize, h: isize, own: bool, touched: bool) -> bool { now != h && !own && (now == 0 || now == was || !touched) }
+/// 把已经露面的窗口切到前台，不动它的位置和大小
+pub fn front(h: isize) {
+    let w = hw(h);
+    unsafe { if !IsIconic(w).as_bool() && !SetForegroundWindow(w).as_bool() { SwitchToThisWindow(w, true); } }
 }
 
 /// 窗口用来判断所在位置的矩形：最小化时用还原后的普通位置
@@ -348,6 +430,15 @@ fn bring_back(h: HWND) {
     unsafe {
         // 下面几步都要等窗口自己处理，没响应的不碰
         if IsHungAppWindow(h).as_bool() { return; }
+        // 正在还原的窗口有一瞬间已经不算最小化、坐标却还停在屏幕外，大小也还是最小化时的一小条。
+        // 这时照着搬，窗口就被改成那么小。还原后的位置在屏幕里的，过一会儿再看一眼是不是真丢了
+        if !IsIconic(h).as_bool() {
+            let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            if GetWindowPlacement(h, &mut p).is_ok() && !MonitorFromRect(&p.rcNormalPosition, MONITOR_DEFAULTTONULL).is_invalid() {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                if !lost(h) { return; }
+            }
+        }
         let Some(normal) = place_of(h) else { return };
         let mut mon = MonitorFromRect(&normal, MONITOR_DEFAULTTONEAREST);
         if mon.is_invalid() { mon = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY); }
@@ -776,6 +867,50 @@ fn appsfolder_exe(t: &str) -> Option<String> {
         CoTaskMemFree(Some(p.0 as _));
         s.filter(|s| s.to_lowercase().ends_with(".exe"))
     }
+}
+
+/// 解析应用目标对应的本地文件路径，用于右键「打开文件位置」；UWP 商店应用等无本地路径时返回 None
+pub fn reveal_path(t: &str) -> Option<String> {
+    if let Some(a) = t.strip_prefix("shell:AppsFolder\\") {
+        if a.contains('!') { return None; }
+        let p = unsafe {
+            SHCreateItemFromParsingName::<_, _, IShellItem2>(&HSTRING::from(t), None).ok().and_then(|it| {
+                let raw = it.GetString(&PKEY_Link_TargetParsingPath).ok()?;
+                let s = raw.to_string().ok();
+                CoTaskMemFree(Some(raw.0 as _));
+                s
+            })
+        };
+        if let Some(path) = p.map(|s| env_path(&s)).filter(|s| !s.is_empty() && std::path::Path::new(s).exists()) {
+            return Some(path);
+        }
+        let fallback = env_path(a);
+        if std::path::Path::new(&fallback).exists() {
+            return Some(fallback);
+        }
+        return None;
+    }
+    let path = env_path(t);
+    if !path.is_empty() && std::path::Path::new(&path).exists() {
+        return Some(path);
+    }
+    None
+}
+
+/// 从通知或开始菜单的应用标识反查桌面程序路径（UWP/商店应用含 `!`，不按路径匹配）。
+pub fn aumid_exe(aumid: &str) -> Option<String> {
+    if aumid.is_empty() || aumid.contains('!') { return None; }
+    let norm = aumid.replace('/', "\\");
+    if norm.contains(":\\") { return Some(norm); }
+    let key = norm.to_ascii_lowercase();
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Option<String>>>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(&key) { return hit.clone(); }
+    let found = appsfolder_exe(&format!("shell:AppsFolder\\{norm}"));
+    let mut g = cache.lock().unwrap();
+    if g.len() >= 128 { g.clear(); }
+    g.insert(key, found.clone());
+    found
 }
 
 // ---------- 启动 ----------
@@ -1447,6 +1582,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restore_keeps_the_window_you_moved_to() {
+        // 前台没变过，或者空着：再切一次
+        assert!(stuck(1, 1, 7, false, true) && stuck(0, 1, 7, false, true));
+        // 没人动过键鼠，前台却成了别的窗口：是系统挑的，也要切
+        assert!(stuck(2, 1, 7, false, false));
+        // 已经在前台，主人切到了别处，或者前面的是它自己的对话框
+        assert!(!stuck(7, 1, 7, false, false) && !stuck(2, 1, 7, false, true) && !stuck(3, 1, 7, true, false));
+    }
+    #[test]
     fn system_entries() {
         for c in [":desktop", ":shot", ":record", ":cast"] { assert_eq!(entry(c).unwrap().1[0], VK_LWIN, "{c}"); }
         assert!(entry(":tasks").is_none());
@@ -1851,6 +1995,24 @@ mod tests {
             assert!(sz.cx > 16 && sz.cy > 16, "thumbnail size {}x{}", sz.cx, sz.cy);
         }
     }
+
+    #[test]
+    fn floating_popup_window_classifier() {
+        let mon = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let top = WS_EX_TOPMOST.0;
+        // 典型右下角消息弹窗（如 QQ 364×100 @ 1.25x = 455×125 物理像素）
+        assert!(is_floating_popup_window(RECT { left: 2085, top: 1258, right: 2540, bottom: 1383 }, mon, 1.25, top, true, false));
+        // 堆叠在右下角上方的第 2-3 条弹窗 & 顶部居中弹窗
+        assert!(is_floating_popup_window(RECT { left: 2085, top: 1000, right: 2540, bottom: 1125 }, mon, 1.25, top, true, false));
+        assert!(is_floating_popup_window(RECT { left: 1050, top: 40, right: 1510, bottom: 140 }, mon, 1.25, top, true, false));
+        // 较大的悬停资料卡（322×456 逻辑像素）、主窗口、屏幕中央对话框、右键菜单、非置顶窗都不误判
+        assert!(!is_floating_popup_window(RECT { left: 2121, top: 858, right: 2524, bottom: 1428 }, mon, 1.25, top, true, false));
+        assert!(!is_floating_popup_window(RECT { left: 600, top: 200, right: 1900, bottom: 1100 }, mon, 1.25, top, true, false));
+        assert!(!is_floating_popup_window(RECT { left: 1050, top: 620, right: 1510, bottom: 740 }, mon, 1.25, top, true, false));
+        assert!(!is_floating_popup_window(RECT { left: 2085, top: 1258, right: 2540, bottom: 1383 }, mon, 1.25, top, true, true));
+        assert!(!is_floating_popup_window(RECT { left: 2085, top: 1258, right: 2540, bottom: 1383 }, mon, 1.25, 0, true, false));
+        assert!(!is_floating_popup_window(RECT { left: 2085, top: 1258, right: 2540, bottom: 1383 }, mon, 1.25, top, false, false));
+    }
 }
 
 #[cfg(test)]
@@ -1971,5 +2133,15 @@ mod prog_tests {
         let (n, o) = r.unwrap();
         assert_eq!((n, o.len()), (32, px.len()));
         assert!(o.iter().zip(&px).all(|(a, b)| a.abs_diff(*b) <= 2));
+    }
+
+    #[test]
+    fn reveal_path_resolves_local_and_skips_uwp() {
+        assert_eq!(reveal_path("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"), None);
+        assert_eq!(reveal_path("shell:AppsFolder\\nonexistent-app-id-12345"), None);
+        let exe = std::env::current_exe().unwrap();
+        let exe_s = exe.to_string_lossy().into_owned();
+        assert_eq!(reveal_path(&exe_s), Some(exe_s.clone()));
+        assert_eq!(reveal_path(&format!("shell:AppsFolder\\{exe_s}")), Some(exe_s));
     }
 }

@@ -1,0 +1,11 @@
+{
+  "repo": "perfree/deskglaze-plugins",
+  "commit": "65097110723fe95106f698d596ed884954490bbc",
+  "files": {
+    "util.mjs": "5431ddabb98052be3216ae37fd35e578b134936bebeb95e67b8bcd8f8efab76c",
+    "seal.mjs": "3243b0a9438814aa994c55f02341fde3d43dc541e6db010e1e865080950bfe02",
+    "net.mjs": "46ec108f65b8531526587beb06335992c5b138fe1b037f8d46f19e32482dfbe0",
+    "cnb.mjs": "674453aac678250cd67fec905d7e50fa0b2f69dcf0ab1dca951854c72f7f5fa9",
+    "github.mjs": "ba61c91822dbbb00c040338cea4251368385270a2a660fd1e40d14a09661a405"
+  }
+}

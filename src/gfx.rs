@@ -1,4 +1,5 @@
-//! 绘图层：软件 Direct2D 画到分层窗口（不加载显卡驱动，省内存），
+//! 绘图层：Direct2D 在显卡上画好，读回内存交给分层窗口；没有显卡时用处理器模拟的那一个，再不行退回旧的软件画布（见 RENDER_*）。
+//! 只重画、只提交变了的那一块。
 //! 毛玻璃由下方独立窗口的系统合成器完成（DWM 模糊，本进程不参与）。
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -9,7 +10,10 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICompositorInterop};
@@ -44,10 +48,56 @@ pub static CUT: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync
 /// 常规 UI 字号上限：不超过此字号增强灰度对比度（常规字用 NATURAL 纵向贴像素，粗体用 NATURAL_SYMMETRIC 保持首字母与小写粗细均匀）
 const CRISP_MAX: f32 = 18.0;
 
+/// 显卡上的画布：画好后读回内存，再照旧交给分层窗口。所有窗口轮流用同一张，只会越要越大
+struct Gpu { dev: ID3D11Device, ctx: ID3D11DeviceContext, dc: ID2D1DeviceContext, pad: RefCell<Option<Pad>> }
+struct Pad { w: u32, h: u32, tex: ID3D11Texture2D, back: ID3D11Texture2D, bmp: ID2D1Bitmap1 }
+impl Gpu {
+    unsafe fn new(d2d: &ID2D1Factory, warp: bool) -> Result<Gpu> {
+        let mut dev = None;
+        D3D11CreateDevice(None, if warp { D3D_DRIVER_TYPE_WARP } else { D3D_DRIVER_TYPE_HARDWARE }, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED, None, D3D11_SDK_VERSION, Some(&mut dev), None, None)?;
+        let dev = dev.ok_or_else(windows::core::Error::empty)?;
+        // 没装显卡驱动时系统给的也是处理器模拟的那一个，不算真显卡
+        let who = dev.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc()?;
+        if !warp && (who.VendorId, who.DeviceId) == (0x1414, 0x8C) { return Err(windows::core::Error::empty()); }
+        let dc = d2d.cast::<ID2D1Factory1>()?.CreateDevice(&dev.cast::<IDXGIDevice>()?)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+        Ok(Gpu { ctx: dev.GetImmediateContext()?, dev, dc, pad: Default::default() })
+    }
+    /// 至少 w×h 的画布；不够大才重建，留一点余量免得一点点涨
+    unsafe fn pad(&self, w: u32, h: u32) -> Result<std::cell::RefMut<'_, Pad>> {
+        let mut p = self.pad.borrow_mut();
+        if p.as_ref().is_none_or(|p| p.w < w || p.h < h) {
+            let (w, h) = (w.max(p.as_ref().map_or(0, |p| p.w)).div_ceil(256) * 256, h.max(p.as_ref().map_or(0, |p| p.h)).div_ceil(256) * 256);
+            *p = None;
+            let d = D3D11_TEXTURE2D_DESC { Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32, CPUAccessFlags: 0, MiscFlags: 0 };
+            let (mut tex, mut back) = (None, None);
+            self.dev.CreateTexture2D(&d, None, Some(&mut tex))?;
+            self.dev.CreateTexture2D(&D3D11_TEXTURE2D_DESC { Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..d }, None, Some(&mut back))?;
+            let (tex, back) = (tex.ok_or_else(windows::core::Error::empty)?, back.ok_or_else(windows::core::Error::empty)?);
+            let q = D2D1_BITMAP_PROPERTIES1 { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0, bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, colorContext: std::mem::ManuallyDrop::new(None) };
+            let bmp = self.dc.CreateBitmapFromDxgiSurface(&tex.cast::<IDXGISurface>()?, Some(&q))?;
+            *p = Some(Pad { w, h, tex, back, bmp });
+        }
+        Ok(std::cell::RefMut::map(p, |p| p.as_mut().unwrap()))
+    }
+}
+
+/// 画法：自动、显卡、处理器模拟的显卡（没有显卡或显卡太弱时）、旧的软件画布（前两种都不行时）
+pub const RENDER_GPU: u8 = 1;
+pub const RENDER_CPU: u8 = 2;
+pub const RENDER_OLD: u8 = 3;
+
 pub struct Gfx {
-    d2d: ID2D1Factory,
     dw: IDWriteFactory,
-    rt: ID2D1DCRenderTarget,
+    /// 画到哪里都经过它：有显卡时是显卡上的画布，否则是软件画布
+    rt: ID2D1RenderTarget,
+    soft: Option<ID2D1DCRenderTarget>,
+    gpu: Option<Gpu>,
+    d2d: ID2D1Factory,
+    /// 实际用的是哪种画法，见 RENDER_*
+    pub kind: u8,
+    /// 显卡上的画布坏了，等界面线程来重建
+    pub lost: std::cell::Cell<bool>,
+    fails: std::cell::Cell<u8>,
     brush: ID2D1SolidColorBrush,
     round_stroke: Option<ID2D1StrokeStyle>,
     /// HiDPI 清晰文字参数（常规字增强对比度、粗体略收敛防发堵）；大字和图标保持默认平滑
@@ -103,16 +153,31 @@ pub struct Gfx {
 }
 
 impl Gfx {
-    pub fn new() -> Result<Gfx> {
+    /// 按设置挑一种画法，不行就依次往下退：显卡 → 处理器模拟的显卡 → 旧的软件画布
+    unsafe fn backend(d2d: &ID2D1Factory, mode: u8) -> Result<(ID2D1RenderTarget, Option<ID2D1DCRenderTarget>, Option<Gpu>, u8)> {
+        // 自检和排查问题时用环境变量指定
+        let mode = match std::env::var("DESKGLAZE_RENDER").as_deref() { Ok("gpu") => RENDER_GPU, Ok("warp") => RENDER_CPU, Ok("soft") => RENDER_OLD, _ => mode };
+        for k in [RENDER_GPU, RENDER_CPU] {
+            if mode > k { continue; }
+            match Gpu::new(d2d, k == RENDER_CPU) {
+                Ok(g) => return Ok((g.dc.cast()?, None, Some(g), k)),
+                Err(e) => crate::config::log(&format!("{}不可用: {e}", if k == RENDER_GPU { "显卡绘制" } else { "处理器绘制" })),
+            }
+        }
+        let s = d2d.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0, dpiY: 96.0,
+            ..Default::default()
+        })?;
+        Ok((s.cast()?, Some(s), None, RENDER_OLD))
+    }
+    /// mode：设置里选的画法（RENDER_*，0 为自动）
+    pub fn new(mode: u8) -> Result<Gfx> {
         unsafe {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let rt = d2d.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                dpiX: 96.0, dpiY: 96.0,
-                ..Default::default()
-            })?;
+            let (rt, soft, gpu, kind) = Self::backend(&d2d, mode)?;
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let p_smooth = dw.CreateRenderingParams()?;
             // HiDPI 下用 NATURAL_SYMMETRIC + gamma 2.2 + 强化对比度，解决 175% 缩放下中文横画发虚、粗细不均
@@ -126,10 +191,27 @@ impl Gfx {
             let has = |f: PCWSTR| all.as_ref().is_none_or(|c: &IDWriteFontCollection| { let (mut i, mut ok) = (0, Default::default()); c.FindFamilyName(f, &mut i, &mut ok).is_err() || ok.as_bool() });
             let or = |new: PCWSTR, old: PCWSTR| if has(new) { new } else { old };
             let fams = (or(w!("Segoe UI Variable Text"), w!("Segoe UI")), or(w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")));
-            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), d2d, dw, rt, brush, round_stroke, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), scale: std::cell::Cell::new(1.0) })
+            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, round_stroke, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), scale: std::cell::Cell::new(1.0) })
         }
     }
 
+    /// 画布坏了（显卡驱动更新、显卡被停用）：照设置重新建一套。画在旧画布上的图片、画刷都不能再用，调用的人要把自己存的图片也丢掉
+    pub fn revive(&mut self, mode: u8) -> Result<()> {
+        unsafe {
+            // 连着坏：这一次不再碰显卡
+            let mode = if self.lost.replace(false) && self.kind == RENDER_GPU && self.fails.replace(self.fails.get() + 1) >= 2 { RENDER_CPU } else { mode };
+            let (rt, soft, gpu, kind) = Self::backend(&self.d2d, mode)?;
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            rt.SetTextRenderingParams(Some(&self.p_text));
+            self.rmode.set(1);
+            self.brush = rt.CreateSolidColorBrush(&rgba(0, 1.0), None)?;
+            (self.rt, self.soft, self.gpu, self.kind) = (rt, soft, gpu, kind);
+            self.grads = Default::default();
+            *self.lens.borrow_mut() = None;
+            self.clips.borrow_mut().clear();
+        }
+        Ok(())
+    }
     /// 毛玻璃合成器；失败时界面自动退回半透明纯色
     pub fn enable_glass(&mut self, on: bool) {
         if !on || !crate::sys::transparency() { (self.comp, self.acrylic) = (None, false); return; }
@@ -438,6 +520,14 @@ impl Gfx {
         }
     }
     /// 在裁剪区外，画了也看不见；pad 是笔画、字形可能超出 r 的部分
+    /// 显卡上的画布出了问题（驱动更新、显卡被拔掉）
+    fn lost(&self, e: &windows::core::Error) { if !self.lost.replace(true) { crate::config::log(&format!("显卡绘制失败，重新建立画布: {e}")); } }
+    /// 自检用：假装显卡坏了
+    #[cfg(feature = "shot")]
+    pub fn lose(&self) { self.lost.set(true); }
+    /// 自检计时用：把攒着的绘制指令马上做完
+    #[cfg(feature = "shot")]
+    pub fn flush(&self) { unsafe { let _ = self.rt.Flush(None, None); } }
     fn out(&self, r: R, pad: f32) -> bool {
         self.clips.borrow().last().is_some_and(|c| r.x - pad > c.x + c.w || r.x + r.w + pad < c.x || r.y - pad > c.y + c.h || r.y + r.h + pad < c.y)
     }
@@ -748,6 +838,43 @@ pub struct Surface {
     base: std::cell::Cell<f32>,
 }
 
+pub fn in_rect(c: POINT, r: RECT) -> bool { c.x >= r.left && c.x < r.right && c.y >= r.top && c.y < r.bottom }
+
+pub fn transient(class: &str) -> bool {
+    crate::view::is_shell(class) || matches!(class, "#32768" | "IME" | "MSCTFIME UI" | "Xaml_WindowedPopupClass")
+}
+
+pub(crate) fn overlaps(a: RECT, b: RECT) -> bool {
+    a.left.max(b.left) < a.right.min(b.right) && a.top.max(b.top) < a.bottom.min(b.bottom)
+}
+
+fn intercepts(area: RECT, r: RECT, ex: u32) -> bool {
+    ex & WS_EX_TRANSPARENT.0 == 0 && overlaps(area, r)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Coverage { Clear, Covered, SkipRaise }
+
+/// 无关窗口不占用遮挡判断的预算。窗口链在遍历中可能改变，另设硬上限。
+fn scan_above<T: Copy>(mut windows: impl Iterator<Item = Result<T>>, relevant: impl Fn(T) -> Option<RECT>,
+    temporary: impl Fn(T) -> bool, mut counts: impl FnMut(T, RECT) -> bool) -> Coverage {
+    let mut checked = 0;
+    let mut covered = false;
+    for _ in 0..1024 {
+        let window = match windows.next() {
+            Some(Ok(h)) => h,
+            Some(Err(e)) if e.code() != S_OK => return Coverage::SkipRaise,
+            _ => return if covered { Coverage::Covered } else { Coverage::Clear },
+        };
+        let Some(r) = relevant(window) else { continue };
+        // 只有指定的遮挡能触发恢复，但所有相交的临时窗口都要避让。
+        if checked == 48 || temporary(window) { return Coverage::SkipRaise; }
+        covered |= counts(window, r);
+        checked += 1;
+    }
+    Coverage::SkipRaise
+}
+
 impl Surface {
     /// 玻璃窗口，两种实现至多有一个
     fn under(&self) -> Option<HWND> { self.glass.as_ref().map(|g| g.hwnd).or(self.acrylic.as_ref().map(|a| a.hwnd)) }
@@ -782,11 +909,66 @@ impl Surface {
     }
     /// 提到同层最前，玻璃紧跟在内容后面
     pub fn raise(&self) {
+        #[cfg(feature = "shot")]
+        if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return; }
         let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(if self.deep.get() { HWND_BOTTOM } else if self.top.get() { HWND_TOPMOST } else { HWND_TOP }), 0, 0, 0, 0, f);
             if let Some(g) = self.under() { let _ = SetWindowPos(g, Some(self.hwnd), 0, 0, 0, 0, f); }
         }
+    }
+    pub fn bounds(&self) -> RECT {
+        let POINT { x, y } = self.pos();
+        RECT { left: x, top: y, right: x + self.w, bottom: y + self.h }
+    }
+    /// 几何不变时不重画。只有首次显示才会改变 Z 序，调用方据此恢复弹层。
+    pub fn show_sensor(&mut self, g: &Gfx, q: (i32, i32, i32, i32)) -> bool {
+        let shown = self.shown.get();
+        if q.2 <= 0 || q.3 <= 0 {
+            if shown { self.show(false); }
+            return false;
+        }
+        if shown && (self.x, self.y, self.w, self.h) == q { return false; }
+        self.place(q.0, q.1, q.2, q.3);
+        let r = R::new(0.0, 0.0, q.2 as f32 / self.scale, q.3 as f32 / self.scale);
+        self.draw(g, |g| g.fill(r, 0.0, rgba(0, 0.02)));
+        !shown && self.shown.get()
+    }
+    pub(crate) fn coverage(&self, area: RECT, counts: impl FnMut(HWND, RECT) -> bool) -> Coverage {
+        if !self.shown.get() { return Coverage::SkipRaise; }
+        if area.left >= area.right || area.top >= area.bottom { return Coverage::Clear; }
+        #[cfg(feature = "shot")]
+        if !crate::shot::SHOW.load(std::sync::atomic::Ordering::Relaxed) { return Coverage::SkipRaise; }
+        let mut cur = self.hwnd;
+        let windows = std::iter::from_fn(|| unsafe {
+            // GetWindow 返回 NULL 时，只有错误码仍为零才是正常到顶。
+            SetLastError(WIN32_ERROR(0));
+            match GetWindow(cur, GW_HWNDPREV) {
+                Ok(h) if !h.0.is_null() => { cur = h; Some(Ok(h)) }
+                Ok(_) => None,
+                Err(e) => Some(Err(e)),
+            }
+        });
+        scan_above(windows, |p| unsafe {
+            let mut r = RECT::default();
+            (IsWindowVisible(p).as_bool() && GetWindowRect(p, &mut r).is_ok()
+                && intercepts(area, r, GetWindowLongW(p, GWL_EXSTYLE) as u32)
+                && crate::tasks::cloaked(p) == 0).then_some(r)
+        }, |p| transient(&crate::tasks::class_of(p)), counts)
+    }
+    /// 只检查需要接收输入的区域，不把透明的标签留白算成遮挡。
+    pub fn covered_by(&self, area: RECT, ignore: impl Fn(HWND) -> bool) -> bool {
+        self.coverage(area, |h, _| !ignore(h)) == Coverage::Covered
+    }
+    /// 目标当前范围上方存在临时系统界面或无法确认安全时，应避让本次提顶。
+    pub fn blocked_by_transient(&self) -> bool {
+        self.coverage(self.bounds(), |_, _| true) == Coverage::SkipRaise
+    }
+    /// 每个恢复目标独立避让系统菜单和输入法，按含动画偏移的实际窗口范围判断。
+    pub fn raise_unless_transient(&self) -> bool {
+        if self.blocked_by_transient() { return false; }
+        self.raise();
+        true
     }
     /// 只移动，不重绘
     pub fn shift(&mut self, x: i32, y: i32) {
@@ -964,6 +1146,8 @@ impl Surface {
         let op = self.base.get() * self.fx.get().0;
         if gl.opacity.replace(op) != op { let _ = gl.visual.SetOpacity(op); }
     }
+    /// 底下是实时折射的玻璃：它跟着窗口挪一步就要重画一次
+    pub fn refracts(&self) -> bool { self.liquid.get() && self.glass.as_ref().is_some_and(|g| g.pane.is_some()) }
     /// 现在实际所在的位置
     fn pos(&self) -> POINT { let (_, dx, dy) = self.fx.get(); POINT { x: self.x + dx, y: self.y + dy } }
     fn blend(&self, alpha: u8) -> BLENDFUNCTION { BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: (alpha as f32 * self.fx.get().0).round() as u8, AlphaFormat: AC_SRC_ALPHA as u8 } }
@@ -971,6 +1155,7 @@ impl Surface {
     pub fn pose(&self, a: f32, dx: i32, dy: i32) {
         let was = self.fx.replace((a, dx, dy));
         if was == (a, dx, dy) || self.w <= 0 || self.h <= 0 { return; }
+        crate::lens::hush();
         let at = self.pos();
         unsafe {
             if (was.1, was.2) != (dx, dy) {
@@ -982,7 +1167,9 @@ impl Surface {
             // 像素没变，只报一个点，免得每帧把整张图再交一遍
             let (b, size, from, dirty) = (self.blend(255), SIZE { cx: self.w, cy: self.h }, POINT::default(), RECT { left: 0, top: 0, right: 1, bottom: 1 });
             let u = UPDATELAYEREDWINDOWINFO { cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32, pptDst: &at, psize: &size, hdcSrc: self.dc, pptSrc: &from, pblend: &b, dwFlags: ULW_ALPHA, prcDirty: &dirty, ..Default::default() };
+            #[cfg(feature = "shot")] let lap = std::time::Instant::now();
             let _ = UpdateLayeredWindowIndirect(self.hwnd, &u);
+            #[cfg(feature = "shot")] crate::shot::lap(5, lap);
         }
     }
     /// 窗口马上要销毁：把画面和玻璃移到一个鼠标穿透、不抢焦点的新窗口上，自己只剩空壳
@@ -1022,23 +1209,52 @@ impl Surface {
     pub fn draw_then<T>(&self, g: &Gfx, alpha: u8, part: Option<R>, f: impl FnOnce(&Gfx) -> T, then: impl FnOnce(T, &mut [u8], (i32, i32))) {
         if self.w <= 0 || self.h <= 0 { return; }
         unsafe {
-            if g.rt.BindDC(self.dc, &RECT { left: 0, top: 0, right: self.w, bottom: self.h }).is_err() { return; }
+            // 对齐到整像素，边上才不会留下半透明的缝
+            let s = self.scale;
+            let all = RECT { left: 0, top: 0, right: self.w, bottom: self.h };
+            // 只画一块时，画布也只绑这一块：绑定和收尾都要把绑住的像素整个过一遍，绑整窗的话画得再少也省不下来
+            let px = part.map_or(all, |r| RECT { left: ((r.x * s).floor() as i32).max(0), top: ((r.y * s).floor() as i32).max(0), right: (((r.x + r.w) * s).ceil() as i32).min(self.w), bottom: (((r.y + r.h) * s).ceil() as i32).min(self.h) });
+            if px.left >= px.right || px.top >= px.bottom { return; }
+            let part = part.map(|_| R::new(px.left as f32 / s, px.top as f32 / s, (px.right - px.left) as f32 / s, (px.bottom - px.top) as f32 / s));
+            #[cfg(feature = "shot")] let lap = std::time::Instant::now();
+            let (pw, ph) = ((px.right - px.left) as u32, (px.bottom - px.top) as u32);
+            let pad = match (&g.gpu, &g.soft) {
+                (Some(u), _) => { let Ok(p) = u.pad(pw, ph) else { return }; u.dc.SetTarget(&p.bmp); Some((u, p)) }
+                (_, Some(d)) => { if d.BindDC(self.dc, &px).is_err() { return; } None }
+                _ => return,
+            };
             g.rt.SetDpi(96.0 * self.scale, 96.0 * self.scale);
             g.scale.set(self.scale);
             g.rt.BeginDraw();
-            g.rt.SetTransform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 });
-            // 对齐到整像素，边上才不会留下半透明的缝
-            let s = self.scale;
-            let part = part.map(|r| { let (x, y) = ((r.x * s).floor() / s, (r.y * s).floor() / s); R::new(x, y, ((r.x + r.w) * s).ceil() / s - x, ((r.y + r.h) * s).ceil() / s - y) });
-            if part.is_some() { g.clip(part); }
+            g.rt.SetTransform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: -px.left as f32 / s, M32: -px.top as f32 / s });
+            // 显卡上的画布比窗口大，整窗重画时也要圈住
+            let ring = part.or(pad.is_some().then(|| R::new(0.0, 0.0, self.w as f32 / s, self.h as f32 / s)));
+            if ring.is_some() { g.clip(ring); }
             g.rt.Clear(Some(&rgba(0, 0.0)));
+            #[cfg(feature = "shot")] let lap = { g.flush(); crate::shot::lap(7, lap) };
             let t = f(g);
-            if part.is_some() { g.clip(None); }
-            let _ = g.rt.EndDraw(None, None);
+            if ring.is_some() { g.clip(None); }
+            #[cfg(feature = "shot")] let lap = { g.flush(); crate::shot::lap(1, lap) };
+            let done = g.rt.EndDraw(None, None);
+            if let Some((u, p)) = pad {
+                u.dc.SetTarget(None);
+                if let Err(e) = &done { g.lost(e); return; }
+                // 读回这一块，写进窗口的位图
+                u.ctx.CopySubresourceRegion(&p.back, 0, 0, 0, 0, &p.tex, 0, Some(&D3D11_BOX { left: 0, top: 0, front: 0, right: pw, bottom: ph, back: 1 }));
+                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                if let Err(e) = u.ctx.Map(&p.back, 0, D3D11_MAP_READ, 0, Some(&mut m)) { g.lost(&e); return; }
+                let (x0, y0, w, n) = (px.left as usize, px.top as usize, self.w as usize, pw as usize * 4);
+                self.bits(|to, _| for y in 0..ph as usize { to[((y0 + y) * w + x0) * 4..][..n].copy_from_slice(std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), n)); });
+                u.ctx.Unmap(&p.back, 0);
+            }
+            #[cfg(feature = "shot")] let lap = crate::shot::lap(8, lap);
             self.bits(|px, size| then(t, px, size));
-            let b = self.blend(alpha);
-            let _ = UpdateLayeredWindow(self.hwnd, None, Some(&self.pos()), Some(&SIZE { cx: self.w, cy: self.h }),
-                Some(self.dc), Some(&POINT::default()), COLORREF(0), Some(&b), ULW_ALPHA);
+            #[cfg(feature = "shot")] let lap = crate::shot::lap(2, lap);
+            // 也只把这一块交给系统
+            let (b, at, size, from) = (self.blend(alpha), self.pos(), SIZE { cx: self.w, cy: self.h }, POINT::default());
+            let u = UPDATELAYEREDWINDOWINFO { cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32, pptDst: &at, psize: &size, hdcSrc: self.dc, pptSrc: &from, pblend: &b, dwFlags: ULW_ALPHA, prcDirty: if part.is_some() { &px } else { std::ptr::null() }, ..Default::default() };
+            let _ = UpdateLayeredWindowIndirect(self.hwnd, &u);
+            #[cfg(feature = "shot")] { crate::shot::lap(3, lap); crate::shot::count(4); }
         }
         if !self.shown.get() { self.show(true); }
     }
@@ -1082,7 +1298,15 @@ impl Surface {
             let cmd = if on { SW_SHOWNOACTIVATE } else { SW_HIDE };
             if let Some(g) = self.under() { let _ = ShowWindow(g, cmd); }
             let _ = ShowWindow(self.hwnd, cmd);
-            if on { self.raise(); }
+            if on {
+                if !self.top.get() {
+                    self.raise();
+                } else if !self.raise_unless_transient() {
+                    if let Some(g) = self.under() {
+                        let _ = SetWindowPos(g, Some(self.hwnd), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    }
+                }
+            }
         }
     }
 
@@ -1278,6 +1502,71 @@ pub fn h(s: &str) -> HSTRING { HSTRING::from(s) }
 mod tests {
     use super::*;
 
+    fn scan<T: Copy>(windows: impl Iterator<Item = T>, relevant: impl Fn(T) -> bool, temporary: impl Fn(T) -> bool) -> Coverage {
+        scan_above(windows.map(Ok), |h| relevant(h).then(RECT::default), temporary, |_, _| true)
+    }
+
+    #[test]
+    fn interrupted_walk_vetoes_even_an_already_covered_target() {
+        let walk = |code| {
+            let end = Err(windows::core::Error::from_hresult(code));
+            scan_above([Ok(1), end].into_iter(), |_| Some(RECT::default()), |_| false, |_, _| true)
+        };
+        assert_eq!(walk(S_OK), Coverage::Covered);
+        assert_eq!(walk(ERROR_INVALID_WINDOW_HANDLE.to_hresult()), Coverage::SkipRaise);
+    }
+
+    #[test]
+    fn only_selected_windows_count_but_any_transient_vetoes() {
+        let check = |source, menu| scan_above([Ok(1), Ok(2)].into_iter(), |_| Some(RECT::default()),
+            |h| h == menu, |h, _| h == source);
+        assert_eq!(check(3, 0), Coverage::Clear);
+        assert_eq!(check(1, 0), Coverage::Covered);
+        assert_eq!(check(1, 2), Coverage::SkipRaise);
+    }
+
+    #[test]
+    fn remote_overlay_and_adjacent_windows_do_not_block_sensor() {
+        let screen = RECT { left: -1920, top: -80, right: 0, bottom: 1000 };
+        let edge = RECT { left: -1200, top: 992, right: -720, bottom: 1000 };
+        assert!(!intercepts(edge, screen, WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0));
+        assert!(intercepts(edge, screen, WS_EX_TOPMOST.0));
+        assert!(!intercepts(edge, RECT { bottom: 992, ..screen }, 0));
+        assert!(!intercepts(edge, RECT { left: -720, ..screen }, 0));
+        assert!(intercepts(edge, RECT { bottom: 993, ..screen }, 0));
+    }
+
+    #[test]
+    fn unrelated_windows_do_not_use_the_coverage_budget() {
+        assert_eq!(scan(0..200, |_| false, |_| unreachable!()), Coverage::Clear);
+        assert_eq!(scan(0..200, |i| i == 150, |_| false), Coverage::Covered);
+        // 第 48 个真正相交的窗口是菜单，不能在看到普通遮挡后提前提顶。
+        assert_eq!(scan(0..192, |i| i % 4 == 3, |i| i == 191), Coverage::SkipRaise);
+    }
+
+    #[test]
+    fn transient_priority_is_checked_per_target() {
+        let left = RECT { left: -800, top: 0, right: 0, bottom: 6 };
+        let right = RECT { left: 0, top: 0, right: 800, bottom: 6 };
+        let toolbar = RECT { left: -100, top: 0, right: 100, bottom: 40 };
+        let menu = RECT { left: 60, top: 0, right: 350, bottom: 300 };
+        let above = [(toolbar, "RemoteToolbar"), (menu, "#32768")];
+        let check = |area| scan(above.into_iter(), |(r, _)| intercepts(area, r, 0), |(_, class)| transient(class));
+        assert_eq!(check(left), Coverage::Covered);
+        assert_eq!(check(right), Coverage::SkipRaise);
+    }
+
+    #[test]
+    fn coverage_walk_is_bounded_even_if_window_order_cycles() {
+        let mut raw = 0;
+        let windows = std::iter::repeat(()).inspect(|_| raw += 1);
+        assert_eq!(scan(windows, |_| false, |_| unreachable!()), Coverage::SkipRaise);
+        assert_eq!(raw, 1024);
+        let checked = std::cell::Cell::new(0);
+        assert_eq!(scan(0..100, |_| true, |_| { checked.set(checked.get() + 1); false }), Coverage::SkipRaise);
+        assert_eq!(checked.get(), 48);
+    }
+
     #[test]
     fn laying() {
         // 大小一样就是原样；透明的地方不动，半透明的和底下混合
@@ -1329,7 +1618,7 @@ mod tests {
             unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
             let hi: HINSTANCE = GetModuleHandleW(None).unwrap().into();
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: hi, lpszClassName: crate::GLASS_CLASS, ..Default::default() });
-            let mut g = Gfx::new().unwrap();
+            let mut g = Gfx::new(0).unwrap();
             g.enable_glass(true);
             assert!(g.has_glass());
             // Windows 11 用合成器的玻璃，Windows 10 用亚克力，字体也跟着系统走
@@ -1342,7 +1631,7 @@ mod tests {
 
     #[test]
     fn text_rendering_params_and_width() {
-        let g = Gfx::new().expect("gfx");
+        let g = Gfx::new(0).expect("gfx");
         assert_eq!(g.width("", 12.5, false), 0.0);
         let w_base = g.width("Google Chrome 设置", 12.5, false);
         let w_space = g.width("Google Chrome 设置 ", 12.5, false);
@@ -1353,7 +1642,7 @@ mod tests {
 
     #[test]
     fn light_liquid_panel_and_secondary_contrast() {
-        let mut g = Gfx::new().expect("gfx");
+        let mut g = Gfx::new(0).expect("gfx");
         g.dark = false;
         g.style = crate::config::LIQUID;
         g.alpha = 0.24;

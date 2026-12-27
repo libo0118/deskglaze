@@ -423,9 +423,9 @@ pub fn media_cmd(c: u8) {
 
 // ---------- 输入法 ----------
 
-/// 正在用的输入法：语言、输入法、它的哪一种方案。普通键盘布局的后两项是空的
+/// 正在用的输入法：语言、输入法、它的哪一种方案。键盘布局和老式（IMM）输入法没有后两项，用 hkl 区分
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Tip { pub lang: u16, clsid: GUID, profile: GUID }
+pub struct Tip { pub lang: u16, clsid: GUID, profile: GUID, hkl: u32 }
 
 /// 整个桌面当前的输入法。
 /// 系统按线程记着这个值，线程第一次问过之后，别处按 Win+空格 换了它也不更新；
@@ -441,7 +441,7 @@ pub fn tip() -> Option<Tip> {
             let mut p = TF_INPUTPROCESSORPROFILE::default();
             m.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut p).ok()?;
             let tip = p.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR;
-            Some(Tip { lang: p.langid, clsid: if tip { p.clsid } else { GUID::zeroed() }, profile: if tip { p.guidProfile } else { GUID::zeroed() } })
+            Some(Tip { lang: p.langid, clsid: if tip { p.clsid } else { GUID::zeroed() }, profile: if tip { p.guidProfile } else { GUID::zeroed() }, hkl: if tip { 0 } else { p.hkl.0 as usize as u32 } })
         })();
         CoUninitialize();
         r
@@ -454,18 +454,58 @@ pub fn last_input() -> (u32, u32) {
     unsafe { let _ = GetLastInputInfo(&mut l); (l.dwTime, windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(l.dwTime)) }
 }
 
-/// 输入法安装时登记的图标，写成「文件|序号」；没登记则为空
+/// 注册表里的一段文字，空的当作没有
+fn reg_text(root: HKEY, k: &HSTRING, v: PCWSTR) -> Option<String> {
+    let mut b = [0u16; 520];
+    let mut n = size_of_val(&b) as u32;
+    unsafe { RegGetValueW(root, k, v, RRF_RT_REG_SZ, None, Some(b.as_mut_ptr() as _), Some(&mut n)) }.ok().ok()?;
+    Some(String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0)?])).filter(|s| !s.is_empty())
+}
+/// 老式（IMM）输入法的登记位置；普通键盘布局不是输入法，没有
+fn imm_key(hkl: u32) -> Option<HSTRING> { (hkl >> 28 == 0xE).then(|| HSTRING::from(format!("SYSTEM\\CurrentControlSet\\Control\\Keyboard Layouts\\{hkl:08x}"))) }
+fn tip_key(t: &Tip) -> HSTRING { HSTRING::from(format!("SOFTWARE\\Microsoft\\CTF\\TIP\\{{{:?}}}\\LanguageProfile\\0x{:08x}\\{{{:?}}}", t.clsid, t.lang, t.profile)) }
+
+/// 输入法的名字，短到放得进顶栏；普通键盘布局则为空
+pub fn tip_name(t: &Tip) -> String {
+    let full = if t.clsid == GUID::zeroed() {
+        imm_key(t.hkl).and_then(|k| reg_text(HKEY_LOCAL_MACHINE, &k, w!("Layout Text")))
+    } else {
+        let k = tip_key(t);
+        [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER].into_iter().find_map(|root| {
+            // 「@文件,-编号」是跟着系统语言走的名字
+            let local = reg_text(root, &k, w!("Display Description")).and_then(|s| {
+                if !s.starts_with('@') { return Some(s); }
+                let mut b = [0u16; 128];
+                unsafe { windows::Win32::UI::Shell::SHLoadIndirectString(&HSTRING::from(&s), &mut b, None) }.ok()?;
+                Some(String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0)?])).filter(|s| !s.is_empty())
+            });
+            local.or_else(|| reg_text(root, &k, w!("Description")))
+        })
+    };
+    short_ime(&full.unwrap_or_default())
+}
+/// 去掉「中文(简体) - 」「输入法」「Microsoft」这些不用来区分的字，最多留 5 个汉字宽
+fn short_ime(s: &str) -> String {
+    let all = s.rsplit(" - ").next().unwrap_or(s).trim();
+    let mut s = all.strip_prefix("Microsoft ").unwrap_or(all);
+    for t in ["输入法", "Input Method", "IME"] { if let Some((a, _)) = s.split_once(t) { s = a.trim(); } }
+    if s.is_empty() { s = all; }
+    let mut n = 0;
+    s.chars().take_while(|c| { n += if c.is_ascii() { 1 } else { 2 }; n <= 10 }).collect::<String>().trim_end().into()
+}
+
+/// 输入法安装时登记的图标，写成「文件|序号」；没登记则为空。老式输入法的图标在它自己的文件里
 pub fn tip_icon(t: &Tip) -> String {
-    if t.clsid == GUID::zeroed() { return String::new(); }
-    let k = HSTRING::from(format!("SOFTWARE\\Microsoft\\CTF\\TIP\\{{{:?}}}\\LanguageProfile\\0x{:08x}\\{{{:?}}}", t.clsid, t.lang, t.profile));
+    if t.clsid == GUID::zeroed() {
+        let f = imm_key(t.hkl).and_then(|k| reg_text(HKEY_LOCAL_MACHINE, &k, w!("Ime File")));
+        return f.map(|f| format!("{}\\System32\\{f}|0", std::env::var("SystemRoot").unwrap_or("C:\\Windows".into()))).unwrap_or_default();
+    }
+    let k = tip_key(t);
     [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER].into_iter().find_map(|root| {
-        let mut b = [0u16; 520];
-        let mut n = size_of_val(&b) as u32;
-        unsafe { RegGetValueW(root, &k, w!("IconFile"), RRF_RT_REG_SZ, None, Some(b.as_mut_ptr() as _), Some(&mut n)) }.ok().ok()?;
-        let f = String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0)?]);
+        let f = reg_text(root, &k, w!("IconFile"))?;
         let (mut i, mut n) = (0u32, 4u32);
         let _ = unsafe { RegGetValueW(root, &k, w!("IconIndex"), RRF_RT_REG_DWORD, None, Some(&mut i as *mut _ as _), Some(&mut n)) };
-        (!f.is_empty()).then(|| format!("{f}|{}", i as i32))
+        Some(format!("{f}|{}", i as i32))
     }).unwrap_or_default()
 }
 
@@ -609,6 +649,20 @@ mod tests {
 #[cfg(test)]
 mod tip_tests {
     use super::*;
+    #[test]
+    fn ime_names_are_short() {
+        for (a, b) in [("搜狗拼音输入法", "搜狗拼音"), ("微信输入法", "微信"), ("中文(简体) - 极品五笔输入法 2019", "极品五笔"), ("Microsoft Pinyin", "Pinyin"), ("微软拼音", "微软拼音"), ("Microsoft IME", "Microsoft"), ("输入法", "输入法"), ("", "")] {
+            assert_eq!(short_ime(a), b, "{a}");
+        }
+    }
+    #[test]
+    fn old_style_imes_are_told_apart() {
+        let t = |hkl| Tip { lang: 0x804, clsid: GUID::zeroed(), profile: GUID::zeroed(), hkl };
+        assert!(t(0xE0200804) != t(0xE0210804));
+        assert!(imm_key(0xE0200804).is_some_and(|k| k.to_string_lossy().ends_with("\\e0200804")));
+        // 普通键盘布局没有图标和名字
+        assert!(imm_key(0x08040804).is_none() && tip_icon(&t(0x04090409)).is_empty() && tip_name(&t(0x04090409)).is_empty());
+    }
     /// 真的按 Win+空格 切走再切回来，要装着两个以上输入法，只手动运行：cargo test live_tip -- --ignored --nocapture
     #[test]
     #[ignore]

@@ -1,56 +1,72 @@
 //! 通知：官方 UserNotificationListener。只有主人在 Windows 隐私设置中允许后才读取；
 //! 未授权时系统原生通知照常工作。通知内容只在内存中，不写日志。
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::*;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
-use windows::core::{s, w, HSTRING, PWSTR};
+use windows::core::{s, w, Interface, GUID, HSTRING, PCWSTR, PWSTR};
 use windows::UI::Notifications::Management::*;
 use windows::UI::Notifications::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_AppUserModel_ToastActivatorCLSID};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Registry::*;
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL};
+use windows::Win32::UI::Notifications::INotificationActivationCallback;
+use windows::Win32::UI::Shell::{ApplicationActivationManager, IApplicationActivationManager, IShellItem2, SHCreateItemFromParsingName, ShellExecuteW, AO_NONE};
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, PostMessageW, ASFW_ANY, SW_SHOWNORMAL};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Note { pub id: u32, pub app: String, pub aumid: String, pub title: String, pub body: String, /** UTC FILETIME */ pub time: i64 }
 
-pub enum Cmd { Sync, Remove(u32), RemoveMany(Vec<u32>), Clear, Ask }
+pub enum Cmd { Sync, Quiet, Remove(u32), RemoveMany(Vec<u32>), Clear, Ask }
 
 pub static LIST: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 pub static FRESH: Mutex<Vec<Note>> = Mutex::new(Vec::new());
-/// 不走系统通知的应用（微信、飞书等自己画弹窗）闪烁图标时，我们代记的一条；aumid 里放程序路径
-static LOCAL: Mutex<Vec<Note>> = Mutex::new(Vec::new());
+/// 不走系统通知的应用（微信、飞书等）闪烁图标时，我们代记的一条：(通知, 是否弹横幅)；aumid 里放程序路径
+static LOCAL: Mutex<Vec<(Note, bool)>> = Mutex::new(Vec::new());
 const OURS: u32 = 0xF000_0000;
 /// 插件弹的提醒用这个编号，aumid 里放插件标识；不进通知列表
 pub const PLUG: u32 = u32::MAX - 2;
 impl Note {
     pub fn plug(&self) -> Option<&str> { (self.id == PLUG).then_some(&self.aumid) }
+    /// 来自系统通知中心的真实通知（非闪烁代记、非插件/更新提示）
+    pub fn is_system(&self) -> bool { self.id < OURS && !self.aumid.is_empty() }
+    /// 图标/窗口闪烁时由本程序代记的「有新消息」
+    pub fn is_local(&self) -> bool { self.id >= OURS && self.id < PLUG && !self.aumid.is_empty() }
     /// 点了之后做什么
     pub fn act(&self) -> crate::popup::Act { match self.plug() { Some(id) => crate::popup::Act::PlugOpen(id.into()), None => crate::popup::Act::NoteOpen(self.id, self.aumid.clone()) } }
 }
-/// 每个程序只留最新一条
-pub fn local(app: &str, exe: &str) {
-    static ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(OURS);
+pub fn now_filetime() -> i64 {
     let f = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
-    let time = ((f.dwHighDateTime as i64) << 32) | f.dwLowDateTime as i64;
+    ((f.dwHighDateTime as i64) << 32) | f.dwLowDateTime as i64
+}
+/// 每个程序只留最新一条；banner 为假时只记进通知中心和 Dock 红点（例如应用自身已弹出消息卡片）
+pub fn local(app: &str, exe: &str, banner: bool) {
+    static ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(OURS);
+    let time = now_filetime();
     let mut l = LOCAL.lock().unwrap();
-    l.retain(|n| n.aumid != exe);
-    l.push(Note { id: ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), app: app.into(), aumid: exe.into(), title: t!("notify.message").into(), body: t!("notify.message.open").into(), time });
+    l.retain(|(n, _)| !n.aumid.eq_ignore_ascii_case(exe));
+    l.push((Note { id: ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), app: app.into(), aumid: exe.into(), title: t!("notify.message").into(), body: t!("notify.message.open").into(), time }, banner));
     drop(l);
     send(Cmd::Sync);
 }
 /// 有没有替这个程序记着新消息：Dock 图标上亮红点
-pub fn waiting(exe: &str) -> bool { !exe.is_empty() && LOCAL.lock().unwrap().iter().any(|n| n.aumid.eq_ignore_ascii_case(exe)) }
+pub fn waiting(exe: &str) -> bool { !exe.is_empty() && LOCAL.lock().unwrap().iter().any(|(n, _)| n.aumid.eq_ignore_ascii_case(exe)) }
 /// 主人点通知去了这个应用：它还排着队的横幅不用再弹
-pub fn opened(aumid: &str) { if !aumid.is_empty() { FRESH.lock().unwrap().retain(|n| n.aumid != aumid); } }
+pub fn opened_match(mut f: impl FnMut(&Note) -> bool) {
+    // 判断时可能要向系统查应用路径，不能一直锁着队列：先抄一份出来比
+    let all = FRESH.lock().unwrap().clone();
+    let hit: Vec<Note> = all.into_iter().filter(|n| f(n)).collect();
+    if !hit.is_empty() { FRESH.lock().unwrap().retain(|n| !hit.contains(n)); }
+}
 /// 主人已经切到这个程序：代记的那条不用留了
 pub fn seen(exe: &str) {
+    if exe.is_empty() { return; }
+    FRESH.lock().unwrap().retain(|n| !(n.is_local() && n.aumid.eq_ignore_ascii_case(exe)));
     let mut l = LOCAL.lock().unwrap();
     let k = l.len();
-    l.retain(|n| !n.aumid.eq_ignore_ascii_case(exe));
+    l.retain(|(n, _)| !n.aumid.eq_ignore_ascii_case(exe));
     if l.len() != k { drop(l); send(Cmd::Sync); }
 }
 
@@ -58,8 +74,53 @@ static ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 static TX: OnceLock<Mutex<Sender<Cmd>>> = OnceLock::new();
 
 pub fn allowed() -> bool { ALLOWED.load(std::sync::atomic::Ordering::Relaxed) }
+/// 离屏自检用编造的通知时打开：真实的通知不再读进来，点了、清了也不会动到系统里的
+#[cfg(feature = "shot")]
+pub static FAKE: AtomicBool = AtomicBool::new(false);
+fn faked() -> bool {
+    #[cfg(feature = "shot")]
+    { FAKE.load(Relaxed) }
+    #[cfg(not(feature = "shot"))]
+    { false }
+}
 pub fn send(c: Cmd) {
+    match &c { Cmd::Remove(id) => forget(|n| n.id == *id), Cmd::RemoveMany(v) => forget(|n| v.contains(&n.id)), Cmd::Clear => forget(|_| true), _ => {} }
+    if faked() { if let Cmd::Remove(id) = c { LIST.lock().unwrap().retain(|n| n.id != id); } return; }
     if let Some(t) = TX.get() { let _ = t.lock().unwrap().send(c); }
+}
+
+/// 弹过的（横幅或灵动岛），新的在前：很多应用的通知弹完就被系统收走，留着才能回看。只在内存里，主人点过、清掉的不留
+static SHOWN: Mutex<Vec<Note>> = Mutex::new(Vec::new());
+/// 灵动岛里最多回看几条
+pub const RECENT: usize = 5;
+fn forget(f: impl Fn(&Note) -> bool) { SHOWN.lock().unwrap().retain(|n| !f(n)); }
+pub fn forget_all() { forget(|_| true); }
+pub fn remember(n: &Note) {
+    let mut n = n.clone();
+    // 插件的提醒、本程序的提示没有时间
+    if n.time == 0 { n.time = now_filetime(); }
+    let mut v = SHOWN.lock().unwrap();
+    v.retain(|x| x.id != n.id || n.id == PLUG);
+    v.insert(0, n);
+    v.truncate(20);
+}
+/// 最近几条：通知中心里的，加上弹过但已经不在里面的。skip 是不要的（主人静音的应用）
+pub fn recent(skip: impl Fn(&Note) -> bool) -> Vec<Note> {
+    let list = LIST.lock().unwrap().clone();
+    let shown = SHOWN.lock().unwrap().clone();
+    merge(list, shown, skip)
+}
+fn merge(list: Vec<Note>, shown: Vec<Note>, skip: impl Fn(&Note) -> bool) -> Vec<Note> {
+    let mut v = list;
+    for n in shown {
+        // 代记的「有新消息」在切到那个应用后就没用了；应用重发的同一条也不列两遍
+        if n.is_local() || v.iter().any(|x| x.id == n.id && n.id != PLUG || (&x.aumid, &x.title, &x.body) == (&n.aumid, &n.title, &n.body)) { continue; }
+        v.push(n);
+    }
+    v.retain(|n| !skip(n));
+    v.sort_by_key(|n| std::cmp::Reverse(n.time));
+    v.truncate(RECENT);
+    v
 }
 
 /// 通知库的索引头（48 字节，只含变更计数，不含通知内容）变了就同步一次。
@@ -100,7 +161,7 @@ fn read(n: &UserNotification) -> Option<Note> {
 }
 
 /// 取图标、打开应用用的目标：系统通知给的是应用标识，代记的是程序路径
-pub fn target(aumid: &str) -> String { if aumid.contains(":\\") { aumid.into() } else { format!("shell:AppsFolder\\{aumid}") } }
+pub fn target(aumid: &str) -> String { if aumid.contains(":\\") { aumid.into() } else { format!("shell:AppsFolder\\{}", aumid.replace('/', "\\")) } }
 
 // ---------- 系统横幅 ----------
 // 自己显示横幅时，把各应用的系统横幅关掉：就是「设置 → 通知 → 某应用 → 显示通知横幅」那个开关，
@@ -179,13 +240,48 @@ fn banners(on: bool) {
     }
 }
 
+fn banner_handled(aumid: &str) -> bool {
+    if aumid.is_empty() { return true; }
+    let norm = aumid.replace('/', "\\");
+    let g = MINE.lock().unwrap();
+    g.as_ref().is_some_and(|m| m.iter().any(|(a, _)| a.eq_ignore_ascii_case(aumid) || a.eq_ignore_ascii_case(&norm)))
+        || banner(aumid) == Some(0)
+        || (norm != aumid && banner(&norm) == Some(0))
+}
+
 // ---------- 点了去哪 ----------
 // 监听接口只给文字。应用写在通知里的「点击后打开什么」在系统的通知库里（内容是应用发来的原始 XML），
 // 用系统自带的 SQLite 只读打开，按监听接口给的编号取：两边编号相同。
 
-/// 带链接的通知：（编号，链接）
-static LINKS: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
-pub fn link(id: u32) -> Option<String> { LINKS.lock().unwrap().iter().find(|l| l.0 == id).map(|l| l.1.clone()) }
+/// 通知 XML 里声明的点击动作
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Open {
+    /// activationType="protocol"：经安全校验后的协议链接（如 QQ 会话链接）
+    Protocol(String),
+    /// 默认 / foreground 且带 launch 参数：交给应用注册的 COM 激活器或 UWP 激活器直达对应页面
+    Launch(String),
+    /// `<toast>` 未写 launch，但通知库带 Tag：交由 Electron Notification Activator 触发 `NotificationClicked()`
+    Tag(String),
+}
+/// 带跳转参数的通知：（编号，跳转动作）
+static OPENS: Mutex<Vec<(u32, Open)>> = Mutex::new(Vec::new());
+fn open_action(id: u32) -> Option<Open> { OPENS.lock().unwrap().iter().find(|l| l.0 == id).map(|l| l.1.clone()) }
+/// 界面侧立即收掉已点通知，系统侧 `RemoveNotification` 延后到激活完成再发，避免提前触发应用 `Dismissed` 销毁通知对象
+pub fn dismiss_ui(id: u32) { forget(|n| n.id == id); LIST.lock().unwrap().retain(|n| n.id != id); }
+/// 读取通知的点击跳转动作：缓存未命中且是系统通知时，当场只读查一次通知库，避免刚到通知时 WAL 尚未落盘导致漏跳
+pub fn open_action_now(id: u32) -> Option<Open> {
+    if let Some(a) = open_action(id) { return Some(a); }
+    if id >= OURS { return None; }
+    static SQ: OnceLock<Option<Sq>> = OnceLock::new();
+    let s = SQ.get_or_init(sq_load).as_ref()?;
+    let found = payloads(s, &[id])?;
+    let (_, xml, tag) = found.into_iter().find(|(i, _, _)| *i == id)?;
+    let act = open_of_row(&xml, &tag)?;
+    let mut o = OPENS.lock().unwrap();
+    o.retain(|l| l.0 != id);
+    o.push((id, act.clone()));
+    Some(act)
+}
 /// 带头像的通知：（编号，图片文件，是否裁成圆形）
 static LOGOS: Mutex<Vec<(u32, String, bool)>> = Mutex::new(Vec::new());
 pub fn logo(id: u32) -> Option<(String, bool)> { LOGOS.lock().unwrap().iter().find(|l| l.0 == id).map(|l| (l.1.clone(), l.2)) }
@@ -193,23 +289,280 @@ pub fn logo(id: u32) -> Option<(String, bool)> { LOGOS.lock().unwrap().iter().fi
 #[cfg(feature = "shot")]
 pub fn fake_logo(id: u32, file: &str, round: bool) { LOGOS.lock().unwrap().push((id, file.into(), round)); }
 
-/// 打开通知自带的链接，和在系统通知中心点它一样；打不开就退回到打开应用
-pub fn follow(link: String, app: String) {
+fn fallback_open(app: &str, fallback_win: Option<isize>, fallback_tray: Option<(isize, u32)>) {
+    if let Some(h) = fallback_win {
+        crate::tasks::activate(h);
+    } else if let Some((h, u)) = fallback_tray {
+        if !crate::tray::wake(h, u) && !app.is_empty() { crate::tasks::launch(&target(app), ""); }
+    } else if !app.is_empty() {
+        crate::tasks::launch(&target(app), "");
+    }
+}
+
+/// 传空用户输入列表时显式传 NULL（不传 Rust 空切片的悬空对齐地址），避免跨进程 COM 封送异常
+unsafe fn invoke_toast_activator(clsid: &GUID, aumid: &str, args: &str) -> bool {
+    let Ok(cb) = CoCreateInstance::<_, INotificationActivationCallback>(clsid, None, CLSCTX_LOCAL_SERVER) else { return false };
+    let a = HSTRING::from(aumid);
+    let p = HSTRING::from(args);
+    (Interface::vtable(&cb).Activate)(Interface::as_raw(&cb), PCWSTR::from_raw(a.as_ptr()), PCWSTR::from_raw(p.as_ptr()), std::ptr::null(), 0).is_ok()
+}
+
+fn guid_braced(g: &GUID) -> String {
+    format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        g.data1, g.data2, g.data3, g.data4[0], g.data4[1], g.data4[2], g.data4[3], g.data4[4], g.data4[5], g.data4[6], g.data4[7]
+    )
+}
+
+/// Electron 的 `windows_toast_activator.cc` 注册表默认名固定为 `"Electron Notification Activator"`；
+/// 仅对此类激活器按 `type=click&tag=<Tag>` 协议调用，避免向非 Electron 激活器传入自定义参数。
+fn is_electron_activator(clsid: &GUID) -> bool {
+    let sub = HSTRING::from(format!("Software\\Classes\\CLSID\\{}", guid_braced(clsid)));
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let mut buf = [0u16; 128];
+        let mut bytes = (buf.len() * 2) as u32;
+        unsafe {
+            if RegGetValueW(root, &sub, None, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as _), Some(&mut bytes)).is_ok() {
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                if String::from_utf16_lossy(&buf[..len]).trim().eq_ignore_ascii_case("Electron Notification Activator") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn fg_matches_app(exe: Option<&str>, aumid: &str) -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() || unsafe { IsIconic(fg) }.as_bool() { return false; }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)); }
+    if pid == 0 || pid == std::process::id() { return false; }
+    if !aumid.is_empty() && !aumid.contains(":\\") && crate::tasks::process_aumid(pid).is_some_and(|a| a.eq_ignore_ascii_case(aumid)) {
+        return true;
+    }
+    let want = exe.map(str::to_string).or_else(|| crate::tasks::aumid_exe(aumid));
+    want.is_some_and(|e| crate::tasks::exe_of(pid).is_some_and(|fe| fe.eq_ignore_ascii_case(&e)))
+}
+
+/// 打开通知自带的协议链接，和在系统通知中心点它一样；打不开就退回到切窗、唤醒托盘或打开应用
+pub fn follow(id: u32, link: String, app: String, fallback_win: Option<isize>, fallback_tray: Option<(isize, u32)>) {
+    // 趁刚收到点击输入先放行前台权限，避免后台应用通过协议拉起窗口时被系统拦截成任务栏闪烁
+    unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
     let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let r = ShellExecuteW(None, w!("open"), &HSTRING::from(&link), None, None, SW_SHOWNORMAL);
-        if r.0 as isize <= 32 && !app.is_empty() { crate::tasks::launch(&target(&app), ""); }
+        if r.0 as isize <= 32 { fallback_open(&app, fallback_win, fallback_tray); }
+        send(Cmd::Remove(id));
         CoUninitialize();
     });
 }
 
-/// 只认应用声明为协议链接的（activationType="protocol"）：这种就是让系统直接打开 launch 里的链接
-fn link_of(xml: &str) -> Option<String> {
-    let a = attrs(&xml[xml.find("<toast")? + 6..]);
+/// 通过 Windows 官方 COM 激活接口把 `<toast launch="...">` 交给目标应用（Chrome / Edge / UWP 等），
+/// 实现直达对应标签页或应用内页面；未注册激活器或调用失败时退回切窗/唤醒托盘/启动应用。
+pub fn activate_launch(id: u32, aumid: String, args: String, fallback_win: Option<isize>, fallback_tray: Option<(isize, u32)>) {
+    unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
+    let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let ok = if aumid.contains('!') {
+            match packed(&aumid) {
+                Packed::Com(clsid) => invoke_toast_activator(&clsid, &aumid, &args),
+                Packed::Args => CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)
+                    .and_then(|mgr| mgr.ActivateApplication(&HSTRING::from(&aumid), &HSTRING::from(&args), AO_NONE))
+                    .is_ok(),
+                Packed::Plain => false,
+            }
+        } else if let Some(clsid) = toast_clsid(&aumid) {
+            invoke_toast_activator(&clsid, &aumid, &args)
+        } else {
+            false
+        };
+        if ok {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        } else {
+            fallback_open(&aumid, fallback_win, fallback_tray);
+        }
+        send(Cmd::Remove(id));
+        CoUninitialize();
+    });
+}
+
+/// 针对不写 `<toast launch>` 的现代 Electron 应用：通过其注册的 `Electron Notification Activator`
+/// 传入 `type=click&tag=<Tag>` 触发应用内 `NotificationClicked()` 跳转具体会话/页面；
+/// 激活后若应用未自动置顶（例如只切了页面或旧通知已过期），自动补切到对应窗口。
+pub fn activate_tag(id: u32, aumid: String, tag: String, exe: Option<String>, fallback_win: Option<isize>, fallback_tray: Option<(isize, u32)>) {
+    unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
+    let _ = std::thread::Builder::new().stack_size(512 * 1024).spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let ok = toast_clsid(&aumid)
+            .filter(is_electron_activator)
+            .is_some_and(|clsid| invoke_toast_activator(&clsid, &aumid, &format!("type=click&tag={tag}")));
+        if ok {
+            std::thread::sleep(std::time::Duration::from_millis(160));
+            if !fg_matches_app(exe.as_deref(), &aumid) {
+                fallback_open(&aumid, fallback_win, fallback_tray);
+            }
+        } else {
+            fallback_open(&aumid, fallback_win, fallback_tray);
+        }
+        send(Cmd::Remove(id));
+        CoUninitialize();
+    });
+}
+
+/// 商店应用怎么接通知里的参数
+#[derive(Debug, PartialEq)]
+enum Packed {
+    /// 清单里登记了通知激活器
+    Com(GUID),
+    /// 真正的 UWP：参数作为启动参数交给应用
+    Args,
+    /// 打包的桌面程序又没登记激活器：参数会变成命令行，可能被当成文件名，只能单纯打开
+    Plain,
+}
+fn packed(aumid: &str) -> Packed {
+    let read = || {
+        let (family, app) = aumid.split_once('!')?;
+        Some(packed_of(&std::fs::read_to_string(package_dir(family)?.join("AppxManifest.xml")).ok()?, app))
+    };
+    read().unwrap_or(Packed::Plain)
+}
+fn packed_of(xml: &str, app: &str) -> Packed {
+    let found = xml.match_indices("<Application").find_map(|(i, t)| {
+        let s = &xml[i + t.len()..];
+        // <Applications> 不是
+        if !s.starts_with(|c: char| c.is_ascii_whitespace()) { return None; }
+        let a = attrs(s);
+        a.iter().any(|x| x.0 == "Id" && x.1.eq_ignore_ascii_case(app)).then(|| (a, &s[..s.find("</Application>").unwrap_or(s.len())]))
+    });
+    let Some((a, body)) = found else { return Packed::Plain };
+    if let Some(i) = body.find("ToastActivatorCLSID") {
+        let id = attrs(&body[i..]).first().map(|x| x.1.trim().trim_matches(['{', '}']));
+        return id.and_then(|c| unsafe { CLSIDFromString(&HSTRING::from(format!("{{{c}}}"))) }.ok()).map_or(Packed::Plain, Packed::Com);
+    }
+    // 桌面程序的入口固定是 Windows.FullTrustApplication 这类，或者改用 RuntimeBehavior 声明、不写入口
+    let uwp = a.iter().any(|x| x.0 == "EntryPoint" && !x.1.to_ascii_lowercase().starts_with("windows."))
+        && !a.iter().any(|x| x.0.ends_with("RuntimeBehavior") && !x.1.eq_ignore_ascii_case("windowsApp"));
+    if uwp { Packed::Args } else { Packed::Plain }
+}
+fn package_dir(family: &str) -> Option<std::path::PathBuf> {
+    use windows::Win32::Storage::Packaging::Appx::{GetPackagePathByFullName, GetPackagesByPackageFamily};
+    let family = HSTRING::from(family);
+    let (mut n, mut len) = (0u32, 0u32);
+    unsafe {
+        let _ = GetPackagesByPackageFamily(&family, &mut n, None, &mut len, None);
+        if n == 0 || len == 0 { return None; }
+        let (mut names, mut buf) = (vec![PWSTR::null(); n as usize], vec![0u16; len as usize]);
+        if GetPackagesByPackageFamily(&family, &mut n, Some(names.as_mut_ptr()), &mut len, Some(PWSTR(buf.as_mut_ptr()))).is_err() { return None; }
+        let full = PCWSTR(names.first()?.0);
+        let mut k = 0u32;
+        let _ = GetPackagePathByFullName(full, &mut k, None);
+        if k == 0 { return None; }
+        let mut dir = vec![0u16; k as usize];
+        if GetPackagePathByFullName(full, &mut k, Some(PWSTR(dir.as_mut_ptr()))).is_err() { return None; }
+        Some(String::from_utf16_lossy(&dir[..dir.iter().position(|c| *c == 0).unwrap_or(dir.len())]).into())
+    }
+}
+
+/// 读取应用注册的 Toast COM 激活器 CLSID：优先注册表 AppUserModelId\CustomActivator，再查开始菜单快捷方式（缓存 60 秒失配重扫）
+fn toast_clsid(aumid: &str) -> Option<GUID> {
+    if aumid.is_empty() || aumid.contains('!') { return None; }
+    if let Some(g) = reg_toast_clsid(HKEY_CURRENT_USER, aumid).or_else(|| reg_toast_clsid(HKEY_LOCAL_MACHINE, aumid)) {
+        return Some(g);
+    }
+    static SHORTCUTS: Mutex<Option<(std::time::Instant, HashMap<String, GUID>)>> = Mutex::new(None);
+    let key = aumid.to_ascii_lowercase();
+    {
+        let g = SHORTCUTS.lock().unwrap();
+        if let Some((at, map)) = g.as_ref() {
+            if let Some(clsid) = map.get(&key) { return Some(*clsid); }
+            if at.elapsed().as_secs() < 60 { return None; }
+        }
+    }
+    let map = scan_start_menu_clsids();
+    let hit = map.get(&key).copied();
+    *SHORTCUTS.lock().unwrap() = Some((std::time::Instant::now(), map));
+    hit
+}
+
+fn reg_toast_clsid(root: HKEY, aumid: &str) -> Option<GUID> {
+    let mut buf = [0u16; 128];
+    let mut bytes = (buf.len() * 2) as u32;
+    let sub = HSTRING::from(format!("Software\\Classes\\AppUserModelId\\{aumid}"));
+    unsafe {
+        if RegGetValueW(root, &sub, w!("CustomActivator"), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as _), Some(&mut bytes)).is_err() { return None; }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..len]);
+        CLSIDFromString(&HSTRING::from(s.trim())).ok()
+    }
+}
+
+fn scan_start_menu_clsids() -> HashMap<String, GUID> {
+    let mut out = HashMap::new();
+    let mut dirs = vec![];
+    if let Some(a) = std::env::var_os("APPDATA") { dirs.push(std::path::PathBuf::from(a).join("Microsoft\\Windows\\Start Menu\\Programs")); }
+    if let Some(p) = std::env::var_os("ProgramData") { dirs.push(std::path::PathBuf::from(p).join("Microsoft\\Windows\\Start Menu\\Programs")); }
+    while let Some(dir) = dirs.pop() {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_dir() { dirs.push(path); continue; }
+            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) { continue; }
+            if let Some((aumid, clsid)) = shortcut_toast_clsid(&path) {
+                out.entry(aumid.to_ascii_lowercase()).or_insert(clsid);
+            }
+        }
+    }
+    out
+}
+
+fn shortcut_toast_clsid(path: &std::path::Path) -> Option<(String, GUID)> {
+    unsafe {
+        let it: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
+        let clsid = it.GetCLSID(&PKEY_AppUserModel_ToastActivatorCLSID).ok()?;
+        if clsid == GUID::zeroed() { return None; }
+        let p = it.GetString(&PKEY_AppUserModel_ID).ok()?;
+        let aumid = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as _));
+        let aumid = aumid.filter(|s| !s.is_empty())?;
+        Some((aumid, clsid))
+    }
+}
+
+/// 严格解析起始标签里的属性；遇到未闭合引号或未闭合标签时返回 None
+fn tag_attrs(s: &str) -> Option<Vec<(&str, &str)>> {
+    let (mut s, mut v) = (s.trim_start(), vec![]);
+    loop {
+        if s.starts_with('>') || s.starts_with("/>") { return Some(v); }
+        let eq = s.find('=')?;
+        let name = s[..eq].trim();
+        if name.is_empty() || name.contains(['>', '/', '<']) { return None; }
+        let val = s[eq + 1..].trim_start();
+        let q = val.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+        let end = val[1..].find(q)?;
+        v.push((name, &val[1..1 + end]));
+        s = val[2 + end..].trim_start();
+    }
+}
+
+/// 解析 `<toast>` 的点击动作：
+/// - `activationType="protocol"` 仅放行安全协议链接（`Open::Protocol`）
+/// - 省略或 `activationType="foreground"` 且带非空 `launch` 参数时返回 `Open::Launch`，交由应用自带激活器处理
+fn open_of(xml: &str) -> Option<Open> {
+    let i = xml.find("<toast")?;
+    let rest = &xml[i + 6..];
+    if !rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/') { return None; }
+    let a = tag_attrs(rest)?;
     let get = |k: &str| a.iter().find(|x| x.0 == k).map(|x| x.1);
-    if get("activationType")? != "protocol" { return None; }
     let u = unescape(get("launch")?);
-    safe(&u).then_some(u)
+    if u.is_empty() || u.chars().any(|c| c.is_control()) { return None; }
+    match get("activationType") {
+        Some(t) if t.eq_ignore_ascii_case("protocol") => safe(&u).then_some(Open::Protocol(u)),
+        None => Some(Open::Launch(u)),
+        Some(t) if t.eq_ignore_ascii_case("foreground") => Some(Open::Launch(u)),
+        _ => None,
+    }
 }
 /// 应用用来换掉自己图标的那张图，多半是发送人头像：（本机文件，是否裁成圆形）
 fn logo_of(xml: &str, aumid: &str) -> Option<(String, bool)> {
@@ -298,28 +651,63 @@ fn sq_load() -> Option<Sq> {
             reset: f!("sqlite3_reset"), finalize: f!("sqlite3_finalize"), blob: f!("sqlite3_column_blob"), bytes: f!("sqlite3_column_bytes") })
     }
 }
-/// 这些通知的原始内容。None 是库打不开；每次现开现关，不留连接和缓存
-fn payloads(s: &Sq, ids: &[u32]) -> Option<Vec<(u32, String)>> {
+fn safe_tag(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty() && t.len() <= 256 && !t.chars().any(|c| c.is_control() || matches!(c, '&' | '='))
+}
+
+fn open_of_row(xml: &str, tag: &str) -> Option<Open> {
+    open_of(xml).or_else(|| safe_tag(tag).then(|| Open::Tag(tag.trim().into())))
+}
+
+/// 这些通知的原始内容与 Tag。None 是库打不开；每次现开现关，不留连接和缓存
+fn payloads(s: &Sq, ids: &[u32]) -> Option<Vec<(u32, String, String)>> {
     let mut path = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Microsoft\\Windows\\Notifications\\wpndatabase.db").to_string_lossy().into_owned().into_bytes();
     path.push(0);
     let (mut db, mut st, mut out): (P, P, _) = (std::ptr::null_mut(), std::ptr::null_mut(), vec![]);
     unsafe {
         // 1 = 只读：不建库、不改库
         let ok = (s.open)(path.as_ptr(), &mut db, 1, std::ptr::null()) == 0
-            && (s.prepare)(db, c"SELECT Payload FROM Notification WHERE Id=?1".as_ptr() as _, -1, &mut st, std::ptr::null_mut()) == 0;
+            && (s.prepare)(db, c"SELECT Payload, Tag FROM Notification WHERE Id=?1".as_ptr() as _, -1, &mut st, std::ptr::null_mut()) == 0;
         if ok {
+            let read_col = |col: i32| -> String {
+                let (p, n) = ((s.blob)(st, col), (s.bytes)(st, col));
+                if !p.is_null() && n > 0 && n < 1 << 20 {
+                    String::from_utf8_lossy(std::slice::from_raw_parts(p, n as usize)).into_owned()
+                } else {
+                    String::new()
+                }
+            };
             for id in ids {
                 (s.reset)(st);
                 (s.bind)(st, 1, *id as i64);
                 // 100 = 有这一行
                 if (s.step)(st) != 100 { continue; }
-                let (p, n) = ((s.blob)(st, 0), (s.bytes)(st, 0));
-                if !p.is_null() && n > 0 && n < 1 << 20 { out.push((*id, String::from_utf8_lossy(std::slice::from_raw_parts(p, n as usize)).into_owned())); }
+                let (xml, tag) = (read_col(0), read_col(1));
+                if !xml.is_empty() || !tag.is_empty() { out.push((*id, xml, tag)); }
             }
         }
         if !st.is_null() { (s.finalize)(st); }
         if !db.is_null() { (s.close)(db); }
         ok.then_some(out)
+    }
+}
+
+/// 最多重试几次读取通知库正文（刚到通知时 SQLite WAL 可能尚未落盘，而 condensed 历史通知本身无 Payload）
+const PAYLOAD_TRIES: u8 = 3;
+
+fn payload_pending(asked: &HashMap<u32, u8>, id: u32) -> bool {
+    asked.get(&id).copied().unwrap_or(0) < PAYLOAD_TRIES
+}
+
+fn mark_payload_results(asked: &mut HashMap<u32, u8>, queried: &[u32], found_ids: &[u32]) {
+    for &id in queried {
+        if found_ids.contains(&id) {
+            asked.insert(id, u8::MAX);
+        } else {
+            let e = asked.entry(id).or_insert(0);
+            if *e < u8::MAX { *e = e.saturating_add(1); }
+        }
     }
 }
 
@@ -335,16 +723,18 @@ pub fn start(ui: HWND) {
         let mut first = true;
         // 主人清除过、系统却还在返回的：不再显示
         let mut gone: HashSet<u32> = HashSet::new();
-        // 系统横幅现在是不是由我们关着；已经处理过哪些应用；哪些通知查过链接
-        let (mut quiet, mut known, mut asked): (bool, HashSet<String>, HashSet<u32>) = (false, HashSet::new(), HashSet::new());
+        // 系统横幅现在是不是由我们关着；已经确认处理过横幅设置的应用；每条通知读取正文的尝试状态
+        let (mut quiet, mut known, mut asked): (bool, HashSet<String>, HashMap<u32, u8>) = (false, HashSet::new(), HashMap::new());
         let mut sq: Option<Option<Sq>> = None;
         let mut cmd = Some(Cmd::Sync);
         loop {
+            let mut recheck_banners = false;
             match cmd.take() {
                 Some(Cmd::Ask) => {
                     let ok = l.RequestAccessAsync().and_then(|o| o.join()).ok() == Some(UserNotificationListenerAccessStatus::Allowed);
                     if !ok { crate::tasks::launch("ms-settings:privacy-notifications", ""); }
                 }
+                Some(Cmd::Quiet) => { recheck_banners = true; }
                 Some(c @ (Cmd::Remove(_) | Cmd::RemoveMany(_) | Cmd::Clear)) => {
                     let ids: Vec<u32> = match c {
                         Cmd::Remove(id) => vec![id],
@@ -352,7 +742,7 @@ pub fn start(ui: HWND) {
                         _ => LIST.lock().unwrap().iter().map(|n| n.id).collect(),
                     };
                     gone.extend(&ids);
-                    LOCAL.lock().unwrap().retain(|n| !gone.contains(&n.id));
+                    LOCAL.lock().unwrap().retain(|(n, _)| !gone.contains(&n.id));
                     // 界面先更新，不等系统
                     LIST.lock().unwrap().retain(|n| !gone.contains(&n.id));
                     tell();
@@ -366,27 +756,48 @@ pub fn start(ui: HWND) {
             ALLOWED.store(ok, std::sync::atomic::Ordering::Relaxed);
             // 没有读取权限就显示不了自己的横幅，系统的必须留着
             let own = ok && OWN.load(Relaxed);
-            if own != quiet { banners(own); quiet = own; }
+            if own != quiet { banners(own); quiet = own; known.clear(); }
+            else if recheck_banners && quiet { banners(true); }
             if ok {
                 if let Ok(v) = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|o| o.join()) {
                     let mut all: Vec<Note> = v.into_iter().filter_map(|n| read(&n)).collect();
-                    // 头一回发通知的应用：系统刚给它建了设置项，现在才关得了它的横幅
-                    if quiet && all.iter().any(|n| !known.contains(&n.aumid)) { known.extend(all.iter().map(|n| n.aumid.clone())); banners(true); }
-                    asked.retain(|id| all.iter().any(|n| n.id == *id));
-                    LINKS.lock().unwrap().retain(|l| asked.contains(&l.0));
-                    LOGOS.lock().unwrap().retain(|l| asked.contains(&l.0));
-                    let new: Vec<u32> = all.iter().map(|n| n.id).filter(|id| !asked.contains(id)).collect();
-                    if !new.is_empty() {
-                        if let Some(found) = sq.get_or_insert_with(sq_load).as_ref().and_then(|s| payloads(s, &new)) {
-                            asked.extend(&new);
-                            LINKS.lock().unwrap().extend(found.iter().filter_map(|(id, xml)| Some((*id, link_of(xml)?))));
-                            LOGOS.lock().unwrap().extend(found.iter().filter_map(|(id, xml)| {
-                                let (f, round) = logo_of(xml, all.iter().find(|n| n.id == *id).map(|n| n.aumid.as_str()).unwrap_or(""))?;
-                                Some((*id, f, round))
-                            }));
+                    // 头一回发通知的应用：系统刚给它建了设置项，现在才关得了它的横幅；只有确实在注册表里处理过才记入 known，避免键晚写时漏关
+                    if quiet && all.iter().any(|n| !n.aumid.is_empty() && !known.contains(&n.aumid)) {
+                        banners(true);
+                        for n in &all {
+                            if !n.aumid.is_empty() && banner_handled(&n.aumid) { known.insert(n.aumid.clone()); }
                         }
                     }
-                    all.extend(LOCAL.lock().unwrap().iter().cloned());
+                    asked.retain(|id, _| all.iter().any(|n| n.id == *id));
+                    OPENS.lock().unwrap().retain(|l| all.iter().any(|n| n.id == l.0));
+                    LOGOS.lock().unwrap().retain(|l| all.iter().any(|n| n.id == l.0));
+                    let new: Vec<u32> = all.iter().map(|n| n.id).filter(|id| payload_pending(&asked, *id)).collect();
+                    if !new.is_empty() {
+                        if let Some(found) = sq.get_or_insert_with(sq_load).as_ref().and_then(|s| payloads(s, &new)) {
+                            let found_ids: Vec<u32> = found.iter().filter(|(_, xml, _)| !xml.is_empty()).map(|(id, _, _)| *id).collect();
+                            mark_payload_results(&mut asked, &new, &found_ids);
+                            let mut opens = OPENS.lock().unwrap();
+                            for (id, xml, tag) in &found {
+                                if let Some(act) = open_of_row(xml, tag) {
+                                    opens.retain(|l| l.0 != *id);
+                                    opens.push((*id, act));
+                                }
+                            }
+                            drop(opens);
+                            let mut logos = LOGOS.lock().unwrap();
+                            for (id, xml, _) in &found {
+                                if xml.is_empty() { continue; }
+                                let aumid = all.iter().find(|n| n.id == *id).map(|n| n.aumid.as_str()).unwrap_or("");
+                                if let Some((f, round)) = logo_of(xml, aumid) {
+                                    logos.retain(|l| l.0 != *id);
+                                    logos.push((*id, f, round));
+                                }
+                            }
+                        }
+                    }
+                    let local_snap: Vec<(Note, bool)> = LOCAL.lock().unwrap().clone();
+                    let silent_ids: HashSet<u32> = local_snap.iter().filter(|(_, banner)| !*banner).map(|(n, _)| n.id).collect();
+                    all.extend(local_snap.into_iter().map(|(n, _)| n));
                     gone.retain(|id| all.iter().any(|n| n.id == *id));
                     all.retain(|n| !gone.contains(&n.id));
                     all.sort_by_key(|n| -n.time);
@@ -394,18 +805,18 @@ pub fn start(ui: HWND) {
                         // 排着队还没弹的横幅：通知已经不在了（被应用换成新的、被清掉、应用已经切到前台）就不必再弹。
                         // 没有应用标识的是本程序自己的提示，不在系统通知里，留着
                         let mut f = FRESH.lock().unwrap();
-                        f.retain(|n| n.aumid.is_empty() || all.iter().any(|a| a.id == n.id));
-                        if !first { f.extend(all.iter().filter(|n| !seen.contains(&n.id)).cloned()); }
+                        f.retain(|n| n.aumid.is_empty() || (all.iter().any(|a| a.id == n.id) && !silent_ids.contains(&n.id)));
+                        if !first { f.extend(all.iter().filter(|n| !seen.contains(&n.id) && !silent_ids.contains(&n.id)).cloned()); }
                     }
                     // 内容也要比：下载进度之类的通知会原地更新
                     let same = !first && *LIST.lock().unwrap() == all;
                     seen = all.iter().map(|n| n.id).collect();
-                    *LIST.lock().unwrap() = all;
+                    if !faked() { *LIST.lock().unwrap() = all; }
                     first = false;
                     if same { match rx.recv() { Ok(c) => { cmd = Some(c); continue } Err(_) => return } }
                 }
             } else {
-                *LIST.lock().unwrap() = LOCAL.lock().unwrap().clone();
+                *LIST.lock().unwrap() = LOCAL.lock().unwrap().iter().map(|(n, _)| n.clone()).collect();
             }
             tell();
             match rx.recv() { Ok(c) => cmd = Some(c), Err(_) => return }
@@ -416,6 +827,18 @@ pub fn start(ui: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recent_notes() {
+        let n = |id: u32, app: &str, title: &str, time: i64| Note { id, app: app.into(), aumid: app.into(), title: title.into(), body: String::new(), time };
+        let ids = |v: Vec<Note>| v.iter().map(|n| n.id).collect::<Vec<_>>();
+        let list = vec![n(9, "a", "9", 90), n(4, "b", "4", 40)];
+        // 弹过又被系统收走的补上，按时间排；还在列表里的、内容相同的不重复
+        assert_eq!(ids(merge(list.clone(), vec![n(9, "a", "9", 90), n(8, "a", "9", 85), n(7, "a", "7", 70)], |_| false)), [9, 7, 4]);
+        // 代记的已经看过了；插件的提醒编号都一样，每条都留
+        assert_eq!(ids(merge(vec![], vec![n(OURS + 1, "wx", "x", 5), n(PLUG, "p", "1", 3), n(PLUG, "p", "2", 4)], |_| false)), [PLUG, PLUG]);
+        assert_eq!(ids(merge(list, vec![], |n| n.aumid == "a")), [4]);
+        assert_eq!(ids(merge((0..9).map(|i| n(i, "a", &i.to_string(), i as i64)).collect(), vec![], |_| false)), [8, 7, 6, 5, 4]);
+    }
 
     #[test]
     fn nested_apps() {
@@ -433,16 +856,28 @@ mod tests {
     fn links() {
         // QQ 这类：协议链接，属性里的 & 是转义过的
         let x = r#"<toast launch="ntqq-notification:open?a=1&amp;b=%E4%BD%A0&#x21;" activationType="protocol"><visual><binding template="ToastGeneric"><text hint-maxLines="1">a=b</text></binding></visual><audio silent="true"/></toast>"#;
-        assert_eq!(link_of(x).as_deref(), Some("ntqq-notification:open?a=1&b=%E4%BD%A0!"));
+        assert_eq!(open_of(x), Some(Open::Protocol("ntqq-notification:open?a=1&b=%E4%BD%A0!".into())));
         // 顺序、引号、空白都不讲究
-        assert_eq!(link_of("<toast activationType = 'protocol'\n launch='https://example.com/?q=\"1\"'>").as_deref(), Some("https://example.com/?q=\"1\""));
-        // 不是协议链接的：参数只有应用自己看得懂
-        assert_eq!(link_of(r#"<toast launch="conversation=7" activationType="foreground"><visual/></toast>"#), None);
-        assert_eq!(link_of(r#"<toast launch="https://example.com/"><visual/></toast>"#), None);
+        assert_eq!(open_of("<toast activationType = 'protocol'\n launch='https://example.com/?q=\"1\"'>"), Some(Open::Protocol("https://example.com/?q=\"1\"".into())));
+        // Chrome / Edge / UWP 等带 launch 参数但非协议链接的：交由应用激活器直达对应页面
+        assert_eq!(open_of(r#"<toast launch="conversation=7" activationType="foreground"><visual/></toast>"#), Some(Open::Launch("conversation=7".into())));
+        assert_eq!(open_of(r#"<toast launch="0|0|Default|https://example.com/"><visual/></toast>"#), Some(Open::Launch("0|0|Default|https://example.com/".into())));
+        // background / system 激活和空 launch 不走前台跳转
+        assert_eq!(open_of(r#"<toast launch="x" activationType="background"><visual/></toast>"#), None);
+        assert_eq!(open_of(r#"<toast launch=""><visual/></toast>"#), None);
         // 没有属性时，不能把后面元素的属性当成自己的
-        assert_eq!(link_of(r#"<toast><actions><action launch="https://example.com/" activationType="protocol"/></actions></toast>"#), None);
-        assert_eq!(link_of("<tile/>"), None);
-        assert_eq!(link_of(r#"<toast launch="https://example.com/" activationType="protocol"#), None);
+        assert_eq!(open_of(r#"<toast><actions><action launch="https://example.com/" activationType="protocol"/></actions></toast>"#), None);
+        assert_eq!(open_of("<tile/>"), None);
+        assert_eq!(open_of(r#"<toast launch="https://example.com/" activationType="protocol"#), None);
+        // Electron 这类不写 launch 但带 Tag 的通知：回落到 Open::Tag；若已有 launch 则优先 launch
+        assert_eq!(open_of_row("<toast><visual/></toast>", "892478e8-6eb9-42b8-9dcd-0edf39a0bad5"), Some(Open::Tag("892478e8-6eb9-42b8-9dcd-0edf39a0bad5".into())));
+        assert_eq!(open_of_row("", "892478e8-6eb9-42b8-9dcd-0edf39a0bad5"), Some(Open::Tag("892478e8-6eb9-42b8-9dcd-0edf39a0bad5".into())));
+        assert_eq!(open_of_row(r#"<toast launch="0|0|Default|https://example.com/"/>"#, "tag-1"), Some(Open::Launch("0|0|Default|https://example.com/".into())));
+        // 含参数分隔符或控制字符的异常 Tag 不放行
+        assert_eq!(open_of_row("<toast/>", "a&type=action"), None);
+        assert_eq!(open_of_row("<toast/>", "a=b"), None);
+        assert_eq!(open_of_row("<toast/>", "a\nb"), None);
+        assert_eq!(guid_braced(&GUID::from_u128(0xe1dcfe04_3afb_4274_a2e0_21e8e87c045c)), "{E1DCFE04-3AFB-4274-A2E0-21E8E87C045C}");
     }
 
     #[test]
@@ -472,7 +907,7 @@ mod tests {
         for bad in ["C:\\Windows\\System32\\cmd.exe", "c:/a.exe", "file:///C:/a.exe", "shell:AppsFolder\\x", "runas:cmd.exe", "RunAs:cmd.exe", "cmd.exe:x", "\\\\host\\share\\a.exe", "a.exe", "https:", "", ":x", "1ab:x", "https://a\nb"] {
             assert!(!safe(bad), "{bad}");
         }
-        assert_eq!(link_of(r#"<toast launch="runas:cmd.exe" activationType="protocol"/>"#), None);
+        assert_eq!(open_of(r#"<toast launch="runas:cmd.exe" activationType="protocol"/>"#), None);
     }
 
     /// 动真实的系统设置：关掉所有应用的系统横幅再还原，前后必须一模一样。手动运行
@@ -511,7 +946,7 @@ mod tests {
         let t = std::time::Instant::now();
         let s = sq_load().expect("winsqlite3.dll");
         let found = payloads(&s, &ids).expect("通知库打不开");
-        let links: Vec<String> = found.iter().filter_map(|f| link_of(&f.1)).collect();
+        let links: Vec<String> = found.iter().filter_map(|f| match open_of(&f.1)? { Open::Protocol(u) => Some(u), _ => None }).collect();
         println!("通知 {} 条，库里找到 {} 条，带链接 {} 条，用时 {:?}", ids.len(), found.len(), links.len(), t.elapsed());
         assert_eq!(found.len(), ids.len());
         assert!(links.iter().any(|u| u == "https://example.com/dg-probe?a=1&b=2"), "没取到测试通知的链接");
@@ -522,5 +957,75 @@ mod tests {
         assert_eq!(unescape("a&amp;b&lt;c&gt;&quot;&apos;&#65;&#x42;"), "a&b<c>\"'AB");
         // 不成对、不认识的原样留着
         assert_eq!(unescape("a&b; &nope; & &#xZZ; &"), "a&b; &nope; & &#xZZ; &");
+    }
+
+    #[test]
+    fn packed_apps() {
+        let x = r#"<Package><Applications>
+          <Application Id="Desk" Executable="a.exe" EntryPoint="Windows.FullTrustApplication"><Extensions/></Application>
+          <Application EntryPoint="Windows.FullTrustApplication" Id="Mail"><desktop:ToastNotificationActivation ToastActivatorCLSID="cf57ab46-9d90-5e9d-b5ec-b13a74e5b68f"/></Application>
+          <Application Id="Win32" Executable="b.exe" uap10:RuntimeBehavior="win32App" uap10:TrustLevel="mediumIL"></Application>
+          <Application Id="Uwp" Executable="c.exe" EntryPoint="Demo.App"></Application></Applications></Package>"#;
+        assert_eq!(packed_of(x, "Desk"), Packed::Plain);
+        assert_eq!(packed_of(x, "mail"), Packed::Com(GUID::from_u128(0xcf57ab46_9d90_5e9d_b5ec_b13a74e5b68f)));
+        assert_eq!(packed_of(x, "Win32"), Packed::Plain);
+        assert_eq!(packed_of(x, "Uwp"), Packed::Args);
+        assert_eq!(packed_of(x, "None"), Packed::Plain);
+    }
+    /// 读本机商店应用的清单，只读不启动。手动运行
+    #[test]
+    #[ignore]
+    fn packed_real() {
+        for a in ["Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", "Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows", "Microsoft.XboxGamingOverlay_8wekyb3d8bbwe!App", "No.Such_8wekyb3d8bbwe!App"] {
+            println!("{a} {:?}", packed(a));
+        }
+        assert_eq!(packed("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"), Packed::Plain);
+    }
+
+    #[test]
+    fn target_and_local_cleanup() {
+        assert_eq!(target("C:\\App\\a.exe"), "C:\\App\\a.exe");
+        assert_eq!(target("{6D80}/Nutstore/NutstoreClient.exe"), "shell:AppsFolder\\{6D80}\\Nutstore\\NutstoreClient.exe");
+        let exe = "C:\\DeskGlazeTest\\SeenCleanup.exe";
+        let sys_aumid = "deskglaze.test.seen";
+        let sys_note = Note { id: 42, app: "Demo".into(), aumid: sys_aumid.into(), title: "hi".into(), body: "body".into(), time: 1 };
+        let loc_note = Note { id: OURS + 7, app: "Demo".into(), aumid: exe.into(), title: "msg".into(), body: "open".into(), time: 2 };
+        assert!(sys_note.is_system() && !sys_note.is_local());
+        assert!(loc_note.is_local() && !loc_note.is_system());
+        assert!(!Note { id: PLUG, app: "P".into(), aumid: "p".into(), title: String::new(), body: String::new(), time: 0 }.is_local());
+        LOCAL.lock().unwrap().push((loc_note.clone(), true));
+        FRESH.lock().unwrap().extend([sys_note.clone(), loc_note.clone()]);
+        seen("c:\\deskglazetest\\seencleanup.exe");
+        assert!(!waiting(exe));
+        assert!(!FRESH.lock().unwrap().iter().any(|n| n.aumid.eq_ignore_ascii_case(exe)));
+        assert!(FRESH.lock().unwrap().iter().any(|n| n.aumid == sys_aumid));
+        opened_match(|n| n.aumid.eq_ignore_ascii_case(sys_aumid));
+        assert!(!FRESH.lock().unwrap().iter().any(|n| n.aumid == sys_aumid));
+        // 静默代记（应用已有自绘弹窗）：waiting 仍为真，但 banner 标志为假
+        local("Demo", exe, false);
+        assert!(waiting(exe));
+        assert!(LOCAL.lock().unwrap().iter().any(|(n, b)| n.aumid.eq_ignore_ascii_case(exe) && !*b));
+        seen(exe);
+        assert!(!waiting(exe));
+    }
+
+    #[test]
+    fn payload_retry_handles_late_wal_and_caps_condensed() {
+        let mut asked = HashMap::new();
+        assert!(payload_pending(&asked, 10));
+        assert!(payload_pending(&asked, 11));
+        // 首次只查到 10，11 尚未落盘：10 立刻定型，11 允许重试
+        mark_payload_results(&mut asked, &[10, 11], &[10]);
+        assert!(!payload_pending(&asked, 10));
+        assert!(payload_pending(&asked, 11));
+        // 第 2 次补查到 11：立刻定型
+        mark_payload_results(&mut asked, &[11], &[11]);
+        assert!(!payload_pending(&asked, 11));
+        // 确实无 Payload 的历史 condensed 通知：达到上限后停止重复查库
+        for _ in 0..PAYLOAD_TRIES {
+            assert!(payload_pending(&asked, 12));
+            mark_payload_results(&mut asked, &[12], &[]);
+        }
+        assert!(!payload_pending(&asked, 12));
     }
 }

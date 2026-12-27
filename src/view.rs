@@ -125,6 +125,11 @@ pub fn mine(w: isize, me: isize, listers: &[isize]) -> bool { if listers.contain
 /// 窗口是否铺满整块屏（包含我们占用的区域）
 pub fn covers(r: RECT, s: RECT, zoomed: bool) -> bool { r == s || !zoomed && r.left <= s.left && r.top <= s.top && r.right >= s.right && r.bottom >= s.bottom }
 
+/// 只开自动隐藏 Dock 的屏也没有占位，无边框窗口最大化后可能恰好铺满整屏。
+fn maximized_can_fill(c: &crate::config::Opts) -> bool {
+    c.bar_on() && c.bar_autohide || c.dock_on() && (c.dock_float && !c.autohide || !c.bar_on() && c.autohide)
+}
+
 /// 开始菜单、搜索开着时系统不让别的程序切换前台窗口，点了 Dock 也出不来：先按 Esc 收起它。返回是否收起过
 fn close_start() -> bool {
     let open = || tasks::class_of(unsafe { GetForegroundWindow() }) == "Windows.UI.Core.CoreWindow";
@@ -326,11 +331,8 @@ impl App {
         let rect = |h: isize| { let mut r = RECT::default(); unsafe { let _ = GetWindowRect(tasks::hw(h), &mut r); } r };
         let own = h != 0 && taskbar::pid_of(f) == std::process::id();
         let shell = h == 0 || is_shell(&tasks::class_of(f));
-        // 顶栏自动隐藏、Dock 悬浮时不占地方，最大化的无边框窗口正好铺满整块屏，这不是全屏
-        let c = &self.cfg;
-        let free = c.bar_on() && c.bar_autohide || c.dock_on() && c.dock_float && !c.autohide;
         let zoomed = unsafe { IsZoomed(f) }.as_bool();
-        if !own && !shell && !(zoomed && free) && covers(rect(h), self.screen, zoomed) { return h; }
+        if !own && !shell && !(zoomed && maximized_can_fill(&self.cfg)) && covers(rect(h), self.screen, zoomed) { return h; }
         // 焦点去了别的屏：这里的全屏窗口还在最上面就保持，免得点一下副屏顶栏就盖到视频上
         let k = self.full_win;
         if self.rest.is_empty() || k == 0 || !shell && mon_of(h) == self.mon { return 0; }
@@ -422,6 +424,14 @@ mod tests {
         assert_eq!((fit_ui(1.0, 0.75, 1920, 1080), fit_ui(1.0, 2.25, 1920, 1080)), (0.75, 2.25));
         // 屏幕本来就小：不放大，但仍可以缩小
         assert_eq!((fit_ui(2.0, 1.5, 1280, 800), fit_ui(2.0, 0.75, 1280, 800)), (2.0, 1.5));
+    }
+    #[test]
+    fn maximized_without_bar_keeps_auto_hide_dock() {
+        let c = crate::config::Opts { dock: true, autohide: true, bar: true, no_bar: true, bar_autohide: false, ..Default::default() };
+        assert!(maximized_can_fill(&c));
+        assert!(!maximized_can_fill(&crate::config::Opts { no_bar: false, ..c }));
+        assert!(!maximized_can_fill(&crate::config::Opts { no_dock: true, ..c }));
+        assert!(!maximized_can_fill(&crate::config::Opts { autohide: false, dock_float: false, ..c }));
     }
     #[test]
     fn full_screen() {

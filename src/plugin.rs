@@ -19,8 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 /// 输出上限；也是管道缓冲大小，写得更多的插件会被当作超时
 const OUT: usize = 64 * 1024;
 pub const MENU: usize = 30;
-/// 提供给插件的能力版本（环境变量 DESKGLAZE_API）：2 起有 notify、wake 和 {left:…}，3 起有灵动岛，4 起有 JS 插件和菜单里的 act，5 起画布能画图片、灵动岛能放画布（draw、w、bare），有 desk.layer 和 space 事件
-const API: &str = "5";
+/// 提供给插件的能力版本（环境变量 DESKGLAZE_API）：2 起有 notify、wake 和 {left:…}，3 起有灵动岛，4 起有 JS 插件和菜单里的 act，5 起画布能画图片、灵动岛能放画布（draw、w、bare），有 desk.layer 和 space 事件，6 起能换应用图标（icons、icon_app、icon_sys）
+const API: &str = "6";
 /// 插件要的能力版本比这个程序的高
 pub fn above(api: u32) -> bool { API.parse::<u32>().is_ok_and(|n| api > n) }
 /// 权限声明「net, run」；不认识的略过
@@ -310,6 +310,8 @@ pub struct Plugin {
     pub replaces: Vec<String>,
     /// 清单里 look_名称= 写的外观
     pub looks: Vec<(String, String)>,
+    /// 要换的应用图标，见 iconset.rs
+    pub art: crate::iconset::Decl,
     /// 往应用面板的搜索里加结果（见 seek.rs），以及只管哪个前缀
     pub search: bool,
     pub search_key: String,
@@ -331,6 +333,8 @@ pub struct Plugin {
     /// 软件会自己在任务栏里找空位
     pub slot_seek: bool,
     pub anim: bool,
+    /// 顶栏上把两个空格隔开的两段叠成两行小字
+    pub stack: bool,
     pub cover: bool,
     online: bool,
     pub run: String,
@@ -355,6 +359,8 @@ pub struct Plugin {
     bar_icon_from_manifest: bool,
     /// 数字都到最长时的文字，顶栏按它留宽度，数字跳动时旁边的图标不会跟着动
     pub wide: String,
+    /// 下载、上传最近有多长
+    nets: [Room; 2],
     menu: Vec<Line>,
     next: Option<Instant>,
     /// 含 {left:…} 的原文；没有倒计时就是空的。bar、ui 里放的是算好的
@@ -411,20 +417,16 @@ impl Plugin {
             }
         }
         // {@键} 换成设置的值；去掉引号和控制字符，避免改变命令行或菜单的结构
-        let vals: Vec<(String, String)> = p.fields.iter_mut().map(|f| {
+        let vals: Vec<(String, String)> = p.fields.iter().map(|f| {
             let v = sets.iter().find(|s| s.0 == id && s.1 == f.key).map(|s| &s.2).unwrap_or(&f.def);
-            // 不能让脚本改自己的权限、入口、替代模块或 API 版本，包括切换语言后才生效的声明。
-            let token = format!("{{@{}}}", f.key);
-            f.writable = !lines().any(|(k, v)| matches!(k.split('.').next(), Some("permissions" | "js" | "run" | "replaces" | "api")) && v.contains(&token));
-            (token, v.chars().filter(|c| *c != '"' && !c.is_control()).collect())
+            (format!("{{@{}}}", f.key), v.chars().filter(|c| *c != '"' && !c.is_control()).collect())
         }).collect();
-        let mut actions = vec![];
         for (k, v) in lines().filter(|l| !matches!(l.0, "set" | "def")) {
             let k = match k.split_once('.') { Some(("set", _)) => continue, Some((k, c)) if c == code => k, Some(_) => continue, None if mine(k) => continue, None => k };
-            if matches!(k, "menu" | "ui") { actions.push((k, v)); continue; }
             let v = expand_fields(v, &vals);
             let v = v.trim();
             let n = v.parse::<u32>().unwrap_or(0);
+            if p.art.read(k, v) { continue; }
             match k {
                 "name" => p.name = v.chars().take(40).collect(),
                 "desc" => p.desc = v.into(),
@@ -449,6 +451,7 @@ impl Plugin {
                 _ if k.starts_with("flash_") => { let f = &k[6..]; p.feats.retain(|x| x != f); if v == "1" { p.feats.push(f.into()); } }
                 _ if k.starts_with("opt_") => p.opts.push((k[4..].into(), v.into())),
                 "anim" => p.anim = v == "bars" || v == "1",
+                "stack" => p.stack = v == "1",
                 "cover" => p.cover = v == "1",
                 "lyrics" => p.online = v == "online" || v == "1",
                 "place" => p.place = match v { "dock" => Place::Dock, "island" => Place::Island, "clock" => Place::Clock, _ => Place::Bar },
@@ -464,6 +467,11 @@ impl Plugin {
                 "slot_seek" => p.slot_seek = matches!(v, "1" | "true"),
                 "slot_max" => if let Ok(x) = v.parse::<f32>() { if x.is_finite() { p.slot_max = x.clamp(40.0, 1200.0); } },
                 "run" => p.run = v.into(),
+                "menu" if p.base.len() < MENU => {
+                    let l = line(v);
+                    if l.sep || !l.text.is_empty() { p.base.push(l); }
+                }
+                "ui" if p.ui_t.len() < crate::panel::MAX => if let Some(e) = crate::panel::el(v) { p.ui_t.push(e); },
                 "panel" => p.panel = v.into(),
                 "width" => p.width = (n as f32).clamp(220.0, 520.0),
                 "every" => p.every = v.strip_suffix('m').and_then(|m| m.trim().parse::<u32>().ok()).map(|m| m.saturating_mul(60)).unwrap_or(n),
@@ -472,21 +480,15 @@ impl Plugin {
                 _ => {}
             }
         }
-        // 等 js、permissions 都读完。脚本经设置改变的启动目标或参数也要经过 desk.open 的权限检查。
-        for (k, raw) in actions {
-            let v = expand_fields(raw, &vals);
-            let guard = |open: &str| !p.js.is_empty() && raw != v && !crate::live::may_open(&p.perms, open);
-            if k == "menu" && p.base.len() < MENU {
-                let mut l = line(&v);
-                if guard(&l.open) {
-                    let old = line(raw);
-                    if old.open != l.open || old.args != l.args { l.open.clear(); }
-                }
-                if l.sep || !l.text.is_empty() { p.base.push(l); }
-            } else if k == "ui" && p.ui_t.len() < crate::panel::MAX {
-                let Some(mut e) = crate::panel::el(&v) else { continue };
-                if guard(&e.open) && crate::panel::el(raw).is_none_or(|old| old.open != e.open || old.args != e.args) { e.open.clear(); }
-                p.ui_t.push(e);
+        // 读完权限再限制脚本回写，所有语言的声明都要看。默认值和主人在设置里填的值照常展开。
+        let run = p.may("run");
+        for (_, v) in lines().filter(|(k, _)| match k.split('.').next() {
+            Some("permissions" | "js" | "run" | "replaces" | "api" | "lyrics" | "cover" | "anim" | "place" | "text") => true,
+            Some("menu" | "ui") => !run,
+            _ => false,
+        }) {
+            for (f, (token, _)) in p.fields.iter_mut().zip(&vals) {
+                if v.contains(token) { f.writable = false; }
             }
         }
         // 自己带了颜色的，不跟随配色方案和壁纸
@@ -556,6 +558,9 @@ impl Plugin {
         if self.bar_icon_from_manifest { self.bar.icon = self.icon; }
     }
     fn may(&self, p: &str) -> bool { self.perms.iter().any(|x| x == p) }
+    fn may_open(&self, t: &str) -> bool {
+        crate::live::may_open(&self.perms, t) && t.strip_prefix(":settings:").is_none_or(|id| id == self.id || self.may("run"))
+    }
     /// 有没有自己的程序：定时运行的脚本，或者 JS
     pub fn alive(&self) -> bool { !self.run.is_empty() || !self.js.is_empty() }
     /// 内容来自正在播放的音乐：由媒体事件驱动，没有音乐时隐藏
@@ -573,9 +578,13 @@ impl Plugin {
     }
     /// 这个程序太旧，满足不了它
     pub fn too_new(&self) -> bool { above(self.api) }
+    /// 要叠成两行的上下两段；只有一段时是 None，照常一行
+    pub fn rows<'a>(&self, t: &'a str) -> Option<(&'a str, &'a str)> { t.split_once("  ").filter(|_| self.stack).map(|(a, b)| (a.trim(), b.trim())).filter(|r| !r.0.is_empty() && !r.1.is_empty()) }
     pub fn visible(&self) -> bool { self.on && !self.is_slot() && (!self.bar.text.is_empty() || self.bar.icon != 0 || !self.bar.mac_icon.is_empty()) && !self.plain() }
     /// 只是一套主题：没有程序、文字和面板，不占地方
-    fn plain(&self) -> bool { !self.looks.is_empty() && !self.alive() && self.text.is_empty() && self.panel.is_empty() && self.err.is_empty() }
+    fn plain(&self) -> bool { self.dresses() && !self.alive() && self.text.is_empty() && self.panel.is_empty() && (self.err.is_empty() || !self.art.none()) }
+    /// 会改外观或图标
+    pub fn dresses(&self) -> bool { !self.looks.is_empty() || !self.art.none() }
     /// 会上灵动岛的插件（不管现在有没有内容）；官方的灵动岛是岛本身，不算
     pub fn joins(&self) -> bool { self.id != ISLE && (self.place == Place::Island || self.isle_on) }
     /// 现在在岛上的话，有多要紧。没写 island 的老写法只当小圆点，不占住胶囊
@@ -720,6 +729,20 @@ struct Sampler { cpu: Option<(u64, u64)>, load: u32, cpu_at: Option<Instant>, ne
 /// 一块网卡上次的采样：(标识, 收到, 发出) 和算出的速度
 struct Flow { nic: String, last: (u64, u64, u64), at: Instant, rate: (f64, f64) }
 
+/// 网速留多宽：按最近实际的长短，不按最大的留，免得右边空一大截。变长立刻加宽，半分钟都用不到才收窄
+#[derive(Clone, Default)]
+struct Room { now: usize, next: usize, at: Option<Instant> }
+impl Room {
+    const KINDS: [&str; 5] = ["88K/s", "888K/s", "8.8M/s", "88.8M/s", "888M/s"];
+    fn fit(&mut self, b: f64, t: Instant) -> &'static str {
+        let k = match b { b if b >= 99.95e6 => 4, b if b >= 9.95e6 => 3, b if b >= 999.5e3 => 2, b if b >= 99.5e3 => 1, _ => 0 };
+        if k >= self.now { *self = Room { now: k, next: 0, at: Some(t) }; } else {
+            self.next = self.next.max(k);
+            if self.at.is_none_or(|a| t.duration_since(a) >= Duration::from_secs(30)) { *self = Room { now: self.next, next: 0, at: Some(t) }; }
+        }
+        Self::KINDS[self.now]
+    }
+}
 fn speed(b: f64) -> String {
     // 满 100M 不要小数，免得又变长
     match b { b if b >= 99.95e6 => format!("{:.0}M/s", b / 1e6), b if b >= 999.5e3 => format!("{:.1}M/s", b / 1e6), b if b >= 1e3 => format!("{:.0}K/s", b / 1e3), _ => "0K/s".into() }
@@ -821,10 +844,10 @@ impl Sampler {
         parsed
     }
     /// 把会跳动的数字换成最长的样子；没有这样的数字就是空的
-    fn widest(t: &str, total: impl FnOnce() -> String) -> String {
-        const V: [(&str, &str); 5] = [("{cpu}", "100"), ("{mem}", "100"), ("{battery}", "100"), ("{down}", "88.8M/s"), ("{up}", "88.8M/s")];
-        if !t.contains("{mem_used}") && !V.iter().any(|v| t.contains(v.0)) { return String::new(); }
-        let o = V.iter().fold(t.to_string(), |s, v| s.replace(v.0, v.1));
+    fn widest(t: &str, net: [&str; 2], total: impl FnOnce() -> String) -> String {
+        let long = [("{cpu}", "100"), ("{mem}", "100"), ("{battery}", "100"), ("{down}", net[0]), ("{up}", net[1])];
+        if !t.contains("{mem_used}") && !long.iter().any(|v| t.contains(v.0)) { return String::new(); }
+        let o = long.iter().fold(t.to_string(), |s, v| s.replace(v.0, v.1));
         if o.contains("{mem_used}") { o.replace("{mem_used}", &total()) } else { o }
     }
     fn expand(&mut self, t: &str, nic: &str) -> String {
@@ -1024,11 +1047,13 @@ fn ready(r: HANDLE) -> Vec<u8> {
 }
 
 /// UTF-8 优先，否则按系统控制台代码页（中文系统为 GBK）
-fn decode(b: &[u8]) -> String {
+pub fn decode(b: &[u8]) -> String {
     let b = b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(b);
     if let Ok(s) = std::str::from_utf8(b) { return s.into(); }
     from_cp(b, system_cp())
 }
+/// 压缩包里的文件名：资源管理器压的，中文名可能是 GBK
+pub fn zip_name(b: &[u8]) -> Option<String> { Some(decode(b)) }
 /// 系统控制台代码页，中文系统是 936
 fn system_cp() -> u32 {
     use windows::Win32::Globalization::*;
@@ -1102,9 +1127,13 @@ impl Host {
         for p in &mut self.list {
             if of(sets, &p.id) == of(&self.sets, &p.id) { continue; }
             let mut n = Plugin::parse(&p.id, p.dir.clone(), std::mem::take(&mut p.src), sets);
-            layout |= n.looks != p.looks || n.shape != p.shape || n.place != p.place || n.replaces != p.replaces
+            layout |= n.looks != p.looks || n.art != p.art || n.shape != p.shape || n.place != p.place || n.replaces != p.replaces
                 || n.name != p.name || n.icon != p.icon || n.isle_on != p.isle_on;
             if self.live.has(&p.id) {
+                if n.fields != p.fields {
+                    self.live.set_fields(&n.id, &n.fields);
+                    self.sets_out.retain(|(id, k, v)| id != &n.id || n.check_set(k, v).is_some());
+                }
                 n.keep(p);
                 let v = n.vals(sets);
                 self.live.event(&n.id, "set", &crate::live::object(v.iter().map(|(a, b)| (a.as_str(), b.as_str()))));
@@ -1149,6 +1178,10 @@ impl Host {
     /// 启用的插件要的外观，照启用的先后
     pub fn looks(&self, on: &[String]) -> Vec<crate::config::Look> {
         on.iter().filter_map(|id| self.list.iter().find(|p| p.id == *id && !p.too_new())).flat_map(|p| p.looks.iter().map(|(k, v)| (p.id.clone(), k.clone(), v.clone()))).collect()
+    }
+    /// 启用的图标插件，照启用的先后
+    pub fn arts(&self, on: &[String]) -> Vec<crate::iconset::Spec> {
+        on.iter().filter_map(|id| self.list.iter().find(|p| p.id == *id && !p.too_new() && !p.art.none())).map(|p| crate::iconset::Spec { id: p.id.clone(), dir: p.dir.clone(), decl: p.art.clone() }).collect()
     }
     /// 登记名称和形状；返回启用着的、要放进控制中心的
     pub fn enlist(&self, on: &[String]) -> Vec<String> {
@@ -1297,8 +1330,12 @@ impl Host {
                         color: p.color,
                         ..Default::default()
                     };
-                    let w = Sampler::widest(&p.text, || self.s.var("mem_total", "").unwrap_or_default());
-                    p.wide = if w.is_empty() { w } else { self.s.expand(&w, nic) };
+                    let r = if p.text.contains("{down}") || p.text.contains("{up}") { self.s.net(nic) } else { (0.0, 0.0) };
+                    let t = Instant::now();
+                    let net = [p.nets[0].fit(r.0, t), p.nets[1].fit(r.1, t)];
+                    let w = Sampler::widest(&p.text, net, || self.s.var("mem_total", "").unwrap_or_default());
+                    let w = if w.is_empty() { w } else { self.s.expand(&w, nic) };
+                    if w != p.wide { p.wide = w; changed[p.place as usize] = true; }
                     if !p.value.is_empty() { b.value = self.s.expand(&p.value, nic).parse::<f32>().ok().map(|v| v.clamp(0.0, 100.0) as u8); }
                     sub = self.s.expand(&p.sub_t, nic);
                 }
@@ -1411,7 +1448,7 @@ impl Host {
                 What::Out(o) => { p.err.clear(); if p.put(*o, isle) { self.pops.push(p.id.clone()); } }
                 What::Layer(l) => if p.may("layer") { self.puts.push((p.id.clone(), l)); },
                 What::Note(t, s, i) => if let Some(n) = p.note(t, s, i) { self.says.retain(|n| n.aumid != p.id); self.says.push(n); },
-                What::Open(t, a) => if crate::live::may_open(&p.perms, &t) && self.opens.len() < 4 { self.opens.push((t, a)); },
+                What::Open(t, a) => if p.may_open(&t) && self.opens.len() < 4 { self.opens.push((t, a)); },
                 What::Set(_, k, v) => p.queue_set(&mut self.sets_out, k, &v),
                 What::Log(l, t) => crate::plog::add(&p.id, if matches!(l.as_str(), "warn" | "error") { &l } else { "info" }, &t),
                 What::Err(e) => {
@@ -1430,11 +1467,36 @@ impl Host {
 }
 
 #[cfg(test)]
+pub(crate) fn test_plugin(id: &str, src: &str) -> Plugin {
+    Plugin { on: true, ..Plugin::parse(id, PathBuf::new(), src.into(), &[]) }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn net_room_follows_recent_speed() {
+        let (mut r, t) = (Room::default(), Instant::now());
+        let s = |n| t + Duration::from_secs(n);
+        assert_eq!((r.fit(2e3, s(0)), r.fit(120e3, s(1)), r.fit(12e6, s(2))), ("88K/s", "888K/s", "88.8M/s"));
+        // 降下来先不收，半分钟内最大的才是新的宽度
+        assert_eq!((r.fit(3e3, s(3)), r.fit(2e6, s(20)), r.fit(3e3, s(31))), ("88.8M/s", "88.8M/s", "88.8M/s"));
+        assert_eq!((r.fit(3e3, s(32)), r.fit(3e3, s(61)), r.fit(3e3, s(62))), ("8.8M/s", "8.8M/s", "88K/s"));
+        // 显示的不会比留的长
+        for b in [0.0, 9e3, 99.4e3, 99.6e3, 999.4e3, 999.6e3, 9.94e6, 9.96e6, 99.94e6, 99.96e6, 999e6] { let w = Room::default().fit(b, t); assert!(speed(b).len() <= w.len(), "{} {w}", speed(b)); }
+    }
+    #[test]
+    fn two_rows() {
+        let src = "text={@show}\nstack={@two}\nset=show | 显示 | choice 都要:↓{down}  ↑{up}; 仅下载:↓{down}\nset=two | 两行 | switch 1";
+        let p = |v: &str| Plugin::parse("a", PathBuf::new(), src.into(), &[("a".into(), "two".into(), v.into())]);
+        assert_eq!(p("1").rows("↓1K/s  ↑2K/s"), Some(("↓1K/s", "↑2K/s")));
+        // 只有一段、没有打开时还是一行
+        for t in ["", "↓1K/s", "a b", "  a"] { assert_eq!(p("1").rows(t), None, "{t}"); }
+        assert_eq!(p("0").rows("↓1K/s  ↑2K/s"), None);
+    }
+    #[test]
     fn numbers_keep_their_width() {
-        let w = |t: &str| Sampler::widest(t, || "31.9".into());
+        let w = |t: &str| Sampler::widest(t, ["88.8M/s"; 2], || "31.9".into());
         assert_eq!(w("↓{down}  ↑{up}"), "↓88.8M/s  ↑88.8M/s");
         assert_eq!(w("CPU {cpu}% {mem_used}/{mem_total}G"), "CPU 100% 31.9/{mem_total}G");
         // 歌名、时间、固定文字不预留
@@ -1816,7 +1878,7 @@ mod tests {
     fn writeback_is_scoped_to_the_edited_key() {
         let mut h = Host::default();
         let mut c = crate::config::Config::default();
-        let src = "js=main.js\nset=text | 文 | text abc\nset=n | 数 | slider 1 5 1 2\nset=sw | 开关 | switch 0\nmenu={@text}";
+        let src = "js=main.js\npermissions=run\nset=text | 文 | text abc\nset=n | 数 | slider 1 5 1 2\nset=sw | 开关 | switch 0\nmenu={@text}";
         for id in ["a", "b"] {
             h.list.push(Plugin { on: true, ..Plugin::parse(id, PathBuf::new(), src.into(), &[]) });
         }
@@ -1858,15 +1920,76 @@ mod tests {
     }
 
     #[test]
+    fn action_defaults_and_user_settings() {
+        let src = "js=main.js\nset=target | 目标 | text calc.exe\nmenu=打开 | open={@target}\nui=row 打开 | open={@target}";
+        let parse = |sets: &[_]| Plugin::parse("a", PathBuf::new(), src.into(), sets);
+        let saved = [("a".into(), "target".into(), "notepad.exe".into())];
+        for (p, target) in [(parse(&[]), "calc.exe"), (parse(&saved), "notepad.exe")] {
+            assert_eq!((p.base[0].open.as_str(), p.ui_t[0].open.as_str()), (target, target));
+            assert_eq!(p.check_set("target", "powershell.exe"), None);
+        }
+    }
+
+    #[test]
+    fn writeback_respects_other_locales() {
+        for key in ["permissions", "js", "run", "replaces", "api", "lyrics", "cover", "anim", "place", "text", "menu", "ui"] {
+            let src = format!("js=main.js\nset=v | 值 | text x\n{key}.en={{@v}}");
+            let parse = |s| Plugin::parse_in("zh", "a", PathBuf::new(), s, &[]);
+            assert_eq!(parse(src.clone()).check_set("v", "1"), None, "{key}");
+            let p = parse(format!("{src}\npermissions=run"));
+            assert_eq!(p.check_set("v", "1").is_some(), matches!(key, "menu" | "ui"), "{key}");
+        }
+    }
+
+    #[test]
+    fn online_lyrics_require_user_setting() {
+        let src = "js=main.js\nset=mode | 歌词 | choice 关:0; 在线:online\nlyrics={@mode}\ncover=1\ntext={lyric}";
+        let mut h = Host::default();
+        h.list.push(Plugin { on: true, ..Plugin::parse("a", PathBuf::new(), src.into(), &[]) });
+        assert_eq!(h.list[0].check_set("mode", "online"), None);
+        assert_eq!(h.media_needs(), (true, true, false));
+        h.set(&[("a".into(), "mode".into(), "online".into())]);
+        assert_eq!(h.media_needs(), (true, true, true));
+        assert_eq!(h.list[0].check_set("mode", "0"), None);
+    }
+
+    #[test]
+    fn script_opens_own_settings() {
+        let mut p = Plugin::parse("a", PathBuf::new(), "js=main.js".into(), &[]);
+        assert!(p.may_open(":settings:a") && !p.may_open(":settings:other"));
+        assert!(p.may_open("https://example.com") && !p.may_open("calc.exe"));
+        p.perms.push("run".into());
+        assert!(p.may_open(":settings:other"));
+    }
+
+    #[test]
+    fn icon_plugins() {
+        let src = "name=图标\napi=6\nset=z | 样式 | text a.zip\nicons={@z}\nicon_app=chrome.exe | c.png\nicon_sys=bell | b.png\n";
+        let p = |id: &str, s: &str, sets: &[(String, String, String)]| Plugin::parse(id, PathBuf::new(), s.into(), sets);
+        let mut h = Host { list: vec![p("i", src, &[]), p("new", "api=99\nicons=a.zip", &[]), p("x", "text=a", &[])], ..Default::default() };
+        let on: Vec<String> = ["x", "new", "i"].map(String::from).to_vec();
+        let v = h.arts(&on);
+        assert_eq!((v.len(), v[0].id.as_str(), v[0].decl.zip.as_str(), v[0].decl.apps.len(), v[0].decl.sys.len()), (1, "i", "a.zip", 1, 1));
+        assert!(h.arts(&[]).is_empty() && h.list[0].plain() && !h.list[2].plain());
+        // 设置里换了另一包，要重新准备
+        assert!(h.set(&[("i".into(), "z".into(), "b.zip".into())]) && h.arts(&on)[0].decl.zip == "b.zip");
+        // 有问题也不在顶栏上占地方
+        h.list[0].err = "坏的".into();
+        assert!(h.list[0].plain());
+    }
+    #[test]
     fn writeback_actions_and_bar_icon() {
         let src = "menu={@label}\nmenu={@label} | open=original.exe\nui=row Open | open={@target}\njs=main.js\nicon={@ic}\nset=label | Label | text A\nset=target | Target | text :settings\nset=ic | Icon | text E916";
         let sets = [("a".into(), "label".into(), "B | open=other.exe".into()), ("a".into(), "target".into(), "other.exe".into()), ("a".into(), "ic".into(), "E917".into())];
         let mut p = Plugin::parse("a", PathBuf::new(), src.into(), &[]);
         let mut q = Plugin::parse("a", PathBuf::new(), src.into(), &sets);
-        assert!(q.base[0].open.is_empty() && q.ui_t[0].open.is_empty());
+        assert_eq!((q.base[0].open.as_str(), q.ui_t[0].open.as_str()), ("other.exe", "other.exe"));
         assert_eq!(q.base[1].open, "original.exe");
+        assert_eq!(q.check_set("label", "B | open=other.exe"), None);
+        assert_eq!(q.check_set("target", "other.exe"), None);
         let allowed = Plugin::parse("a", PathBuf::new(), format!("{src}\npermissions=run"), &sets);
-        assert_eq!(allowed.ui_t[0].open, "other.exe");
+        assert_eq!(allowed.check_set("label", "B").as_deref(), Some("B"));
+        assert_eq!(allowed.check_set("target", "other.exe").as_deref(), Some("other.exe"));
         p.put_bar(line("script"), 0);
         q.keep(&mut p);
         assert_eq!((q.bar.text.as_str(), q.bar.icon), ("script", 0xE917));

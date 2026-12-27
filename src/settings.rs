@@ -76,8 +76,8 @@ impl Preset {
 
 /// 设置里的卡片、按钮：比面板的更实，加一圈细边，分组才看得清
 fn plate(g: &Gfx, r: R, rad: f32) {
-    g.fill(r, rad, if g.dark { rgba(0xFFFFFF, 0.075) } else { rgba(0xFFFFFF, 0.78) });
-    g.stroke(r.inset(0.4), rad - 0.4, if g.dark { rgba(0xFFFFFF, 0.07) } else { rgba(0, 0.06) }, 0.8);
+    g.fill(r, rad, if g.dark { rgba(0xFFFFFF, 0.07) } else { rgba(0xFFFFFF, 1.0) });
+    g.stroke(r.inset(0.4), rad - 0.4, if g.dark { rgba(0xFFFFFF, 0.06) } else { rgba(0, 0.05) }, 0.8);
 }
 fn mix(a: C, b: C, k: f32) -> C { let f = |a: f32, b: f32| a + (b - a) * k; C { r: f(a.r, b.r), g: f(a.g, b.g), b: f(a.b, b.b), a: f(a.a, b.a) } }
 
@@ -600,9 +600,9 @@ impl App {
         let cw = ww - SIDE;
         let (cx, w) = Self::column(ww);
         let rad = self.pop_rad(&p.kind);
-        // 内容区近乎不透明，边栏透出玻璃
+        // 内容区不透光：浅灰的底上放白卡片（深色时是近黑的底上放稍亮的卡片），颜色不受壁纸影响；边栏透出磨砂玻璃
         g.clip(Some(R::new(CX, M, cw, h)));
-        let ground = if g.pal > 0 { g.base(0.90) } else if g.dark { rgba(0x1E1E20, 0.88) } else { rgba(0xF1F1F4, 0.90) };
+        let ground = if g.pal > 0 { g.base(1.0) } else if g.dark { rgba(0x1C1C1E, 1.0) } else { rgba(0xF2F2F7, 1.0) };
         g.fill(R::new(CX - 40.0, M, cw + 40.0, h), rad, ground);
         g.clip(None);
         g.fill(R::new(CX - 0.7, M + 1.0, 0.7, h - 2.0), 0.0, g.line());
@@ -640,15 +640,16 @@ impl App {
         }
         let find = p.finding && !p.find.trim().is_empty();
 
-        // 选中的底色滑到新的一项，文字颜色跟着它变。窗口矮时每项收窄一点
+        // 窗口矮时每项收窄一点
         let ty = M + TOP + 36.0;
         let step = ((h - (ty - M) - 8.0) / TABS.len() as f32).min(34.0);
-        let at = if g.dry.get() { p.tab as f32 } else { self.glide.at_in("#tab", p.tab as f32, R::new(M, ty - 2.0, SIDE, TABS.len() as f32 * step + 4.0)) };
-        if !find { g.fill(R::new(M + 10.0, ty + at * step, SIDE - 20.0, step - 2.0), 9.0, g.accent); }
         for (i, (t, ic, c)) in TABS.into_iter().enumerate() {
             let t = tr(t);
             let r = R::new(M + 10.0, ty + i as f32 * step, SIDE - 20.0, step - 2.0);
-            let on = if find { 0.0 } else { (1.0 - (at - i as f32).abs()).max(0.0) };
+            // 选中的底色在原地亮起来，上一项同时暗下去
+            let want = if !find && p.tab == i { 1.0 } else { 0.0 };
+            let on = if g.dry.get() { want } else { self.glide.at_in(&format!("#tab{i}"), want, r.inset(-1.0)) };
+            if on > 0.0 { g.fill(r, 9.0, C { a: g.accent.a * on, ..g.accent }); }
             if (find || p.tab != i) && r.has(p.mouse.0, p.mouse.1) { g.fill(r, 9.0, g.hover()); }
             let k = (r.h - 5.0).min(21.0);
             let q = R::new(r.x + 8.0, r.y + (r.h - k) / 2.0, k, k);
@@ -711,14 +712,13 @@ impl App {
 
         let (top, bot) = (M + TOP + if secs.is_empty() { 0.0 } else { 34.0 }, M + h - 1.0);
         if g.dry.get() { self.tall.borrow_mut().clear(); }
-        // 换页时新内容淡入，同时往上靠一点
+        // 换页时新内容整页原地淡入
         let k = if g.dry.get() { 1.0 } else { self.glide.page(&if find { "搜索".into() } else { format!("{}/{sec}/{}", p.tab, p.page.as_deref().unwrap_or("")) }) };
-        let drop = (1.0 - k) * 10.0;
         let view = R::new(CX, top, cw, bot - top);
-        if !g.dry.get() && (k < 1.0 || self.glide.wheel.get().is_some()) { self.glide.mark(R::new(CX, top - 2.0, cw, bot - top + 3.0)); }
+        if !g.dry.get() && (self.glide.turning() || self.glide.wheel.get().is_some()) { self.glide.mark(R::new(CX, top - 2.0, cw, bot - top + 3.0)); }
         if k < 1.0 { g.sheer(view, k); }
         g.clip(Some(view));
-        let y0 = top - p.scroll + drop;
+        let y0 = top - p.scroll;
         let mut r = Rows { g, hits, m: p.mouse, y: y0, top, bot, o: self.cfg.o, tall: &self.tall, gi: 0, from: None, last: f32::MIN, glide: &self.glide, cx, w, y0, tab: p.tab, sec, hd: String::new(), log: None, carry: p.carry.as_ref(), plug: &p.plug, noted: f32::MIN, focus: p.focus.as_deref() };
         match page {
             Some(x) => self.page_plug(&mut r, x, p),
@@ -732,7 +732,7 @@ impl App {
             }
         }
         r.end();
-        let max = (r.y - drop + p.scroll - bot + 14.0).max(0.0);
+        let max = (r.y + p.scroll - bot + 14.0).max(0.0);
         g.clip(None);
         if k < 1.0 { g.unlayer(); }
         // 还有内容时在边缘淡出，不生硬地切断
@@ -963,7 +963,7 @@ impl App {
         }
         if r.sec == 1 {
             for it in crate::dock::flat(&self.dock.items).filter(|i| i.k == crate::dock::K::App) {
-                r.icon(&it.name, &it.key, !it.icon.is_empty(), |g, q| if let Some(b) = self.icons.get(&it.icon_key(), if it.icon.is_empty() { &it.target } else { &it.icon }, it.wins.first().copied().unwrap_or(0), 96) { g.image(&b, q, 1.0) });
+                r.icon(&it.name, &it.key, self.icon_own(it), |g, q| if let Some(b) = self.icons.get(&it.icon_key(), if it.icon.is_empty() { &it.target } else { &it.icon }, it.wins.first().copied().unwrap_or(0), 96) { g.image(&b, q, 1.0) });
             }
             r.note(t!("set.icons.note"));
             return;
@@ -1155,7 +1155,7 @@ impl App {
             let i = &ic[n];
             let y = r.y;
             r.switch(&format!("        {}", tray::label(i, &ic)), "", show.contains(&n), Act::TrayKeep(self.cfg.tray_key(i, &ic), !show.contains(&n)));
-            if let Some(Some(b)) = self.bar.tray.borrow().get(&i.rev) { r.g.image(b, R::new(r.x(), y + 10.0, 18.0, 18.0), 1.0); }
+            if let Some(b) = self.tray_pic(i) { r.g.image(&b, R::new(r.x(), y + 10.0, 18.0, 18.0), 1.0); }
         }
         r.slide(t!("set.tray.max"), "tray_max", px);
         if !self.cfg.trays.is_empty() || !self.cfg.tray_order.is_empty() { let fg = r.g.fg(); r.btns(vec![(t!("set.tray.reset"), fg, Act::TrayAuto)]); }
@@ -1432,6 +1432,11 @@ impl App {
         r.flip(t!("set.taskbar"), "hide_taskbar");
         r.flip(t!("set.tray.host"), "tray_host");
         r.switch(t!("set.admin"), t!("set.admin.sub"), self.cfg.admin, Act::Toggle("admin"));
+        if self.cfg.admin && crate::admin::stale() {
+            r.note(t!("set.admin.old"));
+            let (fg, me) = (r.g.fg(), std::env::current_exe().unwrap_or_default().to_string_lossy().to_string());
+            r.btns(vec![(t!("set.admin.update"), fg, Act::Launch(me, "--admin-update".into()))]);
+        }
         if !self.cfg.admin && crate::admin::installed() {
             let (fg, me) = (r.g.fg(), std::env::current_exe().unwrap_or_default().to_string_lossy().to_string());
             r.btns(vec![(t!("set.admin.drop"), fg, Act::Launch(me, "--admin-remove".into()))]);
@@ -1451,6 +1456,9 @@ impl App {
         r.switch(t!("set.genie"), t!("set.genie.sub"), self.cfg.genie, Act::Toggle("genie"));
         r.switch(t!("set.wobble"), t!("set.wobble.sub"), self.cfg.wobble, Act::Toggle("wobble"));
         r.slide(t!("set.speed"), "speed", |v| format!("{v:.1}x"));
+        r.pick(t!("set.render"), "render", &[t!("set.render.auto"), t!("set.render.gpu"), t!("set.render.cpu"), t!("set.render.old")]);
+        let now = match self.g.kind { crate::gfx::RENDER_GPU => t!("set.render.gpu"), crate::gfx::RENDER_CPU => t!("set.render.cpu"), _ => t!("set.render.old") };
+        r.note(&t!("set.render.now", now));
     }
 
     /// 打开应用面板的快捷键：应用面板页和快捷键页都有
@@ -1631,6 +1639,7 @@ impl App {
         g.text(t, b, 12.5, true, Al::C, rgba(0xFFFFFF, 1.0));
         r.hit(c, Act::PlugPage(crate::store::PAGE.into()));
         r.y += c.h + 12.0;
+        for (id, why) in &crate::store::SHOP.lock().unwrap().banned { r.note(&t!("set.store.banned", self.plug_name(id), why)); }
         // 分类和商店的是同一套
         let kinds: Vec<String> = self.plugins.list.iter().map(|p| crate::store::kind(&p.tag)).collect();
         let kinds = crate::store::SHOP.lock().unwrap().kinds(&kinds.iter().map(String::as_str).collect::<Vec<_>>());
@@ -1722,7 +1731,7 @@ impl App {
                 }
                 self.plug_row(r, p, if sub.is_empty() { t!("set.plugins.nodesc") } else { &sub }, if sort { 146.0 } else { 90.0 }, LINE);
                 r.shut();
-                if p.has_prefs() || p.alive() || !p.looks.is_empty() || p.place == plugin::Place::Bar {
+                if p.has_prefs() || p.alive() || p.dresses() || p.place == plugin::Place::Bar {
                     if r.over(q) { g.fill(q, 14.0, g.hover()); }
                     g.glyph(0xE713, q, 14.0, g.fg2());
                     r.hit(q, Act::PlugPage(p.id.clone()));
@@ -1819,7 +1828,7 @@ impl App {
             }
         }
         r.end();
-        if let Some(m) = (x.place == plugin::Place::Bar && x.looks.is_empty()).then(|| crate::config::own(&x.id)).flatten() {
+        if let Some(m) = (x.place == plugin::Place::Bar && !x.dresses()).then(|| crate::config::own(&x.id)).flatten() {
             let z = self.cfg.zone_of(m);
             r.seg(t!("set.plugins.where"), r.l(), &[t!("set.plugins.where.group"), t!("set.zone.left"), t!("set.zone.center"), t!("set.zone.right")], Some((z + 1) % 4), |i| Act::Place(m, (i + 3) % 4));
             r.end();
@@ -1829,6 +1838,7 @@ impl App {
         }
         if !x.replaces.is_empty() { r.note(&t!("set.plugins.replaces", x.replaces.iter().filter_map(|m| MODS.iter().find(|k| k.0 == m)).map(|k| tr(k.1)).collect::<Vec<_>>().join("、"))); }
         if !x.looks.is_empty() { r.note(t!("set.plugins.theme")); }
+        if !x.art.none() { r.note(t!("set.plugins.icons")); }
         if x.fields.iter().any(|f| f.ctl == Ctl::Text) { r.note(t!("set.field.note")); }
         if x.isle_on && x.joins() { r.switch(t!("set.isle.allow"), if self.plugins.isle().is_some() { t!("set.isle.allow.sub") } else { t!("set.isle.need") }, x.isle_ok, Act::IsleAllow(x.id.clone())); r.end(); }
         else if x.joins() && self.plugins.isle().is_none() { r.note(t!("set.isle.need")); }
@@ -1920,8 +1930,11 @@ impl App {
             4 => t!("set.source.m2"),
             5 => t!("set.source.own"),
             2 => t!("set.source.cdn"),
+            _ if crate::dist::on(crate::dist::Role::Store) => t!("set.source.auto.cn"),
             _ => t!("set.source.auto"),
         });
+        for (id, why) in &s.banned { r.note(&t!("set.store.banned", self.plug_name(id), why)); }
+        if s.look && !s.loading && s.err.is_empty() { r.note(t!("set.store.look")); }
         if !s.err.is_empty() { r.note(&s.err); }
         if s.late && !s.loading && s.err.is_empty() { r.note(t!("set.store.late")); }
         if s.list.is_empty() { r.note(if s.loading { t!("set.store.loading") } else if s.err.is_empty() { t!("set.store.empty") } else { "" }); }
@@ -1983,16 +1996,30 @@ impl App {
         // 作者和版本
         let by = |e: &store::Entry| { let n = if e.by.is_empty() { t!("set.store.noauthor") } else { &e.by }; if e.version.is_empty() { n.to_string() } else { format!("{n} · {}", e.version) } };
         // 没装过或要更新，但这个程序太旧
-        let stuck = |e: &store::Entry| e.too_new() && e.have != Have::Same;
+        let stuck = |e: &store::Entry| e.too_new() && !matches!(e.have, Have::Same | Have::Newer);
+        // 点过一次、等着确认的：把要紧的都写出来
+        let asked = |e: &store::Entry| !s.ask.is_empty() && s.ask == crate::catalog::key(e);
+        let quiz = |e: &store::Entry, q: R, rad: f32| {
+            g.fill(q, rad, rgba(0x14161F, 0.95));
+            let p = e.pick.as_ref();
+            let mut v = vec![(by(e), true), (p.map_or("", |p| p.repo()).to_string(), false)];
+            if crate::catalog::risky(e) { v.push((t!("set.store.ask.run").into(), true)); }
+            if let Some(p) = p.filter(|p| !p.more.is_empty()) { let t = plugin::perm_text(&plugin::perms(&p.more.join(","))); v.push((if t.is_empty() { t!("set.store.ask.more").into() } else { t!("set.store.ask.perm", t) }, true)); }
+            if e.have == Have::Edited { v.push((t!("set.store.ask.edited").into(), true)); }
+            let mut y = q.y + 7.0;
+            for (t, hot) in v { for l in crate::panel::wrap(g, &t, 11.0, q.w - 20.0, 2) { if y + 15.0 > q.y + q.h { return; } g.text(&l, R::new(q.x + 10.0, y, q.w - 14.0, 15.0), 11.0, false, Al::L, rgba(0xFFFFFF, if hot { 0.95 } else { 0.65 })); y += 15.0; } y += 2.0; }
+        };
         // 会运行脚本的什么都能做，不必再列权限
         let may = |e: &store::Entry| if e.run { t!("set.store.script").to_string() } else { plugin::perm_text(&e.perms) };
         // 按钮：(文字, 是否显眼, 动作)
         let deed = |e: &store::Entry| match e.have {
             _ if s.busy.as_deref() == Some(e.id.as_str()) => (t!("set.store.busy"), false, Act::None),
+            Have::No | Have::Differs | Have::Edited if s.look => (t!("set.store.get"), false, Act::None),
+            _ if asked(e) => (t!("set.store.ask.go"), true, Act::StoreGet(e.id.clone())),
             Have::No => (t!("set.store.get"), true, Act::StoreGet(e.id.clone())),
-            Have::Differs => (t!("store.update"), true, Act::StoreGet(e.id.clone())),
-            Have::Same if self.plugins.list.iter().any(|x| x.id == e.id && x.on) => (t!("set.store.prefs"), false, Act::PlugPage(e.id.clone())),
-            Have::Same => (t!("set.enable"), false, Act::Plug(e.id.clone())),
+            Have::Differs | Have::Edited => (t!("store.update"), true, Act::StoreGet(e.id.clone())),
+            Have::Same | Have::Newer if self.plugins.list.iter().any(|x| x.id == e.id && x.on) => (t!("set.store.prefs"), false, Act::PlugPage(e.id.clone())),
+            Have::Same | Have::Newer => (t!("set.enable"), false, Act::Plug(e.id.clone())),
         };
         if let Some(e) = top {
             // 左边预览图，右边名称、说明和按钮
@@ -2009,6 +2036,7 @@ impl App {
                 let shot = R::new(c.x, c.y, iw, c.h);
                 if shot_k < 1.0 { hold(shot, 14.0, m1); }
                 match &shot_b { Some(b) => g.image_fill(b, shot, 14.0, shot_k), None if !m1 => cover(e, shot, 14.0), _ => {} }
+                if asked(e) { quiz(e, shot, 14.0); }
                 g.stroke(c.inset(0.75), 13.5, C { a: 0.55, ..g.accent }, 1.5);
                 let (x, w) = (shot.x + shot.w + 16.0, c.w - iw - 32.0);
                 let tag = t!("set.store.top");
@@ -2047,7 +2075,8 @@ impl App {
             let hold = |q: R, rad: f32, busy: bool| if busy && !calm { g.shine(q, rad, wave) } else { g.fill(q, rad, g.track()) };
             if shot_k < 1.0 { hold(shot, 12.0, m1); }
             match &shot_b { Some(b) => g.image_in(b, shot, 12.0, shot_k), None if !m1 => cover(e, shot, 12.0), _ => {} }
-            let tag = may(e);
+            if asked(e) { quiz(e, shot, 12.0); }
+            let tag = if asked(e) { String::new() } else { may(e) };
             if !tag.is_empty() {
                 let w = (g.width(&tag, 10.5, false) + 16.0).min(c.w - 16.0);
                 let q = R::new(c.x + c.w - 8.0 - w, c.y + 8.0, w, 20.0);
@@ -2076,7 +2105,12 @@ impl App {
         r.note(t!("set.store.note1"));
         r.note(t!("set.store.note2"));
     }
-    fn store_list(&self, force: bool) { crate::store::refresh(self.ctl.0 as isize, force); }
+    pub fn store_list(&self, force: bool, gap: u64) { crate::store::refresh(self.ctl.0 as isize, force, gap, self.store_src(), self.cfg.val(crate::store::PAGE, "url").unwrap_or("")); }
+    /// 设置窗口重新露面时，要是正停在商店页，也自动取一次新的
+    pub fn store_seen(&mut self, gap: u64) {
+        if self.prefs_mut().is_some_and(|p| !p.min && p.page.as_deref() == Some(crate::store::PAGE)) { self.store_list(false, gap); }
+    }
+    fn plug_name<'a>(&'a self, id: &'a str) -> &'a str { self.plugins.list.iter().find(|p| p.id == id).map_or(id, |p| &p.name) }
     pub fn store_src(&self) -> usize { self.cfg.val(crate::store::PAGE, "source").and_then(|v| v.parse().ok()).filter(|n| *n < crate::store::SOURCES.len()).unwrap_or(0) }
     /// 插件文件有增减：重新扫描并刷新各处
     pub fn plug_reload(&mut self, force: bool) {
@@ -2084,6 +2118,7 @@ impl App {
         self.plugins.load(&c, force);
         // 主题、控制中心里的插件可能增减了
         if self.cfg.dressed() || self.plugins.list.iter().any(|p| p.on && (p.shape.is_some() || !p.looks.is_empty())) { self.apply(&c); }
+        if self.arts_sync() { self.arts_draw(); }
         self.sync_dock();
         self.plug_sync();
         self.draw_bars();
@@ -2109,9 +2144,13 @@ impl App {
         self.pop_fx();
         if self.prefs.is_none() {
             let Ok(s) = self.prefs_surf() else { return };
+            // 上次关掉时停在哪一页不算数：新开的窗口直接就位，否则整页一边淡入一边跟着窗口滑进来，每帧都要重画
+            self.glide = Default::default();
             self.prefs = Some(Popup::new(Kind::Settings, s, At::Center));
         }
+        let hid = self.prefs.as_ref().is_some_and(|p| p.min || !p.surf.shown.get());
         if let Some(p) = &mut self.prefs { p.min = false; let new = !p.surf.shown.get(); p.fade.enter(new); }
+        if hid { self.store_seen(5); }
         self.draw_prefs();
         if let Some(p) = &self.prefs {
             p.surf.raise();
@@ -2133,7 +2172,7 @@ impl App {
             Act::ModGrip(_) if moved => self.mod_apply(),
             Act::PlugSlide(k) => self.plug_slid(&k),
             Act::Slide(_) | Act::PlugGrip(_) => { let c = self.cfg.clone(); self.apply(&c); }
-            Act::WinSize(_) => { self.cfg_unsaved = !self.cfg.save(); }
+            Act::WinSize(_) => { self.save_cfg(); }
             _ => {}
         }
     }
@@ -2143,12 +2182,22 @@ impl App {
         self.plugins.load(&self.cfg, false);
     }
     /// 打开设置并直达某个插件的详细设置页（如 `:settings:capybara`）
-    pub fn open_plugin_settings(&mut self, id: &str) {
-        if self.away() { return self.home(|a| a.open_plugin_settings(id)); }
-        if id.is_empty() { return self.open_prefs(); }
-        // 所有插件均禁用启动时清单尚未加载，刷新后再查。
-        self.load_prefs_plugins();
-        let Some(nic) = self.plugins.list.iter().find(|x| x.id == id).map(|x| x.nic.is_some()) else { return self.open_prefs() };
+    pub fn open_plugin_settings(&mut self, id: &str) { self.open_plugin_settings_in(id, false); }
+    pub fn open_plugin_settings_from_script(&mut self, id: &str) { self.open_plugin_settings_in(id, true); }
+    fn open_plugin_settings_in(&mut self, id: &str, from_script: bool) {
+        if self.away() { return self.home(|a| a.open_plugin_settings_in(id, from_script)); }
+        if from_script && self.prefs.as_ref().is_some_and(Popup::prefs_busy) { return; }
+        if id.is_empty() { if !from_script { self.open_prefs(); } return; }
+        // 全部禁用时可能还没读清单。先确认插件存在，免得无效跳转也提交草稿。
+        let loaded = self.plugins.list.iter().any(|x| x.id == id);
+        if !loaded && !id.contains(['/', '\\', ':']) && id != "." && id != ".." && plugin::user_dir().join(id).join("plugin.ini").is_file() {
+            if from_script { self.plugins.load(&self.cfg, false); } else { self.load_prefs_plugins(); }
+        }
+        let Some(nic) = self.plugins.list.iter().find(|x| x.id == id).map(|x| x.nic.is_some()) else {
+            if !from_script { self.open_prefs(); }
+            return;
+        };
+        if loaded && !from_script { self.finish_prefs(); }
         self.glide.wheel.set(None);
         self.open_prefs();
         if nic { sys::nics_async(self.ctl); }
@@ -2293,7 +2342,7 @@ impl App {
             Act::FindClear => { if let Some(p) = self.prefs_mut() { p.unfind(); p.scroll = 0.0; } return self.draw_pop(); }
             Act::Jump(i) => return self.jump(i),
             Act::PlugPage(id) => {
-                if id == crate::store::PAGE { crate::store::scan(); self.store_list(false); } else { crate::store::warm(); }
+                if id == crate::store::PAGE { crate::store::scan(); self.store_list(false, 5); } else { crate::store::warm(); }
                 self.load_prefs_plugins();
                 if self.plugins.list.iter().any(|p| p.id == id && p.nic.is_some()) { sys::nics_async(self.ctl); }
                 if let Some(p) = self.prefs_mut() { (p.tab, p.sec, p.scroll, p.page) = (PLUG, 0, 0.0, Some(id).filter(|s| !s.is_empty())); p.query.clear(); p.unfind(); }
@@ -2318,7 +2367,7 @@ impl App {
             Act::StoreTab(i) => { if let Some(p) = self.prefs_mut() { (p.shop, p.scroll) = (i, 0.0); } return self.draw_pop(); }
             Act::PlugKind(k) => { if let Some(p) = self.prefs_mut() { (p.plug, p.scroll) = (k, 0.0); } return self.draw_pop(); }
             Act::StoreClear => { if let Some(p) = self.prefs_mut() { p.query.clear(); p.scroll = 0.0; } return self.draw_pop(); }
-            Act::StoreList => { self.store_list(true); return self.draw_pop(); }
+            Act::StoreList => { self.store_list(true, 0); return self.draw_pop(); }
             Act::StoreGet(id) => {
                 let own = self.cfg.val(crate::store::PAGE, "url").unwrap_or("").to_string();
                 crate::store::install(self.ctl.0 as isize, &id, self.store_src(), &own);
@@ -2408,6 +2457,8 @@ impl App {
                 self.cfg.put(plugin::ISLE, plugin::ISLE_ORDER, v.join(","));
             }
             Act::Plug(id) => {
+                // 被撤销的可以停用，不能再启用
+                if !self.plugins.list.iter().any(|p| p.id == id && p.on) && crate::store::SHOP.lock().unwrap().banned.iter().any(|b| b.0 == id) { return self.draw_pop(); }
                 let mut all: Vec<String> = self.plugins.list.iter().map(|p| p.id.clone()).collect();
                 // 与列表里没记过的排法一致
                 all.sort();

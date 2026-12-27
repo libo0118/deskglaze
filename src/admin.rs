@@ -25,15 +25,16 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// 原有消息的含义变了就改这个类名，避免和已安装的旧助手混用
 const CLASS: PCWSTR = w!("DeskGlazeAdmin1");
-/// 只是多了操作时改这个（窗口标题）：旧助手照常用，不认识的操作它会忽略，界面上提示更新
-const VER: PCWSTR = w!("2");
+/// 只是多了操作、或助手一侧的行为有变化时改这个（窗口标题）：旧助手照常用，不认识的操作它会忽略。
+/// 助手不会自己更新，改了这里，老用户升级后才会收到提醒
+const VER: PCWSTR = w!("3");
 const WM_DO: u32 = WM_APP + 1;
 const EXE: &str = "deskglaze-admin.exe";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Op { Quit = 0, Min = 1, Max = 2, Restore = 3, Close = 4, /** 单按 Win 键由助手接管 */ Keys = 5, NoKeys = 6 }
+pub enum Op { Quit = 0, Min = 1, Max = 2, Restore = 3, Close = 4, /** 单按 Win 键由助手接管 */ Keys = 5, NoKeys = 6, /** 关掉 / 恢复系统给这个窗口的过渡动画 */ Calm = 7, Uncalm = 8 }
 impl Op {
-    fn from(n: usize) -> Option<Op> { [Op::Quit, Op::Min, Op::Max, Op::Restore, Op::Close, Op::Keys, Op::NoKeys].into_iter().find(|o| *o as usize == n) }
+    fn from(n: usize) -> Option<Op> { [Op::Quit, Op::Min, Op::Max, Op::Restore, Op::Close, Op::Keys, Op::NoKeys, Op::Calm, Op::Uncalm].into_iter().find(|o| *o as usize == n) }
 }
 
 static ON: AtomicBool = AtomicBool::new(false);
@@ -55,11 +56,19 @@ pub fn send(op: Op, h: isize) {
     }
 }
 
+/// 请助手关掉 / 恢复一个窗口的系统过渡动画，好播我们自己的。返回助手在不在、会不会
+pub fn calm(h: isize, on: bool) -> bool {
+    if !ON.load(SeqCst) || unsafe { FindWindowW(CLASS, VER) }.is_err() { return false; }
+    send(if on { Op::Calm } else { Op::Uncalm }, h);
+    true
+}
+
 /// 单按 Win 键打开应用面板：以管理员身份运行的窗口（很多游戏都是）在前台时，得由助手来接管
 pub fn keys(on: bool) { if KEYS.swap(on, SeqCst) || on { keys_again(); } }
 /// 助手刚启动，把要不要接管告诉它
 pub fn keys_again() { send(if KEYS.load(SeqCst) { Op::Keys } else { Op::NoKeys }, 0); }
-/// 正在运行的助手是旧版本，不会接管 Win 键
+pub fn ver() -> String { unsafe { VER.to_string() }.unwrap_or_default() }
+/// 正在运行的助手是旧版本，有些操作它不会
 pub fn stale() -> bool { find().is_some() && unsafe { FindWindowW(CLASS, VER) }.is_err() }
 
 /// 用「以管理员身份运行」单独提权了，资源管理器等仍是普通权限。UAC 关掉时大家权限一样，不算
@@ -227,11 +236,24 @@ fn uninstall() -> Option<()> {
     Some(())
 }
 
+/// 关掉了系统过渡的窗口，助手退出前全部恢复
+static CALMED: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+unsafe fn transitions(h: HWND, off: bool) {
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
+    let v = windows::core::BOOL::from(off);
+    let ok = DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &v as *const _ as _, 4).is_ok();
+    let mut c = CALMED.lock().unwrap();
+    c.retain(|x| *x != h.0 as isize && IsWindow(Some(hw(*x))).as_bool());
+    if off && ok { c.push(h.0 as isize); }
+}
+fn uncalm_all() { let v = CALMED.lock().unwrap().clone(); for h in v { unsafe { transitions(hw(h), false); } } }
+
 unsafe fn act(op: Op, h: HWND) {
     // 只操作可见的顶层窗口
     if !IsWindowVisible(h).as_bool() || GetAncestor(h, GA_ROOT) != h { return; }
     let c = match op {
         Op::Quit | Op::Keys | Op::NoKeys => return,
+        Op::Calm | Op::Uncalm => return transitions(h, op == Op::Calm),
         Op::Min => SC_MINIMIZE,
         Op::Max => SC_MAXIMIZE,
         Op::Restore => SC_RESTORE,
@@ -258,6 +280,7 @@ unsafe fn serve() -> windows::core::Result<()> {
     let p = OpenProcess(PROCESS_SYNCHRONIZE, false, crate::taskbar::pid_of(main))?.0 as isize;
     std::thread::spawn(move || {
         WaitForSingleObject(HANDLE(p as _), INFINITE);
+        uncalm_all();
         std::process::exit(0);
     });
     let hi: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -267,6 +290,7 @@ unsafe fn serve() -> windows::core::Result<()> {
     let _ = PostMessageW(Some(main), crate::WM_NOTE, WPARAM(crate::NOTE_HELPER), LPARAM(0));
     let mut m = MSG::default();
     while GetMessageW(&mut m, None, 0, 0).as_bool() { DispatchMessageW(&m); }
+    uncalm_all();
     Ok(())
 }
 
@@ -275,8 +299,9 @@ mod tests {
     use super::*;
     #[test]
     fn ops() {
-        for o in [Op::Quit, Op::Min, Op::Max, Op::Restore, Op::Close, Op::Keys, Op::NoKeys] { assert_eq!(Op::from(o as usize), Some(o)); }
-        assert_eq!(Op::from(7), None);
+        for o in [Op::Quit, Op::Min, Op::Max, Op::Restore, Op::Close, Op::Keys, Op::NoKeys, Op::Calm, Op::Uncalm] { assert_eq!(Op::from(o as usize), Some(o)); }
+        // 加了操作就要改 VER，再改这里：不改的话老用户的助手一直是旧的，也没有提醒
+        assert_eq!((Op::from(9), ver().as_str()), (None, "3"));
         assert_eq!(Op::from(usize::MAX), None);
     }
     #[test]

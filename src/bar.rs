@@ -34,7 +34,7 @@ pub enum TrayDrop {
 pub struct TrayDrag {
     pub hwnd: isize,
     pub uid: u32,
-    pub rev: u64,
+    pic: Option<ID2D1Bitmap>,
     pub from: TrayFrom,
     pub cap: HWND,
     pub start: (i32, i32),
@@ -48,9 +48,9 @@ pub struct TrayDrag {
 
 /// 系统状态，所有屏的顶栏共用
 pub struct Status { pub net: sys::Net, pub battery: Option<(u8, bool)>, pub desks: (usize, usize), pub vol: Option<(f32, bool)>, pub ime: String,
-    /// 当前输入法、它登记的图标、此刻该画的图标（空：只显示文字）
-    pub tip: Option<sys::Tip>, /** 上次问的时候：前台窗口、最后一次键鼠操作、时间 */ pub tip_at: Option<(isize, u32, std::time::Instant)>, pub tip_file: String, pub ime_pic: String }
-impl Default for Status { fn default() -> Status { Status { net: sys::Net::Off, battery: None, desks: (1, 0), vol: None, ime: String::new(), tip: None, tip_at: None, tip_file: String::new(), ime_pic: String::new() } } }
+    /// 当前输入法、它的图标和名字、此刻该画的图标和名字（没有图标才写名字，都空：只显示中英文）
+    pub tip: Option<sys::Tip>, /** 上次问的时候：前台窗口、最后一次键鼠操作、时间 */ pub tip_at: Option<(isize, u32, std::time::Instant)>, pub tip_file: (String, String), pub ime_pic: String, pub ime_name: String }
+impl Default for Status { fn default() -> Status { Status { net: sys::Net::Off, battery: None, desks: (1, 0), vol: None, ime: String::new(), tip: None, tip_at: None, tip_file: Default::default(), ime_pic: String::new(), ime_name: String::new() } } }
 
 /// 顶栏自动隐藏的目标值：1.0 收起，0.0 展开
 pub fn bar_hide_to(bar_on: bool, autohide: bool, hide_when: u8, blocked: bool, mouse: bool, busy: bool) -> f32 {
@@ -124,7 +124,7 @@ impl Bar {
     }
     pub fn rect(&self, h: &Hit) -> R { self.hits.iter().find(|x| x.1 == *h).map(|x| x.0).unwrap_or_default() }
     pub fn cursor_over(&self) -> bool {
-        if !self.surf.shown.get() { return false; }
+        if !crate::dock::live_cursor() || !self.surf.shown.get() { return false; }
         let p = crate::dock::cursor_pt();
         let s = &self.surf;
         let (l, r) = if self.span.1 > self.span.0 { self.span } else { (s.x, s.x + s.w) };
@@ -232,13 +232,31 @@ fn arrange(w: [&[f32]; 3], x0: f32, x1: f32, isle: bool) -> [(f32, usize, usize)
     [(x0, 0, le), (c0, 0, ce), (r0, rs, w[2].len())]
 }
 
+/// 叠成两行时的字号：两行都要放进顶栏
+fn small(f: f32, bh: f32) -> f32 { (f - 3.0).min(bh / 2.0 - 3.5).max(8.0) }
+/// 上方右角留给最大化窗口的标题栏按钮。所有坐标都用虚拟桌面的物理像素。
+fn bar_sensor_at(a: RECT, screen: RECT, low: bool, scale: f32) -> (i32, i32, i32, i32) {
+    let end = if low { a.right } else { a.right.min(screen.right - (150.0 * scale).round() as i32) };
+    let h = (4.0 * scale).round().clamp(3.0, 12.0) as i32;
+    (a.left, if low { screen.bottom - h } else { screen.top }, (end - a.left).max(1), h)
+}
+
 impl App {
     /// 按这块屏的实际像素取，小图标才清晰
     fn ime_icon(&self) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> {
+        let (k, n) = self.ime_key()?;
+        self.icons.get(&k, &self.st.ime_pic, 0, n)
+    }
+    fn ime_key(&self) -> Option<(String, i32)> {
         let f = &self.st.ime_pic;
-        if f.is_empty() { return None; }
         let n = ((self.cfg.bar_icon + 1.0) * self.scale).round() as i32;
-        self.icons.get(&format!("{}{n}:{f}", crate::app::TIP), f, 0, n)
+        (!f.is_empty()).then(|| (format!("{}{n}:{f}", crate::app::TIP), n))
+    }
+    /// 画不出图标时的文字：前面加上输入法的名字，否则几个中文输入法都只有一个「中」。图标还在读的时候先不加，免得闪一下
+    fn ime_text(&self) -> String {
+        let st = &self.st;
+        if st.ime_name.is_empty() || self.ime_key().is_some_and(|(k, _)| !self.icons.missing(&k)) { return st.ime.clone(); }
+        format!("{} {}", st.ime_name, st.ime)
     }
     fn pieces(&self, m: &str, tray: &[tray::Icon]) -> Vec<Piece> {
         let (g, st, c) = (&self.g, &self.st, &self.cfg);
@@ -286,7 +304,7 @@ impl App {
             "ime" if !st.ime.is_empty() && c.mac_icons => vec![Piece { w: g.width(&st.ime, (f - 3.0).clamp(9.0, 10.5), true).max(10.0) + 14.0, hit: Hit::Ime, d: D::Text(st.ime.clone(), true, Al::C) }],
             // 几个中文输入法都显示「中」，靠图标区分
             "ime" if !st.ime.is_empty() && self.ime_icon().is_some() => vec![Piece { w: c.bar_icon + 1.0 + 5.0 + g.width(&st.ime, f, c.bar_bold).max(14.0) + 16.0, hit: Hit::Ime, d: D::Ime }],
-            "ime" if !st.ime.is_empty() => vec![Piece { w: g.width(&st.ime, f, c.bar_bold).max(14.0) + 16.0, hit: Hit::Ime, d: D::Text(st.ime.clone(), c.bar_bold, Al::C) }],
+            "ime" if !st.ime.is_empty() => { let s = self.ime_text(); vec![Piece { w: g.width(&s, f, c.bar_bold).max(14.0) + 16.0, hit: Hit::Ime, d: D::Text(s, c.bar_bold, Al::C) }] }
             "status" => {
                 let n = c.st_net as u8 as f32 + self.show_volume() as u8 as f32 + c.st_control as u8 as f32;
                 let bat = st.battery.filter(|_| c.st_battery).map(|p| {
@@ -355,8 +373,11 @@ impl App {
         if p.place != crate::plugin::Place::Bar || !p.visible() { return None; }
         let f = c.bar_font;
         let ic = if p.bar.icon != 0 || !p.bar.mac_icon.is_empty() { c.bar_icon + 5.0 } else { 0.0 };
-        // 宽度取整到 8，数字跳动时相邻内容不跟着抖
-        let tw = if p.bar.text.is_empty() { 0.0 } else { (g.width(&p.bar.text, f, false).max(if p.wide.is_empty() { 0.0 } else { g.width(&p.wide, f, false) }) / 8.0).ceil() * 8.0 };
+        // 叠成两行的按较长的一行算
+        let wide = |t: &str| p.rows(t).map_or_else(|| g.width(t, f, false), |(a, b)| { let s = small(f, c.bar_h); g.width(a, s, false).max(g.width(b, s, false)) });
+        // 留好了宽度的正好用那么宽；没有留的取整到 8，内容变化时相邻的不跟着抖
+        let (now, room) = (wide(&p.bar.text), if p.wide.is_empty() { 0.0 } else { wide(&p.wide) });
+        let tw = if p.bar.text.is_empty() { 0.0 } else if now <= room { room.ceil() } else { (now / 8.0).ceil() * 8.0 };
         Some(Piece { w: tw.min(320.0) + ic + 14.0 + if p.anim && !self.away() { 24.0 } else { 0.0 }, hit: Hit::Plug(i), d: D::Plug(i) })
     }
     /// 不跟着「插件」模块走的：单独放在顶栏某处，或者代替了某个内置模块
@@ -390,20 +411,13 @@ impl App {
         }
     }
 
-    /// 仅在顶栏完全收起且启用自动隐藏时显示 3px 边缘感应条
+    /// 仅在顶栏完全收起且启用自动隐藏时显示边缘感应条（按缩放适配厚度）
     pub fn sync_bar_sensor(&mut self) {
         if !self.full && self.cfg.bar_on() && self.cfg.bar_autohide && self.bar.hidden() {
             let a = self.bar_area();
             self.bar.span = (a.left, a.right);
-            // 顶栏在上方时，右上角留给最大化窗口的最小化、关闭按钮：移过去点它们时顶栏不能冒出来挡住
-            let end = if self.cfg.low() { a.right } else { a.right.min(self.screen.right - (150.0 * self.scale) as i32) };
-            let sw = (end - a.left).max(1);
-            let sy = if self.cfg.low() { self.screen.bottom - 3 } else { self.screen.top };
-            if !self.bar.sensor.shown.get() || (self.bar.sensor.x, self.bar.sensor.y, self.bar.sensor.w, self.bar.sensor.h) != (a.left, sy, sw, 3) {
-                self.bar.sensor.place(a.left, sy, sw, 3);
-                self.bar.sensor.draw(&self.g, |g| g.fill(R::new(0.0, 0.0, 9999.0, 9999.0), 0.0, rgba(0, 0.02)));
-                if !self.away() { self.isle_top(); }
-            }
+            let q = bar_sensor_at(a, self.screen, self.cfg.low(), self.scale);
+            if self.bar.sensor.show_sensor(&self.g, q) { self.sensor_shown(&self.bar.sensor); }
         } else if self.bar.sensor.shown.get() {
             self.bar.sensor.show(false);
         }
@@ -437,6 +451,7 @@ impl App {
             if !self.away() { tray::set_slot_host(Some(tray::SlotHost { visible: false, ..Default::default() })); }
             return;
         }
+        let appearing = !self.bar.surf.shown.get();
         if self.bar.sensor.shown.get() { self.bar.sensor.show(false); }
         let c = self.cfg.o;
         let s = self.scale;
@@ -683,10 +698,8 @@ impl App {
                             let n = if c.tray_mono { c.bar_icon + 2.0 } else { c.bar_icon + 1.0 };
                             let op = if drag.is_some_and(|d| (d.hwnd, d.uid) == (ic.hwnd, ic.uid)) { 0.35 } else { 1.0 };
                             let ir = R::new(x + (p.w - n) / 2.0, mid - n / 2.0, n, n);
-                            if c.tray_mono {
-                                if let Some(Some(bm)) = b.tray_mono.borrow().get(&(ic.rev, fg_key)) { g.image(bm, ir, op); }
-                                else if let Some(Some(bm)) = b.tray.borrow().get(&ic.rev) { g.image(bm, ir, op); }
-                            } else if let Some(Some(bm)) = b.tray.borrow().get(&ic.rev) { g.image(bm, ir, op); }
+                            let mono = if c.tray_mono { b.tray_mono.borrow().get(&(ic.rev, fg_key)).and_then(|o| o.clone()) } else { None };
+                            if let Some(bm) = mono.or_else(|| self.tray_pic(ic)) { g.image(&bm, ir, op); }
                             let (l, t) = (self.screen.left, b.surf.y);
                             ic.rect = RECT { left: l + (x * s) as i32, top: t + (c.bar_gap * s) as i32, right: l + ((x + p.w) * s) as i32, bottom: t + ((c.bar_gap + bh) * s) as i32 };
                         }
@@ -703,7 +716,13 @@ impl App {
                                 g.glyph(l.icon, R::new(x, y, c.bar_icon, bh), c.bar_icon - 1.0, col);
                                 x += c.bar_icon + 5.0;
                             }
-                            g.text(&l.text, R::new(x, y, r.x + p.w - 6.0 - x - if plugins[*i].anim && !away { 24.0 } else { 0.0 }, bh), f, false, Al::L, col);
+                            let tw = r.x + p.w - 6.0 - x - if plugins[*i].anim && !away { 24.0 } else { 0.0 };
+                            if let Some((a, b)) = plugins[*i].rows(&l.text) {
+                                let s = small(f, bh);
+                                let h = s + 2.5;
+                                g.text(a, R::new(x, mid - h, tw, h), s, false, Al::L, col);
+                                g.text(b, R::new(x, mid, tw, h), s, false, Al::L, col);
+                            } else { g.text(&l.text, R::new(x, y, tw, bh), f, false, Al::L, col); }
                             if plugins[*i].anim && !away && eq.is_none() { eq = Some(R::new(r.x + p.w - 26.0, c.bar_gap, 20.0, bh)); }
                         }
                         D::Bell(n) => {
@@ -794,6 +813,8 @@ impl App {
             tray::set_slot_host(Some(host));
             if host.visible { tray::raise_bar(self.bar.surf.hwnd); }
         }
+        // 完全收起时 surf 不可见。首次绘制的 show(true) 会提顶，随后再恢复插件和各屏弹层。
+        if appearing && self.bar.surf.shown.get() { self.raise_view_chrome(&self.bar.surf); }
         self.bar.hits = hits;
         if self.bar.carry.as_ref().is_some_and(|c| c.drawn()) { self.bar.carry = None; }
         if !away && was != (self.bar.plate, self.bar.ink) && self.island.is_some() { self.island_draw(); }
@@ -1099,7 +1120,7 @@ impl App {
         let ic = tray::snap(|_| true);
         let Some(icon) = ic.iter().find(|i| (i.hwnd, i.uid) == (hwnd, uid)) else { return };
         self.tray_drag = Some(TrayDrag {
-            hwnd, uid, rev: icon.rev, from, cap, start: (sx, sy),
+            hwnd, uid, pic: self.tray_pic(icon), from, cap, start: (sx, sy),
             on: false, drop: TrayDrop::None, ghost: None, badge: 255, opened: false, over_more: false,
         });
         unsafe { SetCapture(cap); }
@@ -1151,7 +1172,7 @@ impl App {
             return;
         }
         d.badge = badge;
-        let rev = d.rev;
+        let pic = d.pic.clone();
         let ic_size = (self.cfg.bar_icon + 3.0).clamp(16.0, 22.0);
         ghost.place(gx, gy, gw, gh);
         ghost.draw(&self.g, |g| {
@@ -1160,7 +1181,7 @@ impl App {
             let bd = if badge > 0 { g.accent } else if g.dark { rgba(0xFFFFFF, 0.24) } else { rgba(0, 0.14) };
             g.fill(tile, 9.0, bg);
             g.stroke(tile.inset(0.6), 9.0, bd, if badge > 0 { 1.5 } else { 0.9 });
-            if let Some(Some(bm)) = self.bar.tray.borrow().get(&rev) {
+            if let Some(bm) = &pic {
                 g.image(bm, R::new(52.0 - ic_size / 2.0, 20.0 - ic_size / 2.0, ic_size, ic_size), 1.0);
             }
             let tag = match badge { 2 => Some(t!("bar.tray.stow")), 3 => Some(t!("bar.tray.keep")), _ => None };
@@ -1429,6 +1450,14 @@ pub fn battery(g: &Gfx, x: f32, cy: f32, p: u8, ac: bool) {
 mod tests {
     use super::{arrange, balance, slot, Hit, Piece, D, tray_drop_bar, tray_drop_pop, TrayDrop, TrayFrom};
     use crate::gfx::R;
+    #[test]
+    fn sensor_reserves_only_the_top_right_corner() {
+        let screen = super::RECT { left: -1920, top: -240, right: 0, bottom: 840 };
+        assert_eq!(super::bar_sensor_at(screen, screen, false, 1.25), (-1920, -240, 1732, 5));
+        assert_eq!(super::bar_sensor_at(screen, screen, true, 1.25), (-1920, 835, 1920, 5));
+        let a = super::RECT { left: -1500, right: -400, ..screen };
+        assert_eq!(super::bar_sensor_at(a, screen, false, 2.0), (-1500, -240, 1100, 8));
+    }
     #[test]
     fn drag_slots() {
         // 按给定宽度从 100 起排开，把 id 的左边依次拖到 xs，记下 (到哪里时, 换成的先后)

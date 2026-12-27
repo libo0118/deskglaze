@@ -23,6 +23,13 @@ pub fn trace(e: &Ev) {
 }
 static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
 
+thread_local! {
+    /// 耗时探针（毫秒）：0 排版 1 绘制 2 取像素 3 提交 4 画了几次 5 只挪位置的提交 6 其中底板 7 绑定画布 8 收尾
+    pub static LAP: std::cell::Cell<[f32; 9]> = const { std::cell::Cell::new([0.0; 9]) };
+}
+pub fn lap(i: usize, t: Instant) -> Instant { let mut v = LAP.get(); v[i] += t.elapsed().as_secs_f32() * 1000.0; LAP.set(v); Instant::now() }
+pub fn count(i: usize) { let mut v = LAP.get(); v[i] += 1.0; LAP.set(v); }
+
 fn pump(ms: u64) -> (Duration, Duration) {
     let end = Instant::now() + Duration::from_millis(ms);
     let (mut worst, mut sum) = (Duration::ZERO, Duration::ZERO);
@@ -176,6 +183,22 @@ pub fn run() {
                 with(|a| { a.draw_bar(); say(format!("托盘 直接显示/收起 {:?}", a.cfg.tray_split(&tray::snap(|_| true)))); });
             }
             // 托盘：替这些窗口（十六进制句柄，逗号分隔）登记同名图标，看各自坐几号；分几次运行可检查重启后号码是否不变
+            // 托盘用图标包：traypack:QQ.exe,Weixin.exe 登记这些程序，图都是纯色的
+            "traypack" => {
+                *tray::ICONS.lock().unwrap() = v.split(',').enumerate().map(|(k, f)| {
+                    let mut i = tray::Icon { hwnd: 2000 + k as isize, uid: 1, tip: f.into(), promoted: true, exe: format!("C:\\x\\{f}"), seat: tray::Seat { n: 1, ..Default::default() }, ..Default::default() };
+                    i.show((16, [40, 40, 250, 255].repeat(256)));
+                    i
+                }).collect();
+                with(|a| a.draw_bar());
+                pump(600);
+                with(|a| a.draw_bar());
+            }
+            // 全部换一张图，像来了消息；trayflip:back 换回来
+            "trayflip" => {
+                for i in tray::ICONS.lock().unwrap().iter_mut() { i.show((16, if v == "back" { [40, 40, 250, 255] } else { [40, 220, 40, 255] }.repeat(256))); }
+                with(|a| a.draw_bar());
+            }
             "trayreg" => {
                 if tray::ICONS.lock().unwrap().is_empty() { tray::load_seats(); }
                 for h in v.split(',').filter_map(|h| isize::from_str_radix(h, 16).ok()) { tray::enlist(h, "微信"); }
@@ -450,6 +473,24 @@ pub fn run() {
             "store" => {
                 with(|a| { a.open_prefs(); a.run(popup::Act::PlugPage(store::PAGE.into())); });
                 storewait(v.parse().unwrap_or(30));
+            }
+            // 停在商店页时最小化再打开，应当自动取一次；隔 v 秒
+            "storeback" => {
+                pump(v.parse::<u64>().unwrap_or(6) * 1000);
+                with(|a| { if let Some(p) = &mut a.prefs { p.minimize(); } });
+                pump(500);
+                with(|a| { a.open_prefs(); say(format!("重新打开后在取: {}", store::SHOP.lock().unwrap().loading)); });
+                storewait(30);
+            }
+            // 后台看一次插件目录：有更新时弹横幅，点了进商店
+            "plugnote" => {
+                with(|a| { a.cfg.update = true; a.cfg.own_toasts = true; a.update_tick(); });
+                pump(300);
+                storewait(30);
+                pump(400);
+                with(|a| { say(format!("插件提醒: 横幅={:?}", a.toast.as_ref().map(|p| format!("{:?}", p.kind)))); if let Some(p) = &a.toast { p.surf.save(&out.join("plugnote.bmp")); } });
+                with(|a| { a.update_open(update::NOTE_PLUGS); say(format!("点了之后: 页={:?}", a.prefs.as_ref().and_then(|p| p.page.clone()))); });
+                storewait(30);
             }
             "storesrc" => { with(|a| a.in_prefs(|a| a.run(popup::Act::PlugSet("source".into(), v.into())))); pump(100); }
             "storeget" => { let t = std::time::Instant::now(); with(|a| a.in_prefs(|a| a.run(popup::Act::StoreGet(v.into())))); storewait(60); say(format!("安装 {v} 用时 {} ms", t.elapsed().as_millis())); }
@@ -867,7 +908,7 @@ pub fn run() {
                     let (t, mut v) = (Instant::now(), vec![]);
                     while t.elapsed().as_millis() < ms {
                         with(|a| if a.animating() { a.tick(); });
-                        unsafe { let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
+                        crate::vsync();
                         let p = gfx::Surface::peek_at(at);
                         v.push(format!("{}:{}", t.elapsed().as_millis(), diff(&p, &bare) * 100 / all));
                     }
@@ -886,12 +927,81 @@ pub fn run() {
                         let t = Instant::now();
                         with(|a| if a.animating() { a.tick(); });
                         cost.push(t.elapsed().as_secs_f32() * 1000.0);
-                        unsafe { let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
+                        crate::vsync();
                     }
                 }
                 cost.sort_by(f32::total_cmp);
                 say(format!("动画 {k} 每帧 中位 {:.2} ms 最慢 {:.2} ms", cost[cost.len() / 2], cost[cost.len() - 1]));
                 pump(300);
+                SHOW.store(false, std::sync::atomic::Ordering::Relaxed);
+            },
+            // 假装显卡坏了：画布和图片应当自动重建，画面照旧
+            "lose" => { with(|a| a.g.lose()); pump(400); with(|a| say(format!("画布重建后用的是 {}，还标着坏={}", a.g.kind, a.g.lost.get()))); }
+            // 设置窗口和面板的逐帧耗时，真实上屏、按正式主循环的节奏走：perf 或 perf:只统计名字里带这个词的
+            "perf" => {
+                SHOW.store(true, std::sync::atomic::Ordering::Relaxed);
+                with(|a| a.cfg.panel_fx = true);
+                let run = |name: &str, ms: u128, act: &mut dyn FnMut()| {
+                    if !v.is_empty() && !name.contains(v) { act(); pump(ms as u64); return; }
+                    LAP.set([0.0; 9]);
+                    let t0 = Instant::now();
+                    act();
+                    let (first, l0) = (t0.elapsed().as_secs_f32() * 1000.0, LAP.get());
+                    let (mut cost, mut gap, mut msg, mut wait, mut last) = (vec![], vec![], vec![], vec![], Instant::now());
+                    while t0.elapsed().as_millis() < ms {
+                        let mut m = MSG::default();
+                        let t = Instant::now();
+                        unsafe { while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); } }
+                        let ms_msg = t.elapsed().as_secs_f32() * 1000.0;
+                        let (mut busy, t) = (false, Instant::now());
+                        with(|a| if a.animating() { busy = true; a.tick(); });
+                        let c = t.elapsed().as_secs_f32() * 1000.0;
+                        let t = Instant::now();
+                        crate::vsync();
+                        if busy { cost.push(c); gap.push(last.elapsed().as_secs_f32() * 1000.0); msg.push(ms_msg); wait.push(t.elapsed().as_secs_f32() * 1000.0); }
+                        last = Instant::now();
+                    }
+                    let (l, n) = (LAP.get(), cost.len());
+                    let late = gap.iter().filter(|g| **g > 20.0).count();
+                    for v in [&mut cost, &mut gap, &mut msg, &mut wait] { v.sort_by(f32::total_cmp); }
+                    let at = |v: &[f32], k: f32| v.get(((v.len() as f32 * k) as usize).min(v.len().saturating_sub(1))).copied().unwrap_or(0.0);
+                    say(format!("性能 {name}: 动作 {first:.1} ms（排版 {:.1} 绑定 {:.1} 绘制 {:.1} 其中底板 {:.1} 收尾 {:.1} 提交 {:.1}，画 {} 次）；之后 {n} 帧，帧间隔 中位 {:.1} P95 {:.1} 最长 {:.1}，超过 20 ms 的 {late} 帧；每帧 动画 中位 {:.1} 最慢 {:.1}，消息 中位 {:.1} 最慢 {:.1}，等合成 中位 {:.1} 最慢 {:.1}；这段时间合计 排版 {:.1} 绑定 {:.1} 绘制 {:.1}（底板 {:.1}）收尾 {:.1} 提交 {:.1} 挪位置 {:.1}，共画 {} 次",
+                        l0[0], l0[7], l0[1], l0[6], l0[8], l0[3], l0[4], at(&gap, 0.5), at(&gap, 0.95), at(&gap, 1.0), at(&cost, 0.5), at(&cost, 1.0), at(&msg, 0.5), at(&msg, 1.0), at(&wait, 0.5), at(&wait, 1.0),
+                        l[0] - l0[0], l[7] - l0[7], l[1] - l0[1], l[6] - l0[6], l[8] - l0[8], l[3] - l0[3], l[5], l[4] - l0[4]));
+                };
+                let spot = |f: &dyn Fn(&popup::Act) -> bool| { let mut p = None; with(|a| if let Some(w) = &a.prefs { if let Some(r) = w.find(f) { p = Some((w.surf.hwnd.0 as isize, ((r.x + r.w / 2.0) * a.scale) as i32, ((r.y + r.h / 2.0) * a.scale) as i32)); } }); p };
+                let click = |f: &dyn Fn(&popup::Act) -> bool| if let Some((h, x, y)) = spot(f) { emit(Ev::Move(h, x, y)); emit(Ev::Down(h, 0, x, y)); emit(Ev::Up(h, 0, x, y)); };
+                pump(600);
+                for n in 1..=2 {
+                    run(&format!("打开设置{n}"), 600, &mut || with(|a| a.open_prefs()));
+                    for i in [1usize, 2, 4, 0] { run(&format!("切到第{i}页"), 450, &mut || click(&|a| matches!(a, popup::Act::Tab(t) if *t == i))); }
+                    run("切小节", 450, &mut || click(&|a| matches!(a, popup::Act::Sec(1))));
+                    let mut h = 0;
+                    with(|a| h = a.prefs.as_ref().map(|p| p.surf.hwnd.0 as isize).unwrap_or(0));
+                    // 找最长的一页来滚
+                    let (mut long, mut most) = (0usize, 0.0f32);
+                    for i in (0..11usize).flat_map(|i| [i, i + 100]) { with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(i)))); pump(260); with(|a| if let Some(p) = &a.prefs { if p.max > most { (long, most) = (i, p.max); } }); }
+                    with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(long))));
+                    pump(400);
+                    run(&format!("滚轮（第{long}页，可滚 {most:.0}）"), 700, &mut || for _ in 0..3 { emit(Ev::Wheel(h, -120)); });
+                    run("滚回", 700, &mut || for _ in 0..3 { emit(Ev::Wheel(h, 120)); });
+                    // 找一个无害的开关：角标、农历、秒
+                    let safe = |a: &popup::Act| matches!(a, popup::Act::Toggle("badges" | "lunar" | "secs" | "clock_lunar" | "stack" | "glance" | "tray_drag"));
+                    for i in (0..11usize).flat_map(|i| [i, i + 100, i + 200]) { if spot(&safe).is_some() { break; } with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(i)))); pump(260); }
+                    for k in ["开关", "开关还原"] { run(k, 500, &mut || click(&safe)); }
+                    // 鼠标在页面上划过：每次移动的处理耗时
+                    let (mut sz, mut mv) = ((0, 0), vec![]);
+                    with(|a| if let Some(p) = &a.prefs { sz = (p.surf.w, p.surf.h); });
+                    LAP.set([0.0; 9]);
+                    for i in 0..60 { let t = Instant::now(); emit(Ev::Move(h, sz.0 * 2 / 3, sz.1 / 6 + i * sz.1 / 90)); mv.push(t.elapsed().as_secs_f32() * 1000.0); pump(8); }
+                    mv.sort_by(f32::total_cmp);
+                    say(format!("性能 鼠标划过 {}x{}: 每次移动 中位 {:.1} ms 最慢 {:.1} ms，60 次移动画了 {} 次", sz.0, sz.1, mv[30], mv[59], LAP.get()[4]));
+                    run(&format!("关闭设置{n}"), 500, &mut || click(&|a| matches!(a, popup::Act::Win(0))));
+                }
+                for k in [1usize, 2, 3] {
+                    run(&format!("打开面板{k}"), 600, &mut || with(|a| a.open_by_code(k)));
+                    run(&format!("关闭面板{k}"), 450, &mut || with(|a| { a.close_pop(); a.pop_fx(); }));
+                }
                 SHOW.store(false, std::sync::atomic::Ordering::Relaxed);
             },
             // 开始菜单压住时，鼠标在 Dock 上也要收起；关掉后回来
@@ -1016,6 +1126,24 @@ pub fn run() {
                 SetProcessWindowStation(old);
                 say(format!("文字往返 {a:?}；放文件后文字 {b:?}；文件往返 {v:?}"));
             },
+            // 灵动岛的通知页：islenotes 有内容，islenotes:0 空的；最后一条是弹过后被系统收走的
+            "islenotes" => {
+                notify::FAKE.store(true, std::sync::atomic::Ordering::Relaxed);
+                pump(300);
+                let t = notify::now_filetime();
+                let n = |id, app: &str, aumid: &str, title: &str, body: &str, m: i64| notify::Note { id, app: app.into(), aumid: aumid.into(), title: title.into(), body: body.into(), time: t - m * 600_000_000 };
+                *notify::LIST.lock().unwrap() = if v == "0" { vec![] } else { vec![
+                    n(1, "示例聊天", "Chrome", "小明", "晚上一起吃饭吗？我订了七点的位置，地址稍后发你", 0),
+                    n(4, "示例邮件", "", "本周周报", "各位好，附件是本周的工作进展，请在周五下班前补充各自负责的部分。如有问题随时联系，谢谢大家的配合与支持，辛苦了！下周一上午十点开会，会议室另行通知", 42),
+                    n(5, "旧程序", "", "下载完成", "", 130),
+                    n(6, "示例日历", "", "一个特别特别特别特别特别特别特别特别特别特别特别特别长的标题", "第一行\n第二行\n第三行", 1500),
+                    n(7, "太旧的", "", "不该出现", "", 9000),
+                ] };
+                if v != "0" { notify::remember(&n(3, "示例下载", "", "已被系统收走", "弹过之后就不在通知中心里了", 9)); }
+                with(|a| { a.isle_do(island::Do::Page(island::A::Notes)); if let Some(i) = &mut a.island { i.open = true; } a.island_update(); });
+                pump(700);
+                with(|a| say(format!("岛通知页: {:?}", a.isle_now())));
+            }
             "clips" => { with(|a| { a.isle.clips = vec!["https://example.com/a/very/long/path?query=1".into(), "第一行\n    第二行，带缩进".into(), "短".into(), "四".into(), "五".into()]; if v == "2" { a.isle.shelf = (1..6).map(|i| format!("C:\\文件夹\\文件 {i}.txt")).collect(); } a.island_update(); }); pump(500); }
             "islesize" => with(|a| if let Some(i) = &a.island { say(format!("岛窗口 {:.0} x {:.0}", i.surf.w as f32 / a.scale, i.surf.h as f32 / a.scale)); }),
             "mon" => {
@@ -1109,7 +1237,19 @@ pub fn run() {
             "wifi" => {
                 let (k, key) = v.split_once(',').unwrap_or((v, ""));
                 with(|a| a.run(popup::Act::Wlan(wifi::Do::Open)));
-                if k == "live" { pump(4000); } else { wifi::fake(k); }
+                if k == "live" {
+                    // 每一小段界面线程最长停多久、面板多高、有几个网络
+                    let (t, mut was) = (Instant::now(), (0, 0));
+                    while t.elapsed() < Duration::from_secs(8) {
+                        let n0 = LAP.get()[4];
+                        let (worst, _) = pump(50);
+                        let mut h = 0;
+                        with(|a| h = a.pop.as_ref().map_or(0, |p| p.surf.h));
+                        let now = (wifi::STATE.lock().unwrap().nets.len(), h);
+                        if now != was || worst.as_millis() > 12 { say(format!("  {:?} 网络 {} 高 {} 最长停顿 {worst:?} 画了 {}", t.elapsed(), now.0, now.1, LAP.get()[4] - n0)); }
+                        was = now;
+                    }
+                } else { wifi::fake(k); }
                 with(|a| {
                     a.wifi_tick();
                     if !key.is_empty() { a.run(popup::Act::Wlan(wifi::Do::Pick(b"Neighbor".to_vec()))); for c in key.encode_utf16() { a.pop_char(c); } }
@@ -1181,6 +1321,15 @@ pub fn run() {
             "isleset" => { with(|a| { let (k, x) = v.split_once('=').unwrap_or((v, "")); let (id, k) = k.split_once('/').unwrap_or((k, "")); let old = a.cfg.clone(); a.cfg.put(id, k, x.into()); a.apply(&old); }); pump(2500); }
             "ipage" => { with(|a| a.isle_page(v.parse().unwrap_or(0))); pump(600); }
             "vol" => { with(|a| a.island_flash(island::Flash::Volume(0.62, false))); pump(500); }
+            // 滚轮调音量时的音量条：osd:62，osd:-1 是静音
+            "osd" => {
+                let n = v.parse::<f32>().unwrap_or(62.0);
+                with(|a| { a.volume_osd((n.max(0.0) / 100.0, n < 0.0)); if let Some(o) = &a.osd { o.save(&out.join(format!("osd{v}.bmp"))); } });
+                pump(1500);
+                with(|a| say(format!("音量条自己消失了: {}", a.osd.is_none())));
+            }
+            // 输入法没有图标时写名字：imename:搜狗拼音
+            "imename" => { with(|a| { (a.st.ime, a.st.ime_pic, a.st.ime_name) = ("中".into(), String::new(), v.into()); a.draw_bar(); a.bar.surf.save(&out.join("imename-bar.bmp")); }); }
             "fake" => { media::fake(v == "1"); pump(700); }
             "media" => { pump(1500); say(format!("正在播放: {:?}", media::get(|n| (n.name(), n.playing, n.position(), n.dur, n.cover.is_some(), n.lyric().0.map(String::from))))); }
             // 点设置窗口的某处（逻辑坐标）：tap:580,165
@@ -1265,6 +1414,125 @@ pub fn run() {
                 emit(Ev::Down(h, 0, 30, 30)); emit(Ev::Up(h, 0, 30, 30));
                 with(|a| say(format!("点面板别处: 面板={:?} 菜单={}", a.pop.as_ref().map(|p| p.kind.id()), a.sub.is_some())));
             }
+            // 用真的鼠标点指定窗口（DG_REAL，内容是一片红）自带的最小化按钮，逐帧看闪不闪。
+            // click:max,0,40 = 先最大化，移过去停 0 毫秒、按住 40 毫秒；不写 max 就是普通大小
+            "click" => {
+                use windows::Win32::UI::Input::KeyboardAndMouse::*;
+                let Some(id) = real() else { say("没有指定窗口".into()); continue };
+                let h = tasks::hw(id);
+                let (big, v2) = match v.strip_prefix("max,") { Some(x) => (true, x), None => (false, &v[..]) };
+                unsafe { let _ = ShowWindowAsync(h, if big { SW_MAXIMIZE } else { SW_RESTORE }); }
+                pump(1500);
+                let (hover, hold) = v2.split_once(',').map(|x| (x.0.parse().unwrap_or(0), x.1.parse().unwrap_or(40))).unwrap_or((0, 40));
+                // 等眼线程接手
+                { let t = Instant::now(); while t.elapsed().as_secs() < 6 && unsafe { GetPropW(h, windows::core::w!("DeskGlaze.Calm")).0.is_null() } { pump(100); } }
+                pump(400);
+                let Some(f) = crate::fx::frame(h) else { say("取不到位置".into()); continue };
+                let zoom = unsafe { IsZoomed(h) }.as_bool();
+                let k = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(h) } as f32 / 96.0;
+                let q = |x: f32, y: f32| ((f.l + (f.r - f.l) * x) as i32, (f.t + (f.b - f.t) * y) as i32);
+                // 正中、左边、右边、左上、下边
+                let p = [q(0.5, 0.5), q(0.02, 0.5), q(0.98, 0.5), q(0.02, 0.2), q(0.5, 0.88)];
+                let at = (( f.r - 46.0 * 2.5 * k) as i32, (f.t + 14.0 * k) as i32);
+                crate::fx::probe::EVERY.store(std::env::var("DG_SAVE").ok().and_then(|x| x.parse().ok()).unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+                *crate::fx::probe::NAME.lock().unwrap() = format!("click-{}", v.replace(',', "-"));
+                crate::fx::probe::TIMES.lock().unwrap().clear();
+                let run = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+                let r2 = run.clone();
+                let t0 = Instant::now();
+                let eye = std::thread::spawn(move || unsafe { watch_red(&p, &r2) }.unwrap_or_else(|e| (vec![(format!("出错 {e}"), 0)], 0)));
+                pump(150);
+                let mut old = POINT::default();
+                let key = |f| unsafe { SendInput(&[INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: f, ..Default::default() } } }], size_of::<INPUT>() as i32); };
+                unsafe { let _ = GetCursorPos(&mut old); let _ = SetCursorPos(at.0, at.1); }
+                key(MOUSEEVENTF_MOVE);
+                // 点之前确认按钮上确实是它，免得点到主人别的窗口
+                let mine = unsafe { GetAncestor(WindowFromPoint(POINT { x: at.0, y: at.1 }), GA_ROOT) == h };
+                if mine { pump(hover); key(MOUSEEVENTF_LEFTDOWN); pump(hold); key(MOUSEEVENTF_LEFTUP); }
+                let up = t0.elapsed().as_millis();
+                while t0.elapsed().as_millis() < up + 800 && !unsafe { IsIconic(h) }.as_bool() { std::thread::sleep(std::time::Duration::from_millis(1)); }
+                let gone = t0.elapsed().as_millis();
+                let first = crate::fx::probe::TIMES.lock().unwrap().first().map(|x| x.saturating_duration_since(t0).as_millis());
+                unsafe { let _ = SetCursorPos(old.x, old.y); }
+                pump(1200);
+                run.store(false, std::sync::atomic::Ordering::Relaxed);
+                let (seen, _) = eye.join().unwrap_or_default();
+                let n = crate::fx::probe::TIMES.lock().unwrap().len();
+                say(format!("{v}: 开始最大化={zoom} 点到={mine} 松手 {up} 收起 {gone} 首帧 {first:?} 动画 {n} 帧 最小化={} 画面 {seen:?}", unsafe { IsIconic(h) }.as_bool()));
+                unsafe { let _ = ShowWindowAsync(h, SW_RESTORE); }
+                pump(1300);
+            }
+            // 照 Dock 点击的真实步骤反复收起、还原一个指定的窗口（环境变量 DG_REAL = 窗口句柄），看大小变不变
+            "real" => {
+                let Some(id) = real() else { say("没有指定窗口".into()); continue };
+                let h = tasks::hw(id);
+                let size = || unsafe {
+                    let (mut r, mut w) = (RECT::default(), WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() });
+                    let _ = GetWindowRect(h, &mut r); let _ = GetWindowPlacement(h, &mut w);
+                    let n = w.rcNormalPosition;
+                    format!("{},{} {}x{} 最大化={} 普通={}x{}", r.left, r.top, r.right - r.left, r.bottom - r.top, IsZoomed(h).as_bool(), n.right - n.left, n.bottom - n.top)
+                };
+                unsafe { let _ = ShowWindowAsync(h, if v == "max" { SW_MAXIMIZE } else { SW_RESTORE }); }
+                pump(2600);
+                let first = size();
+                say(format!("{v} 开始 {first}"));
+                let s = crate::fx::Spot { x: 1280.0, y: 1500.0, w: 80.0, side: 0, off: 0.0 };
+                for i in 0..6 {
+                    // 轮流：Dock 收起、外部收起；最后两轮不等动画播完就还原
+                    if i % 2 == 0 { let _ = crate::fx::send(crate::fx::Cmd::Min(id, s)); } else { unsafe { let _ = ShowWindowAsync(h, SW_MINIMIZE); } }
+                    pump(if i < 4 { 900 } else { 250 });
+                    let _ = crate::fx::send(crate::fx::Cmd::Restore(id, s));
+                    pump(1100);
+                    let now = size();
+                    let (fg, ex) = unsafe { (GetForegroundWindow(), GetWindowLongW(h, GWL_EXSTYLE) as u32) };
+                    // 屏幕上它正中间那一点，最上面是不是它
+                    let seen = unsafe { let mut r = RECT::default(); let _ = GetWindowRect(h, &mut r); GetAncestor(WindowFromPoint(POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 }), GA_ROOT) == h };
+                    if fg != h { say(format!("  前台是 [{}] 键鼠 {} 毫秒前动过", tasks::class_of(fg), crate::sys::last_input().1)); }
+                    say(format!("  第 {} 轮 前台={} 看得见={seen} 置顶={} 仍透明={} 大小{} {}", i + 1, fg == h, ex & WS_EX_TOPMOST.0 != 0, crate::fx::is_faded(h), if now == first { "不变" } else { "变了" }, if now == first { String::new() } else { now }));
+                }
+            }
+            // 不经过我们的操作，看每一帧闪不闪。窗口是红的，盯着它中间一点，只记「红 / 不红」的变化：
+            // eye:out 外部最小化 eye:back 外部还原 eye:f4 外部关闭（走 Alt+F4 那条路） eye:flip 收到一半又还原 eye:min / eye:restore 我们自己发起
+            "eye" => {
+                // 名字后加 ~：不采样，排除读屏的干扰
+                let (v, look) = match v.strip_suffix('~') { Some(x) => (x, false), None => (v, true) };
+                let mut all: Vec<isize> = vec![];
+                unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> windows::core::BOOL { if tasks::title_of(h) == "DeskGlazeProbe" { (*(l.0 as *mut Vec<isize>)).push(h.0 as isize); } true.into() }
+                unsafe { let _ = EnumWindows(Some(cb), LPARAM(&mut all as *mut _ as isize)); }
+                let Some(&id) = all.first() else { say("没有测试窗口".into()); continue };
+                let h = tasks::hw(id);
+                // 等眼线程接手
+                { let t = Instant::now(); while t.elapsed().as_secs() < 7 && !all.iter().all(|x| unsafe { IsIconic(tasks::hw(*x)).as_bool() && crate::fx::is_faded(tasks::hw(*x)) || !GetPropW(tasks::hw(*x), windows::core::w!("DeskGlaze.Calm")).0.is_null() }) { pump(100); } }
+                pump(300);
+                let zero = Instant::now();
+                crate::fx::probe::EVERY.store(0, std::sync::atomic::Ordering::Relaxed);
+                crate::fx::probe::TIMES.lock().unwrap().clear();
+                let at = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+                let run = at.clone();
+                let f = crate::fx::rest_box(h, None, { let mut w = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() }; unsafe { let _ = GetWindowPlacement(h, &mut w); } let r = w.rcNormalPosition; (r.right - r.left - 14, r.bottom - r.top - 7) });
+                let Some(f) = f else { say("取不到位置".into()); continue };
+                let p = (((f.l + f.r) / 2.0) as i32, ((f.t + f.b) / 2.0) as i32);
+                let eye = std::thread::spawn(move || if look { unsafe { watch_red(&[p], &run) }.unwrap_or_else(|e| (vec![(format!("出错 {e}"), 0)], 0)) } else { (vec![], 0) });
+                pump(100);
+                let s = crate::fx::Spot { x: 1280.0, y: 1500.0, w: 80.0, side: 0, off: 0.0 };
+                let show = |c| for x in &all { unsafe { let _ = ShowWindowAsync(tasks::hw(*x), c); } };
+                match v {
+                    "out" => show(SW_SHOWMINNOACTIVE),
+                    "back" => show(SW_SHOWNOACTIVATE),
+                    "flip" => { show(SW_SHOWMINNOACTIVE); pump(260); show(SW_SHOWNOACTIVATE); }
+                    "min" => { let _ = crate::fx::send(crate::fx::Cmd::Min(id, s)); }
+                    "restore" => { let _ = crate::fx::send(crate::fx::Cmd::Restore(id, s)); }
+                    _ => { let _ = crate::fx::send(crate::fx::Cmd::Warm(id)); pump(150); let _ = crate::fx::send(crate::fx::Cmd::Press(id, s)); pump(15); unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } }
+                }
+                pump(1500);
+                at.store(false, std::sync::atomic::Ordering::Relaxed);
+                let (seen, n) = eye.join().unwrap_or_default();
+                let t = crate::fx::probe::TIMES.lock().unwrap().clone();
+                let gaps: Vec<f32> = t.windows(2).map(|w| (w[1] - w[0]).as_secs_f32() * 1000.0).collect();
+                let slow: Vec<String> = t.windows(2).filter(|w| (w[1] - w[0]).as_millis() > 20).map(|w| format!("{}→{}", (w[0] - zero).as_millis(), (w[1] - zero).as_millis())).collect();
+                say(format!("  慢帧: {slow:?}"));
+                say(format!("{v} ×{}: {} 帧, 最长间隔 {:.1}ms, 采样 {n} 次, 红: {:?}, 仍透明={}", all.len(), t.len(), gaps.iter().fold(0.0f32, |a, b| a.max(*b)), seen, all.iter().filter(|x| crate::fx::is_faded(tasks::hw(**x))).count()));
+            }
             // 动画自检，只作用于标题为 DeskGlazeProbe 的测试窗口：fx:min fx:min2（连点两次） fx:restore fx:drag fx:close
             "fx" => {
                 let Ok(h) = (unsafe { FindWindowW(None, windows::core::w!("DeskGlazeProbe")) }) else { say("没有测试窗口".into()); continue };
@@ -1329,11 +1597,34 @@ pub fn run() {
             }
             "tray" => for i in tray::ICONS.lock().unwrap().iter() { say(format!("托盘 {} 隐藏={} 始终显示={} 有图={}", i.exe.rsplit('\\').next().unwrap_or(""), i.hidden, i.promoted, i.px.is_some())); },
             "wait" => { pump(v.parse().unwrap_or(1000)); }
+            // 鼠标移到面板里的某处：popat:横,竖（逻辑像素）
+            "popat" => {
+                let (x, y) = v.split_once(',').map(|(x, y)| (x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0))).unwrap_or((0.0, 0.0));
+                let mut at = None;
+                with(|a| if let Some(p) = &a.pop { at = Some((p.surf.hwnd.0 as isize, (x * a.scale) as i32, (y * a.scale) as i32)); });
+                if let Some((h, x, y)) = at { emit(Ev::Move(h, x, y)); }
+                pump(100);
+            }
+            // 开关图标插件：iconpack:标识 打开，iconpack: 全部关掉。报告 Dock 上各应用的图标、存下的固定项里有没有混进插件的图标
+            "iconpack" => {
+                let t = Instant::now();
+                with(|a| { let old = a.cfg.clone(); a.cfg.plugins = v.split(',').filter(|s| !s.is_empty()).map(String::from).collect(); if a.plugins.list.is_empty() { a.plugins.load(&old, false); } a.apply(&old); });
+                let took = t.elapsed();
+                pump(1200);
+                with(|a| {
+                    a.save_pins();
+                    let f = |s: &str| s.rsplit('\\').next().unwrap_or("").to_string();
+                    let on: Vec<_> = dock::flat(&a.dock.items).filter(|i| i.k == dock::K::App && i.pinned).map(|i| format!("{}={} 可恢复={}", i.name, f(&i.icon), a.icon_own(i))).collect();
+                    say(format!("图标插件「{v}」{took:?}：{on:?} 铃铛={} 存进配置的={:?} 错误={:?}", a.builtin("#bell").is_some(), a.cfg.pins.iter().map(|p| f(&p.icon)).collect::<Vec<_>>(), a.plugins.list.iter().map(|p| p.err.clone()).collect::<Vec<_>>()));
+                    a.draw_bars();
+                });
+                pump(300);
+            }
             "save" => save(v),
             // 鼠标停在设置窗口的某处：setpoint:x,y
             "setpoint" => with(|a| { let (x, y) = v.split_once(',').unwrap_or((v, "0")); if let Some(p) = &mut a.prefs { p.mouse = (x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0)); } a.draw_prefs(); }),
             // 当前输入法和它的图标
-            "ime" => with(|a| say(format!("输入法「{}」图标={} {:?}", a.st.ime, a.st.ime_pic, a.st.tip))),
+            "ime" => with(|a| say(format!("输入法「{}」图标={} 名字={} {:?}", a.st.ime, a.st.ime_pic, a.st.ime_name, a.st.tip))),
             "open" => { with(|a| a.open_by_code(v.parse().unwrap_or(4))); pump(400); }
             "tab" => { with(|a| if a.prefs.is_none() { a.open_prefs(); }); with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(v.parse().unwrap_or(0))))); pump(200); }
             "find" => { with(|a| a.in_prefs(|a| { a.setting(popup::Act::PlugFocus(settings::FIND.into())); a.edit(|s| *s = v.into()); })); pump(200); with(|a| say(format!("搜索 {v} → {:?}", a.prefs.as_ref().map(|p| p.found.iter().map(|f| f.name.clone()).collect::<Vec<_>>())))); }
@@ -1772,4 +2063,59 @@ fn storewait(secs: u64) {
         }
     }
     pump(100);
+}
+
+/// 自检「真实步骤」时指定的窗口
+pub fn real() -> Option<isize> { std::env::var("DG_REAL").ok()?.parse().ok() }
+
+/// 用桌面复制逐帧看屏幕上一点的颜色（只读这一个像素），记下变化：(颜色, 毫秒)。
+/// 拿到的是系统合成好的每一帧，不像 GetPixel 那样会拖慢合成器
+unsafe fn watch_red(ps: &[(i32, i32)], run: &std::sync::atomic::AtomicBool) -> windows::core::Result<(Vec<(String, u128)>, usize)> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::{Direct3D::*, Direct3D11::*, Dxgi::Common::*, Dxgi::*};
+    let p = ps[0];
+    let f: IDXGIFactory1 = CreateDXGIFactory1()?;
+    let mut hit = None;
+    let mut i = 0;
+    while let Ok(a) = f.EnumAdapters1(i) {
+        i += 1;
+        let mut k = 0;
+        while let Ok(o) = a.EnumOutputs(k) {
+            k += 1;
+            let r = o.GetDesc()?.DesktopCoordinates;
+            if p.0 >= r.left && p.0 < r.right && p.1 >= r.top && p.1 < r.bottom { hit = Some((a.clone(), o, r)); }
+        }
+    }
+    let (a, o, r) = hit.ok_or_else(windows::core::Error::empty)?;
+    let (mut dev, mut ctx) = (None, None);
+    D3D11CreateDevice(&a, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), Default::default(), None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
+    let (dev, ctx) = (dev.unwrap(), ctx.unwrap());
+    let dup = o.cast::<IDXGIOutput1>()?.DuplicateOutput(&dev)?;
+    let d = D3D11_TEXTURE2D_DESC { Width: ps.len() as u32, Height: 1, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_STAGING, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..Default::default() };
+    let mut st = None;
+    dev.CreateTexture2D(&d, None, Some(&mut st))?;
+    let st = st.unwrap();
+    let (t, mut v, mut n) = (Instant::now(), Vec::<(String, u128)>::new(), 0);
+    while run.load(std::sync::atomic::Ordering::Relaxed) {
+        let (mut fi, mut res) = (DXGI_OUTDUPL_FRAME_INFO::default(), None);
+        match dup.AcquireNextFrame(50, &mut fi, &mut res) { Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => continue, x => x? }
+        // 只有鼠标动了的不算一帧
+        if fi.LastPresentTime != 0 {
+            let src: ID3D11Texture2D = res.unwrap().cast()?;
+            for (i, p) in ps.iter().enumerate() {
+                let (x, y) = ((p.0 - r.left) as u32, (p.1 - r.top) as u32);
+                ctx.CopySubresourceRegion(&st, 0, i as u32, 0, 0, &src, 0, Some(&D3D11_BOX { left: x, top: y, front: 0, right: x + 1, bottom: y + 1, back: 1 }));
+            }
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+            let px = std::slice::from_raw_parts(m.pData as *const [u8; 4], ps.len()).to_vec();
+            ctx.Unmap(&st, 0);
+            n += 1;
+            // 不是红色的只记「别的」，不留下主人桌面的内容
+            let c: String = px.iter().map(|b| if b[2] > 180 && b[1] < 70 && b[0] < 70 { "红" } else if b[0] > 180 && b[1] < 70 && b[2] < 70 { "蓝" } else if b[..3].iter().all(|x| *x > 235) { "白" } else if b[..3].iter().all(|x| *x < 20) { "黑" } else if ps.len() == 1 { "别的" } else { "?" }).collect();
+            if v.last().is_none_or(|l| l.0 != c) { v.push((c, t.elapsed().as_millis())); }
+        }
+        dup.ReleaseFrame()?;
+    }
+    Ok((v, n))
 }

@@ -1,0 +1,119 @@
+{
+ "now": 1798264900,
+ "app": {
+  "kid": "test-app",
+  "public_key_hex": "cb6a044ed8e5216e86ee27a92a03cecaeb86fc8834891c5e18803877fd796378",
+  "payload_sha256": "f39c737abd530ba3b96dfc7153139d48e1b0847a284bbd4c13b6f7bb0ed3abfa",
+  "signature": "BWMmqoRq+/2ZarZHGNSSbKNIurfbf6tH+Mry4lJL+Tob9+pqRmnrW8t6vEsxbdZec70twf5sVewS2CYtMevdAg==",
+  "payload": {
+   "kind": "app",
+   "schema": 1,
+   "channel": "stable",
+   "serial": 1,
+   "issuedAt": 1798264800,
+   "expiresAt": 1806040800,
+   "version": "0.2.3",
+   "tag": "v0.2.3",
+   "publishedAt": 1798251141,
+   "notes": [
+    "桌面插件能力升级",
+    "改进插件商店"
+   ],
+   "assets": {
+    "x64": {
+     "name": "DeskGlaze-v0.2.3-x64.zip",
+     "size": 2079021,
+     "sha256": "176a43cfc8b9f008cc9674b2402b7c8e4fe6628114a2d925f0f7d361ad5a5cee"
+    },
+    "arm64": {
+     "name": "DeskGlaze-v0.2.3-arm64.zip",
+     "size": 1903271,
+     "sha256": "86d829d5e22d8dcfeca9306b53cea3b4440785b1a3fa6b1afa9b44f336182adb"
+    }
+   },
+   "revoked": []
+  }
+ },
+ "store": {
+  "kid": "test-store",
+  "public_key_hex": "448ee127c4827da7784d13551ba5324ed0a77ef2b5a3781494763e7555841597",
+  "payload_sha256": "bcf222ea0771835cfba29999c3cd1c6bcee2b8eb18ea5ccbff97cbb985ecd6aa",
+  "signature": "3+aNGxtkh9WzspLXBZhcWqITnfR4BiI5dL4EIOC4/vEZ+pRLzOcuZ8v0RmIVP8WVlUQp0Vg3zOh+RcT/i5XsCQ==",
+  "payload": {
+   "kind": "store",
+   "schema": 2,
+   "channel": "stable",
+   "serial": 1,
+   "issuedAt": 1798264800,
+   "expiresAt": 1799474400,
+   "top": null,
+   "categories": [
+    {
+     "name": "效率",
+     "en": "Productivity"
+    }
+   ],
+   "plugins": [
+    {
+     "id": "js-clock",
+     "category": "效率",
+     "author": "perfree",
+     "name": {
+      "zh": "番茄时钟",
+      "en": "Focus clock"
+     },
+     "desc": {
+      "zh": "代替顶栏的时钟，专注时显示剩余时间；控制中心里拖动选时长",
+      "en": "Replaces the top bar clock and counts down while you focus"
+     },
+     "releases": [
+      {
+       "version": "1.0.0",
+       "source": {
+        "type": "legacy",
+        "repo": "perfree/deskglaze-plugins",
+        "ref": "9e63d5b796fa35fe1ccbe7fef253abaad1097ddf"
+       },
+       "api": 4,
+       "minApp": null,
+       "permissions": [],
+       "capabilities": [
+        "js",
+        "control",
+        "replaces"
+       ],
+       "package": {
+        "name": "js-clock-9e63d5b796fa35fe1ccbe7fef253abaad1097ddf.zip",
+        "size": 1655,
+        "sha256": "302c197a8402c59e77133c7f837bd0a899e3875644a3b5a046cf90d514c67ea0"
+       },
+       "files": [
+        {
+         "name": "main.js",
+         "size": 956,
+         "sha256": "d38f9fbd4415d9123886daf44f78c3d7f6f8fbbfc282fd3b43558450e0e0ae81"
+        },
+        {
+         "name": "plugin.ini",
+         "size": 491,
+         "sha256": "ec9b2704206779acfdea0fee0c10d9dc42b73b4a80c33f4db5f56e004b2f32fb"
+        }
+       ],
+       "icon": {
+        "name": "icon.png",
+        "size": 13220,
+        "sha256": "3638e08e79bd99686ab3dd265f4c066058e0aea017d142d0f1f5cb2b6265cf9b"
+       },
+       "preview": {
+        "name": "preview.jpg",
+        "size": 17394,
+        "sha256": "d34ade6ddc40d034e04f2a15eefe13b5cfe3562500971444099001220eddc426"
+       }
+      }
+     ]
+    }
+   ],
+   "revoked": []
+  }
+ }
+}

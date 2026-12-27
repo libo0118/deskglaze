@@ -1,4 +1,5 @@
-# 推送 v 开头的标签时：在 x64 和 arm64 机器上各自测试、构建、打包，都成功才发布。发布说明取自标签的附注
+# 推送 v 开头的标签时：先看签名和镜像配好没有，再在 x64 和 arm64 机器上各自测试、构建、打包，
+# 用旧版本的代码验过包才发布到 GitHub，最后镜像到 CNB 并签发更新清单。发布说明取自标签的附注
 name: release
 on:
   push:
@@ -6,7 +7,17 @@ on:
 permissions:
   contents: read
 jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - run: node tools/release/distribute.mjs --gate
+      - run: node --test tools/release/distribute.test.mjs
   build:
+    needs: gate
     strategy:
       matrix:
         include:
@@ -18,7 +29,7 @@ jobs:
         shell: pwsh
     steps:
       - run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: 核对版本号
         run: |
           $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
@@ -45,13 +56,35 @@ jobs:
           New-Item -ItemType Directory $d | Out-Null
           Copy-Item target/release/deskglaze.exe, LICENSE, dist/*.cmd $d
           Compress-Archive $d "DeskGlaze-$env:GITHUB_REF_NAME-${{ matrix.arch }}.zip"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.arch }}
           path: DeskGlaze-*.zip
           if-no-files-found: error
-  release:
+  # 旧版本能不能打开商店、能不能更新到这个版本，只有它们自己的代码说了算
+  compat:
     needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: [v0.1.0, v0.2.0, v0.2.1, v0.2.2, v0.2.3]
+    runs-on: windows-latest
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: zips
+          merge-multiple: true
+      - run: curl.exe -sfL --retry 3 -o index.txt https://raw.githubusercontent.com/perfree/deskglaze-plugins/main/index.txt
+      - run: node tools/release/compat.mjs --only ${{ matrix.tag }} --index index.txt --dir zips --tag $env:GITHUB_REF_NAME --arch x64,arm64
+  release:
+    needs: [build, compat]
     runs-on: windows-latest
     permissions:
       contents: write
@@ -59,8 +92,8 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: zips
           merge-multiple: true
@@ -75,3 +108,24 @@ jobs:
           # 在线更新靠这两个文件名找到各自架构的包，不要改
           gh release create $env:GITHUB_REF_NAME "zips/DeskGlaze-$env:GITHUB_REF_NAME-x64.zip" "zips/DeskGlaze-$env:GITHUB_REF_NAME-arm64.zip" --verify-tag --title "DeskGlaze $env:GITHUB_REF_NAME" --notes-file notes.md
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+  # 没成也不影响已经发布的 GitHub 版本；手动运行 distribute 补上
+  distribute:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: app-release
+    concurrency:
+      group: distribute
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          APP_SIGNING_KEY_B64: ${{ secrets.APP_SIGNING_KEY_B64 }}
+        run: node tools/release/distribute.mjs --tag "$GITHUB_REF_NAME"

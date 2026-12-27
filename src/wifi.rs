@@ -43,17 +43,22 @@ pub enum Why { /** 没有无线网卡 */ None, /** 没有定位权限 */ Denied,
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
     pub on: Option<bool>, pub nets: Vec<Net>, pub why: Option<Why>, pub scan: bool,
+    /// 打开后第一次查找还没有结果
+    pub first: bool,
     /// 正在连接的网络；连接失败的网络和原因
     pub busy: Option<Vec<u8>>, pub fail: Option<(Vec<u8>, String)>,
     /// 已连上但要在网页里登录
     pub portal: bool,
 }
-pub static STATE: Mutex<State> = Mutex::new(State { on: None, nets: Vec::new(), why: None, scan: true, busy: None, fail: None, portal: false });
+pub static STATE: Mutex<State> = Mutex::new(State { on: None, nets: Vec::new(), why: None, scan: true, first: true, busy: None, fail: None, portal: false });
 
 enum Msg { Join(Net, Option<String>), Power(bool), Leave, Stop, /** 扫描完了 */ Scanned, Changed, /** 连接有了结果：配置名、原因 */ Done(String, u32) }
 static TX: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
 /// 第几次打开；旧线程收尾时不再改动界面
 static GEN: AtomicUsize = AtomicUsize::new(0);
+/// 上次查到的网络：很快又打开时先显示它们，不用从头等
+static SEEN: Mutex<Option<(Instant, Vec<Net>)>> = Mutex::new(None);
+const FRESH: Duration = Duration::from_secs(300);
 /// 正在运行的线程数
 #[cfg(feature = "shot")]
 pub static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -63,13 +68,14 @@ fn start(ui: HWND) {
     let gen = GEN.fetch_add(1, SeqCst) + 1;
     let (tx, rx) = channel();
     if let Some(old) = TX.lock().unwrap().replace(tx.clone()) { let _ = old.send(Msg::Stop); }
-    *STATE.lock().unwrap() = State { scan: true, ..Default::default() };
+    let old = SEEN.lock().unwrap().as_ref().filter(|s| s.0.elapsed() < FRESH).map(|s| s.1.clone()).unwrap_or_default();
+    *STATE.lock().unwrap() = State { scan: true, first: true, nets: old.clone(), ..Default::default() };
     let ui = ui.0 as isize;
     let _ = std::thread::Builder::new().name("wifi".into()).stack_size(512 * 1024).spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         #[cfg(feature = "shot")]
         LIVE.fetch_add(1, SeqCst);
-        work(ui, gen, tx, rx);
+        work(ui, gen, tx, rx, old);
         #[cfg(feature = "shot")]
         LIVE.fetch_sub(1, SeqCst);
         CoUninitialize();
@@ -110,6 +116,12 @@ fn tidy(v: Vec<Net>) -> Vec<Net> {
     }
     o.sort_by(|a, b| (!a.on, a.saved.is_empty(), 4 - a.bars, a.name.to_lowercase(), &a.ssid).cmp(&(!b.on, b.saved.is_empty(), 4 - b.bars, b.name.to_lowercase(), &b.ssid)));
     o
+}
+
+/// 补上上次见过、这次还没查到的
+fn fill(mut v: Vec<Net>, old: &[Net]) -> Vec<Net> {
+    v.extend(old.iter().filter(|o| !v.iter().any(|n| n.ssid == o.ssid)).map(|o| Net { on: false, ..o.clone() }).collect::<Vec<_>>());
+    tidy(v)
 }
 
 unsafe fn adapter(h: HANDLE) -> Result<GUID, Why> {
@@ -204,8 +216,8 @@ fn reason(c: u32, fresh: bool) -> String {
 /// 正在进行的连接；fresh 是这次新建的配置
 struct Busy { ssid: Vec<u8>, name: String, fresh: bool, key: bool, at: Instant }
 
-unsafe fn work(ui: isize, gen: usize, tx: Sender<Msg>, rx: Receiver<Msg>) {
-    let mut now = State { scan: true, ..Default::default() };
+unsafe fn work(ui: isize, gen: usize, tx: Sender<Msg>, rx: Receiver<Msg>, mut old: Vec<Net>) {
+    let mut now = State { scan: true, first: true, ..Default::default() };
     let show = |s: &State| {
         if GEN.load(SeqCst) != gen { return; }
         let mut o = STATE.lock().unwrap();
@@ -217,7 +229,7 @@ unsafe fn work(ui: isize, gen: usize, tx: Sender<Msg>, rx: Receiver<Msg>) {
     };
     let (mut h, mut ver) = (HANDLE::default(), 0);
     if WlanOpenHandle(2, None, &mut ver, &mut h) != 0 {
-        (now.why, now.scan) = (Some(Why::Fail), false);
+        (now.why, now.scan, now.first) = (Some(Why::Fail), false, false);
         return show(&now);
     }
     let ctx = Box::into_raw(Box::new(tx));
@@ -239,6 +251,10 @@ unsafe fn work(ui: isize, gen: usize, tx: Sender<Msg>, rx: Receiver<Msg>) {
                 _ => { now.nets.clear(); (now.scan, scanned) = (false, None); }
             }
             if scanned.is_some_and(|t| t.elapsed() > Duration::from_secs(6)) { now.scan = false; }
+            // 第一次查找完之前，系统给的列表常常只有已连接的：缺的先用上次的补上
+            now.first &= now.scan;
+            if !now.first { old.clear(); } else if now.on == Some(true) { now.nets = fill(std::mem::take(&mut now.nets), &old); }
+            if !now.first && now.why.is_none() && !now.nets.is_empty() { *SEEN.lock().unwrap() = Some((Instant::now(), now.nets.clone())); }
             now.portal = now.nets.iter().any(|n| n.on) && portal();
             now.busy = busy.as_ref().map(|b| b.ssid.clone());
             show(&now);
@@ -250,7 +266,7 @@ unsafe fn work(ui: isize, gen: usize, tx: Sender<Msg>, rx: Receiver<Msg>) {
             Ok(Msg::Scanned) => now.scan = false,
             Ok(Msg::Changed) | Err(RecvTimeoutError::Timeout) => {}
             Ok(Msg::Done(n, c)) => if busy.as_ref().is_some_and(|b| b.name == n) { done = Some(c); },
-            Ok(Msg::Power(on)) => { now.fail = None; sys::set_radio(true, on); scanned = None; }
+            Ok(Msg::Power(on)) => { now.fail = None; (now.scan, now.first) = (on, on); sys::set_radio(true, on); scanned = None; }
             Ok(Msg::Leave) => if let Ok(id) = adapter(h) { WlanDisconnect(h, &id, None); },
             Ok(Msg::Join(n, key)) => if let (None, Ok(id)) = (&busy, adapter(h)) {
                 now.fail = None;
@@ -356,6 +372,15 @@ impl app::App {
         g.glyph(0xE76B, b, 11.0, fg);
         hits.push((b, Act::Wlan(Do::Back)));
         g.text(t!("wifi.title"), R::new(x0 + 30.0, b.y, 180.0, 28.0), 14.0, true, Al::L, fg);
+        // 还在查找：标题旁边转圈；第一次查找时，网络的位置先放几行占位
+        let wait = st.first && st.why.is_none() && st.on != Some(false) && st.nets.iter().all(|n| n.on);
+        let (live, t) = (self.fx_ok(), self.born.elapsed().as_secs_f32());
+        if st.scan && st.why.is_none() && st.on != Some(false) && live {
+            self.loading.set(true);
+            let (cx, cy) = (x0 + 30.0 + g.width(t!("wifi.title"), 14.0, true) + 16.0, b.y + 14.0);
+            let v: Vec<_> = (0..=24).map(|i| { let a = (t / 0.9).fract() * std::f32::consts::TAU + i as f32 / 24.0 * 4.4; (cx + 5.5 * a.sin(), cy - 5.5 * a.cos()) }).collect();
+            g.poly(&v, fg2, 1.6);
+        }
         if let Some(on) = st.on {
             let s = R::new(x0 + cw - 42.0, b.y + 3.5, 40.0, 21.0);
             g.fill(s, 10.5, if on { g.accent } else { g.track() });
@@ -381,7 +406,7 @@ impl app::App {
                 link(&mut y, hits, t!("wifi.location.go"), "ms-settings:privacy-location");
             }
             None if st.on == Some(false) => note(&mut y, &[t!("wifi.off")]),
-            None if st.nets.is_empty() => note(&mut y, &[if st.scan { t!("wifi.scan") } else { t!("wifi.empty") }]),
+            None if st.nets.is_empty() && !wait => note(&mut y, &[if st.scan { t!("wifi.scan") } else { t!("wifi.empty") }]),
             None => {
                 // 先算总高，再按滚动位置画
                 let page = |n: &Net| !n.on && p.page.as_deref() == Some(&hex(&n.ssid));
@@ -391,6 +416,7 @@ impl app::App {
                 let mut all = 0.0;
                 let mut last = 9;
                 for n in &st.nets { if part(n) != last { last = part(n); if last > 0 { all += 26.0; } } all += tall(n); }
+                if wait { all += 26.0 + 3.0 * ROW; }
                 let sh = (self.screen.bottom - self.screen.top) as f32 / self.scale;
                 let see = all.min(TALL.min((sh - 260.0).max(120.0)));
                 max = all - see;
@@ -459,6 +485,16 @@ impl app::App {
                     if let Some((t, c)) = tip { g.text(t, R::new(r.x + if page(n) { 10.0 } else { 42.0 }, z - 3.0, cw - 48.0, 18.0), 11.0, false, Al::L, c); }
                     q += tall(n);
                 }
+                if wait {
+                    g.text(t!("wifi.scan"), R::new(x0 + 8.0, q + 4.0, cw - 16.0, 20.0), 11.0, true, Al::L, fg2);
+                    for (i, w) in [128.0, 92.0, 150.0].into_iter().enumerate() {
+                        let y = q + 26.0 + i as f32 * ROW;
+                        for (r, rad) in [(R::new(x0 + 7.0, y + 5.0, 26.0, 26.0), 13.0), (R::new(x0 + 42.0, y + 12.0, w, 12.0), 6.0)] {
+                            // 一行比一行晚一点，看起来往下流
+                            if live { g.shine(r, rad, ((t / 1.3 - i as f32 * 0.09).rem_euclid(1.0) * 1.25).min(1.0)); } else { g.fill(r, rad, g.track()); }
+                        }
+                    }
+                }
                 g.clip(None);
                 y += see + 6.0;
             }
@@ -483,6 +519,9 @@ pub fn fake(k: &str) {
         "busy" => s.busy = Some(b"Neighbor".to_vec()),
         "fail" => s.fail = Some((b"Neighbor".to_vec(), t!("wifi.err.key").into())),
         "portal" => s.portal = true,
+        "first" => { (s.scan, s.first) = (true, true); s.nets.retain(|n| n.on); }
+        "blank" => { (s.scan, s.first, s.on) = (true, true, None); s.nets.clear(); }
+        "again" => s.scan = true,
         "many" => s.nets = tidy((0..30).map(|i| n(&format!("Net {i:02}"), (i % 4 + 1) as u8, Lock::Wpa2(false), i < 5, i == 0)).collect()),
         _ => {}
     }
@@ -499,6 +538,14 @@ mod tests {
     fn merges() {
         let v = tidy(vec![net("b", 4, Lock::Wpa2(false), "", false), net("a", 2, Lock::Wpa2(false), "", false), net("a", 3, Lock::Wpa2(false), "a", true), net("c", 1, Lock::Open, "c", false)]);
         assert_eq!(v.iter().map(|n| (n.name.as_str(), n.bars, n.saved.as_str(), n.on)).collect::<Vec<_>>(), [("a", 3, "a", true), ("c", 1, "c", false), ("b", 4, "", false)]);
+    }
+    #[test]
+    fn fills_from_last_time() {
+        let old = [net("a", 4, Lock::Open, "a", true), net("b", 2, Lock::Sae, "", false)];
+        // 查到的以新的为准；上次连着的不算还连着
+        let v = fill(vec![net("b", 3, Lock::Sae, "", true)], &old);
+        assert_eq!(v.iter().map(|n| (n.name.as_str(), n.bars, n.on)).collect::<Vec<_>>(), [("b", 3, true), ("a", 4, false)]);
+        assert_eq!(fill(v.clone(), &[]), v);
     }
     #[test]
     fn keys() {

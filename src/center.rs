@@ -25,7 +25,7 @@ fn groups(v: &[Note]) -> Vec<Vec<&Note>> {
 }
 
 /// 按宽度折行，最多 max 行，放不下时最后一行交给绘图层加省略号
-fn wrap(s: &str, max: usize, w: f32, width: impl Fn(&str) -> f32) -> Vec<String> {
+pub(crate) fn wrap(s: &str, max: usize, w: f32, width: impl Fn(&str) -> f32) -> Vec<String> {
     let mut o = vec![];
     for para in s.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let mut rest: Vec<char> = para.chars().take(600).collect();
@@ -147,8 +147,7 @@ impl App {
                     // 应用图标
                     let q = R::new(x + 14.0, y + 13.0, 38.0, 38.0);
                     if !dry {
-                        let t = notify::target(&n.aumid);
-                        match (self.icons.note(n.id), if n.aumid.is_empty() { None } else { self.icons.get(&t, &t, 0, 64) }) {
+                        match (self.icons.note(n.id), self.note_pic(n)) {
                             (Some((b, round)), _) => g.image_round(&b, q, if round { q.w / 2.0 } else { 9.0 }),
                             (_, Some(b)) => g.image(&b, q, 1.0),
                             _ => { g.fill(q, 9.0, g.track()); g.glyph(0xEA8F, q, 17.0, g.fg2()); }
@@ -225,6 +224,9 @@ impl App {
             let r = R::new(x0 + (c % 7) as f32 * cw, y + (c / 7) as f32 * rh, cw, rh - 2.0);
             let today = p.month == 0 && d == t.wDay as i32;
             if today { g.circle(r.x + cw / 2.0, r.y + r.h / 2.0, r.h / 2.0, rgba(0xFF3B30, 1.0)); }
+            // 鼠标指着的那一天；登记一下这一格，鼠标换了格子才会重画
+            hits.push((r, Act::None));
+            if !today && r.has(mx, my) { g.fill(R::new(r.x + (cw - r.h) / 2.0, r.y, r.h, r.h), r.h / 2.0, g.hover()); }
             let (s, col) = if d < 1 { (prev + d, C { a: 0.25, ..g.fg() }) } else if d > n { (d - n, C { a: 0.25, ..g.fg() }) }
                 else { (d, if today { rgba(0xFFFFFF, 1.0) } else if c % 7 >= 5 { g.fg2() } else { g.fg() }) };
             if !lunar { g.text(&s.to_string(), r, 13.0, today, Al::C, col); continue; }

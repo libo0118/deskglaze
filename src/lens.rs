@@ -74,6 +74,11 @@ pub fn hide(h: HWND, on: bool) {
 }
 
 pub fn on() -> bool { CORE.lock().unwrap().is_some() }
+/// 我们自己的面板正在淡入淡出、滑动：这一小会儿屏幕上的变化是自己造成的，不必重新取景。
+/// 取景要系统把整个画面另外合成一遍，动画途中反复取会让系统掉帧；停稳后会补看一次
+static HUSH: Mutex<Option<Instant>> = Mutex::new(None);
+pub fn hush() { if on() { *HUSH.lock().unwrap() = Some(Instant::now() + Duration::from_millis(90)); } }
+fn hushed() -> bool { HUSH.lock().unwrap().is_some_and(|t| Instant::now() < t) }
 fn wake() { if let Some(c) = &*CORE.lock().unwrap() { unsafe { let _ = SetEvent(HANDLE(c.wake as _)); } } }
 
 /// 开关；返回是否成功
@@ -481,10 +486,11 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
             }
             let fake = cfg!(feature = "shot") && std::env::var_os("DESKGLAZE_WALL").is_some();
             let mut took = false;
+            let quiet = hushed();
             for (m, e) in eyes.iter_mut().filter(|_| !fake) {
                 if e.cap.is_none() { e.cap = Some(capture(&winrt, ev, *m)?); }
                 let c = e.cap.as_mut().unwrap();
-                if calm >= 10 && e.ready && loaded.elapsed() < LAZY { held = true; continue; }
+                if e.ready && (quiet || calm >= 10 && loaded.elapsed() < LAZY) { held = true; continue; }
                 // 只要最新的一帧
                 let mut newest = None;
                 while let Ok(f) = c.pool.TryGetNextFrame() { newest = Some(f); SEEN.fetch_add(1, Relaxed); }
@@ -532,7 +538,7 @@ fn run(dev: &ID3D11Device, ev: isize, gen: usize) -> Result<()> {
                     let (r, wait) = match old {
                         Some(s) => {
                             s.due |= touched;
-                            if !s.due || s.at.elapsed() < s.wait { continue; }
+                            if !s.due || quiet || s.at.elapsed() < s.wait { continue; }
                             (s.r, s.wait)
                         }
                         None => (need, Duration::ZERO),

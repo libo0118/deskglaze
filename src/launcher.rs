@@ -317,25 +317,27 @@ pub struct Item {
     pub py: String,
     /// 每个汉字的全拼，见 pinyin::read
     pub full: String,
+    /// 程序名（小写，不带扩展名），用来找图标；带参数启动的可能是别的东西，空着
+    pub exe: String,
 }
 
 impl Item {
     /// id 是 AppsFolder 里的标识，path / args 是快捷方式指向的目标
     pub fn new(name: &str, id: &str, path: &str, args: &str) -> Item {
-        Item { name: name.into(), target: format!("{PREFIX}{id}"), tier: tier(name, id, path, args), kind: kind(name, id, path, args), py: initials(name), full: crate::pinyin::read(name) }
+        Item { name: name.into(), target: format!("{PREFIX}{id}"), tier: tier(name, id, path, args), kind: kind(name, id, path, args), py: initials(name), full: crate::pinyin::read(name), exe: if args.is_empty() { exe(path) } else { String::new() } }
     }
     /// 分组里的文件或文件夹。只看路径，不访问磁盘：网络位置可能很慢
     fn file(path: &str) -> Item {
         let f = path.trim_end_matches('\\').rsplit('\\').next().filter(|f| !f.is_empty() && !f.ends_with(':')).unwrap_or(path);
         let name = f.rsplit_once('.').filter(|x| ["lnk", "url", "exe"].contains(&x.1.to_lowercase().as_str())).map_or(f, |x| x.0);
-        Item { name: name.into(), target: path.into(), tier: 3, kind: 8, py: initials(name), full: crate::pinyin::read(name) }
+        Item { name: name.into(), target: path.into(), tier: 3, kind: 8, py: initials(name), full: crate::pinyin::read(name), exe: exe(path) }
     }
-    pub fn pack(&self) -> [String; 3] { [self.name.clone(), self.target.clone(), format!("{}{}{}|{}", self.tier, self.kind, self.py, self.full)] }
+    pub fn pack(&self) -> [String; 3] { [self.name.clone(), self.target.clone(), format!("{}{}{}|{}|{}", self.tier, self.kind, self.py, self.exe, self.full)] }
     pub fn unpack(name: String, target: String, s: &str) -> Item {
         let d = |i: usize| s.as_bytes().get(i).map(|b| b.wrapping_sub(b'0')).filter(|b| *b < 10).unwrap_or(0);
-        // 旧版缓存里没有全拼
-        let (py, full) = s.get(2..).map(|s| s.split_once('|').unwrap_or((s, ""))).unwrap_or_default();
-        Item { name, target, tier: d(0), kind: d(1).min(KINDS.len() as u8 - 1), py: py.into(), full: full.into() }
+        let mut x = s.get(2..).unwrap_or("").splitn(3, '|');
+        let (py, exe, full) = (x.next().unwrap_or(""), x.next().unwrap_or(""), x.next().unwrap_or(""));
+        Item { name, target, tier: d(0), kind: d(1).min(KINDS.len() as u8 - 1), py: py.into(), full: full.into(), exe: exe.into() }
     }
     fn letter(&self) -> char { self.py.chars().next().filter(|c| c.is_ascii_lowercase()).map(|c| c.to_ascii_uppercase()).unwrap_or('#') }
 }
@@ -346,6 +348,7 @@ pub fn demote(v: &mut [(Item, String, String)]) {
     for x in v.iter_mut() { if !x.2.is_empty() && x.0.tier == 0 && main.contains(&x.1.to_lowercase()) { x.0.tier = 1; } }
 }
 
+fn exe(p: &str) -> String { if p.to_lowercase().ends_with(".exe") { stem(p).to_lowercase() } else { String::new() } }
 fn stem(p: &str) -> &str { let f = p.rsplit(['\\', '/']).next().unwrap_or(p); f.rsplit_once('.').map(|x| x.0).unwrap_or(f) }
 
 fn tier(name: &str, id: &str, path: &str, args: &str) -> u8 {
@@ -658,7 +661,7 @@ pub fn sections(all: &[Item], q: &str, tab: u8, c: &Config, used: &Used, now: u6
 
 /// 名称与图标的磁盘缓存；面板打开期间整块留在内存，关闭即释放
 pub struct Cache { blob: Vec<u8>, map: HashMap<String, (u32, usize, usize)>, pub old: bool }
-const MAGIC: &[u8; 4] = b"DGA5";
+const MAGIC: &[u8; 4] = b"DGA6";
 static SAVING: Mutex<()> = Mutex::new(());
 fn cache_file() -> std::path::PathBuf { dir().join("apps.cache") }
 
@@ -782,12 +785,17 @@ impl App {
 
     /// 应用图标：自定义的优先，还没读好时先用原来的
     fn app_icon(&self, g: &Gfx, a: &Item, q: R, alpha: f32) {
-        let own = self.cfg.image(&a.target).or_else(|| self.pack.get(&a.name.to_lowercase()).map(String::as_str)).and_then(|f| self.icons.custom(f));
+        let own = self.art(&[&a.target], || vec![a.name.clone(), a.exe.clone(), crate::iconset::prog(&a.target)]).and_then(|f| self.icons.custom(f));
         if let Some(b) = own { return g.image(&b, q, alpha); }
         match self.icons.app(g, &a.target) {
             AppIcon::Ready(b) => g.image(&b, q, alpha),
-            // 还没到：只留一块淡淡的底，不拿字母顶替
-            AppIcon::Wait => g.fill(q.inset(q.w * 0.05), q.w * 0.22, g.card()),
+            // 还没到：一块淡淡的底上有微光扫过，看得出正在读；不拿字母顶替
+            AppIcon::Wait => {
+                let q = q.inset(q.w * 0.05);
+                if !self.fx_ok() { return g.fill(q, q.w * 0.22, g.card()); }
+                self.loading.set(true);
+                g.shine(q, q.w * 0.22, ((self.born.elapsed().as_secs_f32() / 1.3).fract() * 1.25).min(1.0));
+            }
             // 应用没有自己的图标：按分类给一个
             AppIcon::Missing => {
                 let k = self.cfg.kind_of(&a.target).unwrap_or(a.kind).min(8) as usize;

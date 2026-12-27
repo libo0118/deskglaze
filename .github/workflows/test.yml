@@ -3,7 +3,7 @@ name: test
 on:
   push:
     branches: [main]
-    paths: ["src/**", "Cargo.*", "build.rs", ".cargo/**", ".github/**"]
+    paths: ["src/**", "lang/**", "tests/**", "tools/**", "release.conf", "Cargo.*", "build.rs", ".cargo/**", ".github/**"]
   pull_request:
 permissions:
   contents: read
@@ -30,3 +30,11 @@ jobs:
             "$env:USERPROFILE\.cargo\bin" >> $env:GITHUB_PATH
           }
       - run: .github/test.ps1
+  tools:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test tools/release/distribute.test.mjs

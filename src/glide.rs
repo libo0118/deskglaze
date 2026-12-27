@@ -8,7 +8,7 @@ use std::time::Instant;
 
 /// 一次过渡的秒数
 const SLIDE: f32 = 0.20;
-const PAGE: f32 = 0.18;
+const PAGE: f32 = 0.16;
 const FLASH: f32 = 1.6;
 
 struct Go { from: f32, to: f32, at: Instant, live: bool }
@@ -75,8 +75,11 @@ impl Glide {
         let Some(t) = self.turn.get() else { return 1.0 };
         let k = t.elapsed().as_secs_f32() * speed() / PAGE;
         if k >= 1.0 { self.turn.set(None); }
-        ease(k)
+        // 整页原地淡入，不挪位置；点下去的那一帧就看得见新内容，不从全透明开始
+        0.35 + 0.65 * ease(k)
     }
+    /// 换页的过渡还在进行
+    pub fn turning(&self) -> bool { self.turn.get().is_some() }
     pub fn light(&self, r: R) { self.flash.set(Some((r, Instant::now()))); }
     /// 页面里这个位置的条目要不要打底光：(高度, 亮度)。多留一小会儿，确保最后一帧擦干净
     pub fn glow(&self, x: f32, y: f32) -> Option<(f32, f32)> {
@@ -255,7 +258,9 @@ mod tests {
         g.at("a", 0.0);
         g.wheel.set(Some(50.0));
         // 换页后旧页上的位置作废，也不再往旧目标滚
-        assert!(g.page("1") < 0.2 && g.moving() && g.wheel.get().is_none());
+        // 新页头一帧就看得见三四成
+        let k = g.page("1");
+        assert!((0.35..0.6).contains(&k) && g.turning() && g.moving() && g.wheel.get().is_none());
         assert_eq!(g.at("a", 1.0), 1.0);
         g.wheel.set(Some(500.0));
         let (mut x, mut n) = (0.0, 0);

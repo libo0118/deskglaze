@@ -41,6 +41,15 @@ impl Inbox {
         self.fields.insert(id.into(), (self.rev, fields.to_vec()));
         self.rev
     }
+    // 改设置不换版本，已排队的回写也要按新字段校验。
+    fn set_fields(&mut self, id: &str, fields: &[crate::plugin::Field]) {
+        let Some((_, cached)) = self.fields.get_mut(id) else { return };
+        fields.clone_into(cached);
+        self.queue.retain(|(_, m)| match &m.what {
+            What::Set(_, k, v) if m.id == id => crate::plugin::check_write(fields, k, v).is_some(),
+            _ => true,
+        });
+    }
     fn forget(&mut self, id: &str) {
         self.fields.remove(id);
         self.queue.retain(|(_, m)| m.id != id || !matches!(m.what, What::Set(..)));
@@ -267,6 +276,7 @@ impl Link {
         let rev = self.inbox.lock().unwrap().register(id, fields);
         self.send(format!("{{\"t\":\"reset\",\"id\":{},\"rev\":{rev}}}", quote(id)));
     }
+    pub fn set_fields(&mut self, id: &str, fields: &[crate::plugin::Field]) { self.inbox.lock().unwrap().set_fields(id, fields); }
     pub fn forget_sets(&mut self, id: &str) { self.inbox.lock().unwrap().forget(id); }
     /// 只留下 keep 里的；一个都不剩就结束子进程
     pub fn keep(&mut self, keep: &[&str]) {
@@ -412,6 +422,33 @@ mod tests {
         let msg = parse(&format!(r#"{{"t":"set","id":"a","rev":1,"k":"txt","v":"{}"}}"#, "a\\n".repeat(200))).unwrap();
         let What::Set(1, k, v) = msg.what else { panic!() };
         assert_eq!(crate::plugin::check_write(&txt_fields, &k, &v).as_deref(), Some("a".repeat(200).as_str()));
+    }
+    #[test]
+    fn writeback_tracks_run_permission() {
+        let src = "js=main.js\nset=mode | 权限 | text net\npermissions={@mode}\nset=label | 标题 | text A\nmenu={@label}\nset=sw | 开关 | switch 0";
+        let mut h = crate::plugin::Host::default();
+        h.list.push(crate::plugin::test_plugin("a", src));
+        h.live.on.push("a".into());
+        let inbox = h.live.inbox.clone();
+        let a = inbox.lock().unwrap().register("a", &h.list[0].fields);
+        let write = |id: &str, rev, k: &str| Msg { id: id.into(), what: What::Set(rev, k.into(), "1".into()) };
+        assert!(!inbox.lock().unwrap().receive(1, write("a", a, "label")));
+        h.set(&[("a".into(), "mode".into(), "run".into())]);
+        let mut i = inbox.lock().unwrap();
+        let b = i.register("b", &h.list[0].fields);
+        assert!(i.receive(1, write("a", a, "label")));
+        i.receive(1, write("a", a, "sw"));
+        i.receive(1, write("b", b, "label"));
+        drop(i);
+        let pending = |id: &str, k: &str| (id.into(), k.into(), "1".into());
+        h.sets_out = vec![pending("a", "label"), pending("a", "sw"), pending("b", "label")];
+        h.set(&[]);
+        assert_eq!(h.sets_out, [pending("a", "sw"), pending("b", "label")]);
+        let mut i = inbox.lock().unwrap();
+        assert_eq!(i.queue, [(1, write("a", a, "sw")), (1, write("b", b, "label"))]);
+        i.queue.clear();
+        assert!(!i.receive(1, write("a", a, "label")));
+        assert!(i.receive(1, write("a", a, "sw")));
     }
     #[test]
     fn opening() {
