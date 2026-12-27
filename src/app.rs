@@ -440,6 +440,7 @@ pub struct App {
     pub tall: RefCell<Vec<f32>>,
     pub island: Option<crate::island::Island>,
     pub osd: Option<crate::gfx::Surface>,
+    pub bright: Option<f32>,
     pub isle: crate::island::Isle,
     /// 换布局之前的配置，可以退回
     pub undo: Option<Config>,
@@ -682,7 +683,7 @@ impl App {
             pending_overlays: RefCell::default(),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, fit: Default::default(), at_corner: (0, 0),
-            plugins, hot: 0, hot_bad: vec![], apps_as: None, apps_next: None, icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
+            plugins, hot: 0, hot_bad: vec![], apps_as: None, apps_next: None, icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, osd: None, bright: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], shots: HashMap::new(), shot_i: 0,
             g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
         };
@@ -696,6 +697,13 @@ impl App {
         // 卡死后要靠它重启；窗口动画预先关掉的系统过渡，异常退出后也由它还原
         else if !cfg!(feature = "shot") { taskbar::spawn_watchdog(); }
         tray::badges(a.cfg.badges);
+        unsafe {
+            let _ = windows::Win32::System::Power::RegisterPowerSettingNotification(
+                windows::Win32::Foundation::HANDLE(ctl.0),
+                &windows::core::GUID::from_u128(0xaded5e82_b909_4619_9949_f5d71dac0bcb),
+                windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_WINDOW_HANDLE,
+            );
+        }
         if a.cfg.tray_host { tray::start(ctl); }
         if a.cfg.admin { admin::start(ctl); }
         a.arts_sync();
@@ -1847,6 +1855,14 @@ impl App {
                 self.plugins.theme(self.g.dark);
                 self.redraw_all();
             }
+            Ev::Bright(v) => {
+                let prev = self.bright.replace(v);
+                if let Some(i) = INFO.lock().unwrap().as_mut() { i.bright = Some(v); }
+                let ctl_open = self.pop.as_ref().is_some_and(|p| matches!(p.kind, Kind::Control))
+                    || self.rest.iter().any(|r| r.pop.as_ref().is_some_and(|p| matches!(p.kind, Kind::Control)));
+                if ctl_open { self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Control, .. })) { a.draw_pop(); }); }
+                else if self.cfg.mac_icons && prev.is_some_and(|o| (o - v).abs() > 0.005) { self.bright_osd(v); }
+            }
             Ev::Power => {
                 let old = std::mem::replace(&mut self.st.battery, sys::battery());
                 // 睡醒了：睡着时到点的马上补上
@@ -2206,7 +2222,14 @@ impl App {
             NOTE_VOLUME => {
                 let old = std::mem::replace(&mut self.st.vol, self.audio.as_ref().and_then(|a| a.get()));
                 self.draw_bars();
-                if let (true, Some((v, m))) = (old != self.st.vol, self.st.vol) { self.island_flash(crate::island::Flash::Volume(v, m)); }
+                if let (Some(_), true, Some((v, m))) = (old, old != self.st.vol, self.st.vol) {
+                    self.island_flash(crate::island::Flash::Volume(v, m));
+                    let ctl_open = self.pop.as_ref().is_some_and(|p| matches!(p.kind, Kind::Control))
+                        || self.rest.iter().any(|r| r.pop.as_ref().is_some_and(|p| matches!(p.kind, Kind::Control)));
+                    if self.cfg.mac_icons && !ctl_open && !self.home(|a| a.isle_volume()) {
+                        self.volume_osd((v, m));
+                    }
+                }
                 self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Control, .. })) { a.draw_pop(); });
             }
             NOTE_AUDIODEV => {
@@ -2266,7 +2289,7 @@ impl App {
                 self.plug_tick();
                 self.draw_prefs();
             }
-            NOTE_INFO => self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Control, .. })) { a.draw_pop(); }),
+            NOTE_INFO => self.on_pop(|a| if matches!(a.pop, Some(Popup { kind: Kind::Control | Kind::Notes, .. })) { a.draw_pop(); }),
             NOTE_MEDIA => { self.plugins.media_changed(); self.plug_tick(); self.isle_progress(); self.island_update(); if self.plugins.at(plugin::Place::Dock).any(|p| p.cover) { self.dirty_docks(); } self.anim(); }
             NOTE_PLUGIN => {
                 let changed = self.plugins.drain(self.ctl);

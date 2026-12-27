@@ -362,14 +362,20 @@ impl app::App {
 
     pub fn wifi(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
         let st = STATE.lock().unwrap().clone();
-        let w = 330.0;
+        let mac = self.cfg.mac_icons;
+        let w = 332.0;
         let (x0, cw) = (M + 12.0, w - 24.0);
         let (fg, fg2, white, red) = (g.fg(), g.fg2(), rgba(0xFFFFFF, 1.0), rgba(RED, 1.0));
         let over = |r: R| r.has(p.mouse.0, p.mouse.1);
         // 标题：返回、名称、总开关
-        let b = R::new(x0 - 4.0, M + 10.0, 28.0, 28.0);
-        if over(b) { g.fill(b, 14.0, g.hover()); }
-        g.glyph(0xE76B, b, 11.0, fg);
+        let b = R::new(x0 - 2.0, M + 10.0, 28.0, 28.0);
+        if mac {
+            if over(b) { g.fill(b, 14.0, g.hover()); } else { g.fill(b, 14.0, g.track()); }
+            crate::mac_icons::chevron_left(g, b.inset(4.0), fg);
+        } else {
+            if over(b) { g.fill(b, 14.0, g.hover()); }
+            g.glyph(0xE76B, b, 11.0, fg);
+        }
         hits.push((b, Act::Wlan(Do::Back)));
         g.text(t!("wifi.title"), R::new(x0 + 30.0, b.y, 180.0, 28.0), 14.0, true, Al::L, fg);
         // 还在查找：标题旁边转圈；第一次查找时，网络的位置先放几行占位
@@ -434,21 +440,33 @@ impl app::App {
                     }
                     let busy = st.busy.as_ref() == Some(&n.ssid);
                     let r = R::new(x0, q, cw, ROW);
-                    if hot(r) && !n.on { g.fill(r, g.soft(9.0), g.hover()); }
+                    if mac && n.on {
+                        crate::popup::mac_card(g, r.inset(1.0), g.soft(11.0));
+                    } else if hot(r) && !n.on {
+                        g.fill(r, g.soft(9.0), g.hover());
+                    }
                     g.circle(r.x + 20.0, r.y + ROW / 2.0, 13.0, if n.on { g.accent } else { g.track() });
-                    g.glyph(signal(n.bars), R::new(r.x + 7.0, r.y + 5.0, 26.0, 26.0), 12.5, if n.on { white } else { fg });
+                    if mac {
+                        crate::mac_icons::wifi_bars(g, R::new(r.x + 12.0, r.y + ROW / 2.0 - 8.0, 16.0, 16.0), n.bars, if n.on { white } else { fg });
+                    } else {
+                        g.glyph(signal(n.bars), R::new(r.x + 7.0, r.y + 5.0, 26.0, 26.0), 12.5, if n.on { white } else { fg });
+                    }
                     let (side, sw) = if busy { (t!("wifi.joining"), 70.0) } else { ("", 0.0) };
                     let lock = n.lock != Lock::Open && n.lock != Lock::Owe;
-                    let end = if n.on { 60.0 } else { sw + if lock { 24.0 } else { 6.0 } };
+                    let end = if n.on { 62.0 } else { sw + if lock { 24.0 } else { 6.0 } };
                     g.text(&n.name, R::new(r.x + 42.0, r.y, cw - 46.0 - end, ROW), 13.0, n.on, Al::L, fg);
                     hit(r, Do::Pick(n.ssid.clone()));
                     if n.on {
-                        let c = R::new(r.x + cw - 56.0, r.y + 6.0, 52.0, 24.0);
-                        g.fill(c, 12.0, if hot(c) { g.hover() } else { g.card() });
+                        let c = R::new(r.x + cw - 58.0, r.y + 6.0, 52.0, 24.0);
+                        g.fill(c, 12.0, if hot(c) { g.hover() } else { g.track() });
+                        if mac { g.stroke(c.inset(0.5), 11.5, g.line(), 0.7); }
                         g.text(t!("wifi.leave"), c, 11.5, false, Al::C, fg);
                         hit(c, Do::Leave);
                     } else {
-                        if lock { g.glyph(0xE72E, R::new(r.x + cw - 24.0, r.y, 16.0, ROW), 10.0, fg2); }
+                        if lock {
+                            if mac { crate::mac_icons::lock_sym(g, R::new(r.x + cw - 22.0, r.y + ROW / 2.0 - 6.5, 13.0, 13.0), fg2); }
+                            else { g.glyph(0xE72E, R::new(r.x + cw - 24.0, r.y, 16.0, ROW), 10.0, fg2); }
+                        }
                         g.text(side, R::new(r.x + cw - 26.0 - sw, r.y, sw, ROW), 11.0, false, Al::R, fg2);
                     }
                     let mut z = q + ROW;

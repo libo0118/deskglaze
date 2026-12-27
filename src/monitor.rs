@@ -251,6 +251,7 @@ impl app::App {
     pub fn monitor(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
         let snap = SNAP.lock().unwrap().clone().unwrap_or_default();
         let s = &snap;
+        let mac = self.cfg.mac_icons;
         let w = 404.0;
         let (x0, cw) = (M + 12.0, w - 24.0);
         let (fg, fg2) = (g.fg(), g.fg2());
@@ -258,12 +259,23 @@ impl app::App {
         let last = |q: &VecDeque<f32>| q.back().copied().unwrap_or(0.0);
         // 占用很高时变红
         let tone = |v: f32| if v >= 90.0 { rgba(0xFF453A, 1.0) } else { g.accent };
-        g.text(t!("monitor.title"), R::new(x0 + 4.0, M + 10.0, 160.0, 24.0), 14.0, true, Al::L, fg);
-        g.text(&t!("monitor.uptime", span(unsafe { GetTickCount64() } / 1000)), R::new(x0 + 160.0, M + 10.0, cw - 164.0, 24.0), 11.5, false, Al::R, fg2);
-        let mut y = M + 42.0;
+        let draw_box = |r: R, rad: f32| {
+            if mac { crate::popup::mac_card(g, r, g.soft(rad)); } else { g.fill(r, g.soft(rad), g.card()); }
+        };
+        if mac {
+            let b = R::new(x0 - 2.0, M + 8.0, 28.0, 28.0);
+            g.fill(b, 14.0, if over(b) { g.hover() } else { g.track() });
+            crate::mac_icons::chevron_left(g, b.inset(4.0), fg);
+            hits.push((b, Act::BackControl));
+            g.text(t!("monitor.title"), R::new(x0 + 32.0, M + 10.0, 150.0, 24.0), 14.0, true, Al::L, fg);
+        } else {
+            g.text(t!("monitor.title"), R::new(x0 + 4.0, M + 10.0, 160.0, 24.0), 14.0, true, Al::L, fg);
+        }
+        g.text(&t!("monitor.uptime", span(unsafe { GetTickCount64() } / 1000)), R::new(x0 + 180.0, M + 10.0, cw - 184.0, 24.0), 11.5, false, Al::R, fg2);
+        let mut y = M + 44.0;
         let half = (cw - 8.0) / 2.0;
         let card = |r: R, t: &str, v: &str, sub: &str| {
-            g.fill(r, g.soft(12.0), g.card());
+            draw_box(r, 14.0);
             g.text(t, R::new(r.x + 12.0, r.y + 7.0, 80.0, 18.0), 12.0, true, Al::L, fg2);
             g.text(v, R::new(r.x + 70.0, r.y + 5.0, r.w - 82.0, 22.0), 15.0, true, Al::R, fg);
             g.text(sub, R::new(r.x + 12.0, r.y + r.h - 23.0, r.w - 24.0, 17.0), 11.0, false, Al::L, fg2);
@@ -291,7 +303,7 @@ impl app::App {
         // 各核心
         if !s.cores.is_empty() {
             let r = R::new(x0, y, cw, 46.0);
-            g.fill(r, g.soft(12.0), g.card());
+            draw_box(r, 14.0);
             g.text(t!("monitor.cores"), R::new(r.x + 12.0, y, 40.0, 46.0), 12.0, true, Al::L, fg2);
             let (bx, bw) = (r.x + 54.0, (cw - 66.0) / s.cores.len() as f32);
             for (i, v) in s.cores.iter().enumerate() {
@@ -307,7 +319,7 @@ impl app::App {
             let n = s.disks.len().min(6);
             let h = 32.0 + n.div_ceil(2) as f32 * 30.0;
             let r = R::new(x0, y, cw, h);
-            g.fill(r, g.soft(12.0), g.card());
+            draw_box(r, 14.0);
             g.text(t!("monitor.disk"), R::new(r.x + 12.0, y + 6.0, 60.0, 18.0), 12.0, true, Al::L, fg2);
             g.text(&t!("monitor.disk.sub", rate(s.read), rate(s.write)), R::new(r.x + 80.0, y + 6.0, cw - 92.0, 18.0), 11.5, false, Al::R, fg);
             for (i, (c, used, all)) in s.disks.iter().take(n).enumerate() {
@@ -324,7 +336,7 @@ impl app::App {
         if b > 0.0 { y += b; }
         // 占用最多的应用
         let list = R::new(x0, y, cw, 34.0 + 6.0 * 24.0 + 4.0);
-        g.fill(list, g.soft(12.0), g.card());
+        draw_box(list, 14.0);
         g.text(t!("monitor.top"), R::new(list.x + 12.0, y + 7.0, 100.0, 20.0), 12.0, true, Al::L, fg2);
         for (i, t) in [t!("monitor.cpu"), t!("monitor.memory")].into_iter().enumerate() {
             let q = R::new(list.x + cw - 156.0 + i as f32 * 74.0, y + 6.0, 70.0, 22.0);
@@ -343,7 +355,7 @@ impl app::App {
         y += list.h + 8.0;
         for (i, (t, e)) in [(t!("monitor.taskmgr"), "taskmgr.exe"), (t!("monitor.resmon"), "resmon.exe")].into_iter().enumerate() {
             let q = R::new(x0 + i as f32 * (half + 8.0), y, half, 30.0);
-            g.fill(q, 15.0, g.card());
+            draw_box(q, 15.0);
             if over(q) { g.fill(q, 15.0, g.hover()); }
             g.text(t, q, 12.0, false, Al::C, fg);
             hits.push((q, Act::Launch(e.into(), String::new())));

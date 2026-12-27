@@ -185,6 +185,7 @@ pub enum Ev {
     Shell(u32, isize),
     Note(usize),
     Open(usize),
+    Bright(f32),
     Toast(isize),
     /// 在别的窗口的标题栏按钮上按下了鼠标 / 开始拖动别的窗口
     Press(isize),
@@ -295,7 +296,18 @@ unsafe extern "system" fn ctl_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             if wp.0 as u32 == SPI_SETWORKAREA.0 && APP_CTL.get() == Some(&(h.0 as isize)) { emit(Ev::TaskbarState); }
             if view::follows() { emit(Ev::Text) }
         }
-        WM_POWERBROADCAST => { emit(Ev::Power); return LRESULT(1); }
+        WM_POWERBROADCAST => {
+            if wp.0 as u32 == PBT_POWERSETTINGCHANGE && lp.0 != 0 {
+                let ps = &*(lp.0 as *const windows::Win32::System::Power::POWERBROADCAST_SETTING);
+                if ps.PowerSetting == windows::core::GUID::from_u128(0xaded5e82_b909_4619_9949_f5d71dac0bcb) && ps.DataLength >= 4 {
+                    let pct = u32::from_le_bytes(std::ptr::read_unaligned(ps.Data.as_ptr() as *const [u8; 4]));
+                    emit(Ev::Bright((pct.min(100) as f32) / 100.0));
+                    return LRESULT(1);
+                }
+            }
+            emit(Ev::Power);
+            return LRESULT(1);
+        }
         // 不阻止关机；先还原任务栏设置（系统关机/注销时不把截图写盘）
         WM_QUERYENDSESSION => return LRESULT(1),
         WM_ENDSESSION => { if wp.0 != 0 { shutdown_clean(false); } }
@@ -394,7 +406,7 @@ fn main() {
         }
         Some("--quit") => { if let Some(h) = find_ctl() { unsafe { let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)); } } return; }
         Some("--open") => {
-            let k = match args.get(1).map(|s| s.as_str()) { Some("control") => 1, Some("clock") => 2, Some("apps") => 3, Some("settings") => 4, Some("tray") => 5, Some("menu") => 6, Some("monitor") => 10, Some("about") => 11, Some("dockmenu") => 7, Some("preview") => 8, Some("dump") => 99, Some(n) if n.parse::<usize>().is_ok_and(|n| n > 1000) => n.parse().unwrap(), _ => 0 };
+            let k = match args.get(1).map(|s| s.as_str()) { Some("control") => 1, Some("clock") => 2, Some("apps") => 3, Some("settings") => 4, Some("tray") => 5, Some("menu") => 6, Some("monitor") => 10, Some("about") => 11, Some("wifi") => 12, Some("osd") => 13, Some("osdbright") => 14, Some("notes") => 9, Some("dockmenu") => 7, Some("preview") => 8, Some("dump") => 99, Some(n) if n.parse::<usize>().is_ok_and(|n| n > 1000) => n.parse().unwrap(), _ => 0 };
             if let Some(h) = find_ctl() { unsafe { let _ = PostMessageW(Some(h), WM_OPEN, WPARAM(k), LPARAM(0)); } }
             return;
         }

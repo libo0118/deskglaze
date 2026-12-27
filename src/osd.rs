@@ -1,20 +1,39 @@
-//! 在顶栏上滚动滚轮调音量时，鼠标旁边的小音量条。
-//! 有灵动岛并且开着音量提示时由岛显示，这里只补岛不显示的情况。窗口不抢焦点、鼠标穿透，过一会儿自己消失。
+//! 音量 / 亮度调节提示：
+//! 开启 mac_icons 时采用 macOS 15 经典的屏幕中下方圆角磨砂小方块 HUD（大号矢量图标 + 16 格刻度条）；
+//! 关闭 mac_icons 时保持原版顶栏滚轮小音量条。窗口不抢焦点、鼠标穿透，过一会儿自动消失。
 use crate::app::{App, T_OSD};
 use crate::gfx::{rgba, Al, Surface, R};
 
-/// 多久后消失（毫秒）；每滚一下重新计时
-const STAY: u32 = 1200;
-/// 音量条的大小、四周留给影子的空隙、离顶栏多远（逻辑像素）
+/// 多久后消失（毫秒）；每次按键或滚动重新计时
+const STAY: u32 = 1350;
+/// 原版顶栏小条尺寸与边距
 const SIZE: (f32, f32) = (216.0, 36.0);
 const EDGE: f32 = 6.0;
 const GAP: f32 = 6.0;
 
-/// 窗口左上角（逻辑坐标，含四周空隙）。x 是鼠标位置；bar 是顶栏上、下各占多高，顶栏在底部时向上放
+/// macOS 居中磨砂方块 HUD 尺寸与外阴影边距
+const MAC_BOX: f32 = 168.0;
+const MAC_EDGE: f32 = 16.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Osd {
+    Volume(f32, bool),
+    Bright(f32),
+}
+
+/// 原版窗口左上角（逻辑坐标，含四周空隙）
 fn spot(x: f32, (sw, sh): (f32, f32), bar: (f32, f32), low: bool) -> (f32, f32) {
     let l = (x - SIZE.0 / 2.0).min(sw - SIZE.0 - GAP).max(GAP);
     let t = if low { sh - bar.1 - GAP - SIZE.1 } else { bar.0 + GAP };
     (l - EDGE, t - EDGE)
+}
+
+/// macOS 15 居中偏下方块 HUD 左上角（逻辑坐标，含四周投影边距），确保高于 Dock
+fn mac_spot((sw, sh): (f32, f32), floor: f32) -> (f32, f32) {
+    let x = ((sw - MAC_BOX) / 2.0).max(8.0);
+    // 屏幕底部偏上约 24% 处（经典 macOS 位置），并保证不与 Dock 重叠
+    let y = (sh * 0.74 - MAC_BOX / 2.0).min(sh - floor - MAC_BOX - 28.0).max(48.0);
+    (x - MAC_EDGE, y - MAC_EDGE)
 }
 
 impl App {
@@ -26,8 +45,18 @@ impl App {
         if !self.home(|a| a.isle_volume()) { self.volume_osd(now); }
     }
 
-    /// 在当前这块屏的顶栏旁边显示音量
+    /// 显示音量提示
     pub fn volume_osd(&mut self, (v, mute): (f32, bool)) {
+        self.show_osd(Osd::Volume(v, mute));
+    }
+
+    /// 显示亮度提示
+    pub fn bright_osd(&mut self, v: f32) {
+        self.show_osd(Osd::Bright(v));
+    }
+
+    /// 统一渲染 OSD（mac_icons 开启时用居中磨砂小方块 HUD，否则用顶栏小条）
+    pub fn show_osd(&mut self, kind: Osd) {
         let s = self.scale;
         if self.osd.as_ref().is_none_or(|o| o.scale != s) {
             let Ok(o) = Surface::bare(crate::SURF_CLASS, false, s) else { return };
@@ -35,15 +64,78 @@ impl App {
             self.osd = Some(o);
         }
         let q = self.screen;
-        let x = (crate::dock::cursor_pt().0 - q.left) as f32 / s;
-        let (x, y) = spot(x, ((q.right - q.left) as f32 / s, (q.bottom - q.top) as f32 / s), (self.cfg.bar_top(), self.cfg.bar_bot()), self.cfg.low());
-        let Some(o) = &mut self.osd else { return };
+        let (sw, sh) = ((q.right - q.left) as f32 / s, (q.bottom - q.top) as f32 / s);
         let px = |v: f32| (v * s).round() as i32;
+
+        if self.cfg.mac_icons {
+            let floor = self.floor(true);
+            let (x, y) = mac_spot((sw, sh), floor);
+            let Some(o) = &mut self.osd else { return };
+            let full = MAC_BOX + 2.0 * MAC_EDGE;
+            o.place(q.left + px(x), q.top + px(y), px(full), px(full));
+            o.draw(&self.g, |g| {
+                let r = R::new(MAC_EDGE, MAC_EDGE, MAC_BOX, MAC_BOX);
+                let rad = 22.0;
+                // 柔和外阴影 + macOS 15 磨砂玻璃卡片底板 + 1px 高光描边
+                g.fill(R::new(r.x, r.y + 4.0, r.w, r.h), rad, rgba(0x000000, if g.dark { 0.34 } else { 0.14 }));
+                let bg = if g.dark { rgba(0x26262A, 0.86) } else { rgba(0xF2F2F7, 0.88) };
+                let rim = if g.dark { rgba(0xFFFFFF, 0.20) } else { rgba(0xFFFFFF, 0.82) };
+                g.fill(r, rad, bg);
+                g.stroke(r.inset(0.5), rad - 0.5, rim, 1.0);
+
+                let fg = if g.dark { rgba(0xFFFFFF, 0.94) } else { rgba(0x1C1C1E, 0.86) };
+                let ir = R::new(r.x + (r.w - 68.0) / 2.0, r.y + 34.0, 68.0, 68.0);
+                let fill_ratio = match kind {
+                    Osd::Volume(v, mute) => {
+                        crate::mac_icons::volume(g, ir, Some((v, mute)), fg);
+                        if mute { 0.0 } else { v.clamp(0.0, 1.0) }
+                    }
+                    Osd::Bright(v) => {
+                        crate::mac_icons::sun(g, ir, fg);
+                        v.clamp(0.0, 1.0)
+                    }
+                };
+
+                // 经典 macOS 16 格水平刻度条（含平滑小数格渐变）
+                let segs = 16usize;
+                let gap = 1.6;
+                let bar_w = r.w - 36.0;
+                let bar_h = 7.0;
+                let bx = r.x + 18.0;
+                let by = r.y + r.h - 28.0;
+                // 外凹槽微底色
+                g.fill(R::new(bx - 2.0, by - 2.0, bar_w + 4.0, bar_h + 4.0), 3.0, rgba(0x000000, if g.dark { 0.24 } else { 0.08 }));
+                let sw_seg = (bar_w - gap * (segs - 1) as f32) / segs as f32;
+                let active = fill_ratio * segs as f32;
+                let empty_c = if g.dark { rgba(0xFFFFFF, 0.14) } else { rgba(0x000000, 0.12) };
+                for i in 0..segs {
+                    let sx = bx + i as f32 * (sw_seg + gap);
+                    let sr = R::new(sx, by, sw_seg, bar_h);
+                    g.fill(sr, 1.4, empty_c);
+                    let f = (active - i as f32).clamp(0.0, 1.0);
+                    if f > 0.02 {
+                        g.fill(R::new(sx, by, (sw_seg * f).max(1.5), bar_h), 1.4, fg);
+                    }
+                }
+            });
+            self.timer(T_OSD, STAY);
+            return;
+        }
+
+        // 原版顶栏小条模式
+        let (v, mute) = match kind { Osd::Volume(v, m) => (v, m), Osd::Bright(v) => (v, false) };
+        let cx = (crate::dock::cursor_pt().0 - q.left) as f32 / s;
+        let (x, y) = spot(cx, (sw, sh), (self.cfg.bar_top(), self.cfg.bar_bot()), self.cfg.low());
+        let Some(o) = &mut self.osd else { return };
         o.place(q.left + px(x), q.top + px(y), px(SIZE.0 + 2.0 * EDGE), px(SIZE.1 + 2.0 * EDGE));
         o.draw(&self.g, |g| {
             let r = R::new(EDGE, EDGE, SIZE.0, SIZE.1);
             g.lifted(r, 10.0, 1.0);
-            g.glyph(crate::bar::vol_glyph(Some((v, mute))), R::new(r.x + 10.0, r.y, 22.0, r.h), 14.0, g.fg());
+            let glyph = match kind {
+                Osd::Volume(..) => crate::bar::vol_glyph(Some((v, mute))),
+                Osd::Bright(_) => 0xE706,
+            };
+            g.glyph(glyph, R::new(r.x + 10.0, r.y, 22.0, r.h), 14.0, g.fg());
             let b = R::new(r.x + 42.0, r.y + r.h / 2.0 - 3.0, r.w - 100.0, 6.0);
             g.fill(b, 3.0, g.track());
             let n = if mute || v <= 0.0 { 0.0 } else { (b.w * v).max(6.0) };
@@ -62,10 +154,15 @@ mod tests {
     fn stays_on_screen_beside_the_bar() {
         let (screen, w) = ((1920.0, 1080.0), SIZE.0);
         assert_eq!(spot(960.0, screen, (30.0, 0.0), false), (960.0 - w / 2.0 - EDGE, 30.0 + GAP - EDGE));
-        // 鼠标在两端时不伸出屏幕
         assert_eq!(spot(0.0, screen, (30.0, 0.0), false).0, GAP - EDGE);
         assert_eq!(spot(1919.0, screen, (30.0, 0.0), false).0 + EDGE + w, 1920.0 - GAP);
-        // 顶栏在底部：放在它上面
         assert_eq!(spot(960.0, screen, (0.0, 40.0), true).1 + EDGE + SIZE.1, 1080.0 - 40.0 - GAP);
+    }
+
+    #[test]
+    fn mac_hud_centered_above_dock() {
+        let (x, y) = mac_spot((2194.0, 1234.0), 80.0);
+        assert!((x + MAC_EDGE + MAC_BOX / 2.0 - 1097.0).abs() < 0.5);
+        assert!(y + MAC_EDGE + MAC_BOX <= 1234.0 - 80.0 - 20.0);
     }
 }

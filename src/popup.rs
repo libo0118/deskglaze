@@ -118,7 +118,7 @@ pub enum Act {
     /// 设置窗口：0 关闭 1 最小化 2 最大化；拖边调大小（1 左 2 右 4 上 8 下）；小节；搜索结果
     Win(u8), WinMove, WinSize(u8), Sec(usize), Jump(usize), FindClear, /** 在线更新：0 检查 1 下载 2 安装 */ Update(u8), /** 反馈问题，见 feedback.rs */ Bug(u8),
     /// 打开设置的某一页；控制中心模块开关、排序、恢复；应用面板样式；倒计时等灵动岛操作
-    Goto(usize), Ctl(u8), CtlMove(u8, i32), CtlReset, Monitor, About, AboutCopy(String), Spotlight, /** 方案：(第几个, 是否保存) */ Slot(u8, bool), AppsView(u8), AppsViews, AppsSort(u8), AppsSortMenu, Layout(usize), IconDir, IconReset, Isle(crate::island::Do),
+    Goto(usize), Ctl(u8), CtlMove(u8, i32), CtlReset, Monitor, BackControl, About, AboutCopy(String), Spotlight, /** 方案：(第几个, 是否保存) */ Slot(u8, bool), AppsView(u8), AppsViews, AppsSort(u8), AppsSortMenu, Layout(usize), IconDir, IconReset, Isle(crate::island::Do),
     /** 面板里的动作 */ Ui(String), /** 开关、分段：(动作, 新的值) */ UiSet(String, String), /** 紧凑下拉选项菜单：(动作, 选项, 当前值) */ UiDrop(String, Vec<String>, String), /** 滑块 */ UiSlide(String), /** 画布：(动作, 位置, 倍数) */ UiAt(String, R, f32), /** 点了插件的提醒 */ PlugOpen(String), /** 插件前移 / 后移 */ PlugShift(String, i32), /** 按住拖动，给插件排序 */ PlugGrip(String), /** 允许 / 不许上灵动岛 */ IsleAllow(String), /** 这个应用的播放 / 进度不上灵动岛，再点一次恢复：(是进度, 应用, 显示名) */ IsleHush(bool, String, String), /** 岛上的活动前移 / 后移 */ IsleShift(String, i32), PlugPage(String), PlugSet(String, String), PlugSlide(String), PlugFocus(String), PlugReset, StoreGet(String), StoreList, /** 商店里选分类 */ StoreTab(String), /** 插件页只看哪一类 */ PlugKind(String), StoreClear, PlugDrop(String),
     /** 某块屏上的顶栏（假）/ Dock（真） */ Screen(String, bool), /** 托盘、灵动岛、通知放在哪块屏 */ Home(String),
 }
@@ -805,6 +805,9 @@ impl App {
             4 => self.toggle(Kind::Settings, At::Center),
             10 => self.open_monitor(At::BelowRight(w - 8.0)),
             11 => self.toggle(Kind::About, At::Center),
+            12 => self.wifi_do(&crate::wifi::Do::Open),
+            13 => self.volume_osd((0.68, false)),
+            14 => self.bright_osd(0.75),
             5 => self.toggle(Kind::Tray, At::BelowRight(w - 300.0)),
             6 => { let m = self.system_menu(); self.toggle(Kind::Menu(m), At::Below(8.0)) }
             7 | 8 => {
@@ -1094,6 +1097,7 @@ impl App {
     }
     pub fn open_notes(&mut self) {
         notify::send(notify::Cmd::Sync);
+        if self.cfg.mac_icons { self.info_async(); }
         let w = (self.screen.right - self.screen.left) as f32 / self.scale;
         self.toggle(Kind::Notes, At::BelowRight(w - 8.0));
     }
@@ -1464,20 +1468,40 @@ impl App {
                 (total_w, ch + 2.0 * PREV_OUT, 0.0)
             }
             Kind::Toast(n) => {
-                let r = R::new(M, M, 340.0, 74.0);
+                let r = R::new(M, M, 344.0, 76.0);
+                let mac = self.cfg.mac_icons;
+                if mac {
+                    let rad = self.pop_rad(&p.kind);
+                    let rim = if g.dark { rgba(0xFFFFFF, 0.18) } else { rgba(0xFFFFFF, 0.78) };
+                    g.stroke(r.inset(0.5), (rad - 0.5).max(1.0), rim, 1.0);
+                }
                 hits.push((r, n.act()));
-                let q = R::new(M + 14.0, M + 17.0, 40.0, 40.0);
+                let q = R::new(M + 14.0, M + 18.0, 40.0, 40.0);
                 match (self.icons.note(n.id), if n.plug().is_some() { None } else { self.note_pic(n) }) {
-                    (Some((b, round)), _) => g.image_round(&b, q, if round { q.w / 2.0 } else { 9.0 }),
+                    (Some((b, round)), _) => g.image_round(&b, q, if round { q.w / 2.0 } else { 10.0 }),
                     (_, Some(b)) => g.image(&b, q, 1.0),
                     _ => { g.fill(q, 10.0, g.accent); g.glyph(self.note_icon(n), q, 19.0, white); }
                 }
-                g.text(&n.app, R::new(M + 66.0, M + 9.0, 230.0, 16.0), 11.0, false, Al::L, fg2);
-                g.text(&n.title, R::new(M + 66.0, M + 25.0, 258.0, 20.0), 13.0, true, Al::L, fg);
-                g.text(&n.body.replace(['\n', '\r'], " "), R::new(M + 66.0, M + 44.0, 258.0, 20.0), 12.5, false, Al::L, fg);
-                let c = R::new(M + 312.0, M + 6.0, 20.0, 20.0);
-                if r.has(mx, my) { g.glyph(0xE711, c, 9.0, fg2); hits.push((c, if n.plug().is_some() { Act::None } else { Act::NoteDel(n.id) })); }
-                (340.0, 74.0, 0.0)
+                g.text(&n.app, R::new(M + 66.0, M + 10.0, 210.0, 16.0), 11.0, false, Al::L, fg2);
+                if mac { g.text(t!("notes.now"), R::new(M + 280.0, M + 10.0, 50.0, 16.0), 11.0, false, Al::R, fg2); }
+                g.text(&n.title, R::new(M + 66.0, M + 26.0, 262.0, 20.0), 13.0, true, Al::L, fg);
+                g.text(&n.body.replace(['\n', '\r'], " "), R::new(M + 66.0, M + 45.0, 262.0, 20.0), 12.5, false, Al::L, fg);
+                if r.has(mx, my) {
+                    if mac {
+                        let c = R::new(M + 5.0, M + 5.0, 20.0, 20.0);
+                        let chov = c.has(mx, my);
+                        let bg = if chov { rgba(0xFF453A, 1.0) } else if g.dark { rgba(0x3A3A3E, 0.95) } else { rgba(0xF5F5F7, 0.96) };
+                        g.circle(c.x + 10.0, c.y + 10.0, 9.5, bg);
+                        if !chov { g.stroke(c.inset(0.5), 9.5, if g.dark { rgba(0xFFFFFF, 0.24) } else { rgba(0x000000, 0.14) }, 0.8); }
+                        crate::mac_icons::close_x(g, c, if chov { white } else { fg }, 1.4);
+                        hits.push((c, if n.plug().is_some() { Act::None } else { Act::NoteDel(n.id) }));
+                    } else {
+                        let c = R::new(M + 314.0, M + 6.0, 20.0, 20.0);
+                        g.glyph(0xE711, c, 9.0, fg2);
+                        hits.push((c, if n.plug().is_some() { Act::None } else { Act::NoteDel(n.id) }));
+                    }
+                }
+                (344.0, 76.0, 0.0)
             }
         }
     }
@@ -1629,7 +1653,9 @@ impl App {
             mac_card(g, b, rad);
             if b.has(mx, my) { g.fill(b, rad, g.hover()); }
             let ir = R::new(b.x + (b.w - 19.0) / 2.0, b.y + (b.h - 36.0) / 2.0, 19.0, 19.0);
-            if !crate::mac_icons::draw_ctl(g, id, ir, g.fg()) {
+            let drawn = plug.is_some_and(|pl| !pl.bar.mac_icon.is_empty() && crate::mac_icons::draw_named(g, &pl.bar.mac_icon, ir, g.fg()))
+                || crate::mac_icons::draw_ctl(g, id, ir, g.fg());
+            if !drawn {
                 g.glyph(ic, R::new(b.x, ir.y - 2.0, b.w, 23.0), 16.0, g.fg());
             }
             g.text(name, R::new(b.x + 2.0, ir.y + 23.0, b.w - 4.0, 15.0), 10.5, false, Al::C, g.fg2());
@@ -2699,6 +2725,13 @@ impl App {
             Act::Ui(x) => { let x = x.clone(); return self.panel_act(&x); }
             Act::PlugCtl(id) => {
                 let id = id.clone();
+                if let Some(click) = self.plugins.list.iter().find(|p| p.id == id && p.js.is_empty() && !p.click.is_empty()).map(|p| p.click.clone()) {
+                    self.close_pop();
+                    if !self.trigger_custom_action(&click, None) {
+                        tasks::launch(click.strip_prefix("open:").unwrap_or(&click).trim(), "");
+                    }
+                    return;
+                }
                 let e = self.plugins.list.iter_mut().find(|p| p.id == id).and_then(|p| p.ctl.as_mut());
                 // 开关先亮起来，插件随后会给出真正的状态
                 let (act, t) = match e { Some(e) => { if let Some(on) = &mut e.on { *on = !*on; } (e.act.clone(), e.on.map_or("", |on| if on { "1" } else { "0" })) } None => (String::new(), "") };
@@ -2831,6 +2864,15 @@ impl App {
                 let at = match &self.pop { Some(Popup { kind: Kind::Control, at, .. }) => *at, _ => At::BelowRight(w - 8.0) };
                 self.close_pop();
                 return self.open_monitor(at);
+            }
+            Act::BackControl => {
+                let w = (self.screen.right - self.screen.left) as f32 / self.scale;
+                let at = match &self.pop {
+                    Some(Popup { kind: Kind::Monitor | Kind::Notes | Kind::Wifi, at, .. }) => *at,
+                    _ => At::BelowRight(w - 8.0),
+                };
+                self.close_pop();
+                return self.open_control(at);
             }
             Act::About => {
                 self.close_pop();

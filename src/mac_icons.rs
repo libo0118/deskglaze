@@ -326,7 +326,7 @@ fn bluetooth(g: &Gfx, r: R, c: C) {
     ], false, c, sw);
 }
 
-fn sun(g: &Gfx, r: R, c: C) {
+pub fn sun(g: &Gfx, r: R, c: C) {
     let s = r.w.min(r.h).max(10.0);
     let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
     let sw = (s * 0.085).max(1.0);
@@ -345,7 +345,7 @@ fn power_sym(g: &Gfx, r: R, c: C) {
     g.line_round(cx, cy - s * 0.36, cx, cy - s * 0.02, c, sw);
 }
 
-fn lock_sym(g: &Gfx, r: R, c: C) {
+pub fn lock_sym(g: &Gfx, r: R, c: C) {
     let s = r.w.min(r.h).max(10.0);
     let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
     let sw = (s * 0.09).max(1.1);
@@ -535,6 +535,160 @@ pub fn mac_device(g: &Gfx, r: R, dark: bool) {
     g.fill(lip, 1.1, if dark { rgba(0x383B42, 0.85) } else { rgba(0x9AA0AA, 0.75) });
 }
 
+
+/// Wi-Fi 分级信号扇弧（1..=4 格），用于控制中心 Wi-Fi 二级列表
+pub fn wifi_bars(g: &Gfx, r: R, bars: u8, c: C) {
+    if g.dry.get() { return; }
+    let s = r.w.min(r.h);
+    let cx = r.x + r.w / 2.0;
+    let cy = r.y + r.h / 2.0 + s * 0.30;
+    let sw = (s * 0.115).clamp(1.25, 2.2);
+    let dim = C { a: c.a * 0.28, ..c };
+    let lvl = bars.clamp(1, 4);
+    g.circle(cx, cy, (s * 0.088).max(1.1), c);
+    g.arc_round(cx, cy, s * 0.25, -135.0, -45.0, if lvl >= 2 { c } else { dim }, sw);
+    g.arc_round(cx, cy, s * 0.44, -135.0, -45.0, if lvl >= 3 { c } else { dim }, sw);
+    g.arc_round(cx, cy, s * 0.63, -135.0, -45.0, if lvl >= 4 { c } else { dim }, sw);
+}
+
+/// 精致 SF 风格圆头左箭头（子面板返回按钮）
+pub fn chevron_left(g: &Gfx, r: R, c: C) {
+    if g.dry.get() { return; }
+    let s = r.w.min(r.h);
+    let cx = r.x + r.w / 2.0;
+    let cy = r.y + r.h / 2.0;
+    let sw = (s * 0.13).clamp(1.4, 2.2);
+    stroke_poly_round(g, &[
+        (cx + s * 0.14, cy - s * 0.28),
+        (cx - s * 0.16, cy),
+        (cx + s * 0.14, cy + s * 0.28),
+    ], false, c, sw);
+}
+
+/// 精致矢量关闭叉号（用于通知横幅与通知中心悬浮圆形关闭按钮）
+pub fn close_x(g: &Gfx, r: R, c: C, w: f32) {
+    if g.dry.get() { return; }
+    let s = r.w.min(r.h) * 0.26;
+    let cx = r.x + r.w / 2.0;
+    let cy = r.y + r.h / 2.0;
+    g.line_round(cx - s, cy - s, cx + s, cy + s, c, w);
+    g.line_round(cx + s, cy - s, cx - s, cy + s, c, w);
+}
+
+/// 通知中心「电池环形小组件」专用设备小图标（本机/鼠标/耳机/键盘/手柄）
+pub fn gear_kind(g: &Gfx, kind: crate::gear::Kind, r: R, c: C) {
+    if g.dry.get() { return; }
+    let s = r.w.min(r.h);
+    let cx = r.x + r.w / 2.0;
+    let cy = r.y + r.h / 2.0;
+    let sw = (s * 0.10).clamp(1.2, 1.8);
+    match kind {
+        crate::gear::Kind::Auto => {
+            // 笔记本电脑简笔轮廓
+            let w = s * 0.68;
+            let h = s * 0.46;
+            g.stroke(R::new(cx - w / 2.0, cy - h / 2.0 - s * 0.05, w, h), (s * 0.08).max(1.5), c, sw);
+            g.line_round(cx - w * 0.62, cy + h / 2.0 + s * 0.08, cx + w * 0.62, cy + h / 2.0 + s * 0.08, c, sw * 1.15);
+        }
+        crate::gear::Kind::Mouse => {
+            let w = s * 0.44;
+            let h = s * 0.68;
+            g.stroke(R::new(cx - w / 2.0, cy - h / 2.0, w, h), w / 2.0, c, sw);
+            g.line_round(cx, cy - h * 0.26, cx, cy - h * 0.04, c, sw);
+        }
+        crate::gear::Kind::Headset => {
+            g.arc_round(cx, cy + s * 0.04, s * 0.30, -180.0, 0.0, c, sw);
+            let ew = s * 0.15;
+            let eh = s * 0.28;
+            g.fill(R::new(cx - s * 0.36, cy + s * 0.02, ew, eh), ew / 2.0, c);
+            g.fill(R::new(cx + s * 0.36 - ew, cy + s * 0.02, ew, eh), ew / 2.0, c);
+        }
+        crate::gear::Kind::Keyboard => {
+            let w = s * 0.72;
+            let h = s * 0.44;
+            g.stroke(R::new(cx - w / 2.0, cy - h / 2.0, w, h), (s * 0.09).max(1.5), c, sw);
+            for i in -1..=1 {
+                g.circle(cx + i as f32 * s * 0.16, cy - s * 0.06, (s * 0.04).max(0.8), c);
+            }
+            g.line_round(cx - s * 0.16, cy + s * 0.09, cx + s * 0.16, cy + s * 0.09, c, sw);
+        }
+        crate::gear::Kind::Gamepad => {
+            let w = s * 0.72;
+            let h = s * 0.46;
+            g.stroke(R::new(cx - w / 2.0, cy - h / 2.0, w, h), h / 2.0, c, sw);
+            g.line_round(cx - s * 0.18, cy, cx - s * 0.08, cy, c, sw);
+            g.line_round(cx - s * 0.13, cy - s * 0.05, cx - s * 0.13, cy + s * 0.05, c, sw);
+            g.circle(cx + s * 0.13, cy - s * 0.04, (s * 0.045).max(0.9), c);
+            g.circle(cx + s * 0.20, cy + s * 0.04, (s * 0.045).max(0.9), c);
+        }
+    }
+}
+
+/// macOS 15 Dock 悬停带小尖角的无缝毛玻璃气泡（单路径描边，胶囊与三角尖角无接缝）
+/// pos: 0=底部Dock(尖角朝下), 1=左侧Dock(尖角朝左), 2=右侧Dock(尖角朝右)
+pub fn tooltip_bubble(g: &Gfx, b: R, rad: f32, pos: u8, arrow_at: f32, dark: bool) {
+    if g.dry.get() { return; }
+    let r = rad.min(b.w / 2.0).min(b.h / 2.0).max(4.0);
+    let ah = 5.5f32;
+    let aw = 5.5f32;
+    let build = |off_y: f32| -> Option<ID2D1Geometry> {
+        let x0 = b.x;
+        let y0 = b.y + off_y;
+        let x1 = b.x + b.w;
+        let y1 = b.y + b.h + off_y;
+        make_path(g, |s| unsafe {
+            let arc = |x: f32, y: f32| D2D1_ARC_SEGMENT {
+                point: Vector2 { X: x, Y: y },
+                size: D2D_SIZE_F { width: r, height: r },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            };
+            s.BeginFigure(Vector2 { X: x0 + r, Y: y0 }, D2D1_FIGURE_BEGIN_FILLED);
+            // 顶边 -> 右上角
+            s.AddLine(Vector2 { X: x1 - r, Y: y0 });
+            s.AddArc(&arc(x1, y0 + r));
+            // 右边（若右侧 Dock 则插入朝右尖角）
+            if pos == 2 {
+                let ay = arrow_at.clamp(y0 + r + aw, y1 - r - aw);
+                s.AddLine(Vector2 { X: x1, Y: ay - aw });
+                s.AddLine(Vector2 { X: x1 + ah, Y: ay });
+                s.AddLine(Vector2 { X: x1, Y: ay + aw });
+            }
+            s.AddLine(Vector2 { X: x1, Y: y1 - r });
+            s.AddArc(&arc(x1 - r, y1));
+            // 底边（底部 Dock 插入朝下尖角）
+            if pos == 0 {
+                let ax = arrow_at.clamp(x0 + r + aw, x1 - r - aw);
+                s.AddLine(Vector2 { X: ax + aw, Y: y1 });
+                s.AddLine(Vector2 { X: ax, Y: y1 + ah });
+                s.AddLine(Vector2 { X: ax - aw, Y: y1 });
+            }
+            s.AddLine(Vector2 { X: x0 + r, Y: y1 });
+            s.AddArc(&arc(x0, y1 - r));
+            // 左边（若左侧 Dock 则插入朝左尖角）
+            if pos == 1 {
+                let ay = arrow_at.clamp(y0 + r + aw, y1 - r - aw);
+                s.AddLine(Vector2 { X: x0, Y: ay + aw });
+                s.AddLine(Vector2 { X: x0 - ah, Y: ay });
+                s.AddLine(Vector2 { X: x0, Y: ay - aw });
+            }
+            s.AddLine(Vector2 { X: x0, Y: y0 + r });
+            s.AddArc(&arc(x0 + r, y0));
+            s.EndFigure(D2D1_FIGURE_END_CLOSED);
+        })
+    };
+    if let Some(sh) = build(1.4) {
+        g.path(&sh, rgba(0x000000, if dark { 0.34 } else { 0.12 }));
+    }
+    if let Some(p) = build(0.0) {
+        let fill = if dark { rgba(0x2C2C30, 0.94) } else { rgba(0xF6F6F9, 0.95) };
+        let rim = if dark { rgba(0xFFFFFF, 0.22) } else { rgba(0x000000, 0.11) };
+        g.path(&p, fill);
+        g.line_path(&p, rim, 0.85);
+    }
+}
+
 /// 供插件 `icon=mac:<name>` 使用
 pub fn draw_named(g: &Gfx, name: &str, r: R, c: C) -> bool {
     if g.dry.get() { return true; }
@@ -551,6 +705,7 @@ pub fn draw_named(g: &Gfx, name: &str, r: R, c: C) -> bool {
         "cpu" => cpu_sym(g, r, c),
         "pulse" => pulse(g, r, c),
         "sparkle" => sparkle(g, cx, cy, s, c),
+        "task" => task_sym(g, r, c),
         _ => return false,
     }
     true

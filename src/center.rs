@@ -59,9 +59,14 @@ impl App {
         let sh = (self.screen.bottom - self.screen.top) as f32 / self.scale;
         let room = sh - self.cfg.bar_top() - self.floor(true) - 18.0;
         // 玻璃只铺到可视区内
+        let mac = self.cfg.mac_icons;
         let card = |r: R, rad: f32, lo: f32, hi: f32| {
             if dry { return; }
             g.plate(r, rad, look);
+            if mac {
+                let rim = if g.dark { rgba(0xFFFFFF, 0.16) } else { rgba(0xFFFFFF, 0.72) };
+                g.stroke(r.inset(0.5), (rad - 0.5).max(1.0), rim, 0.9);
+            }
             let (t, b) = (r.y.max(lo), (r.y + r.h).min(hi));
             if b > t { self.cards.borrow_mut().push((R::new(r.x, t, r.w, b - t), rad.min((b - t) / 2.0))); }
         };
@@ -93,6 +98,59 @@ impl App {
         g.clip(Some(R::new(0.0, top - 4.0, W + 2.0 * M, bot - top + 4.0)));
         let vis = |r: R| { let (t, b) = (r.y.max(top), (r.y + r.h).min(bot)); (b > t).then(|| R::new(r.x, t, r.w, b - t)) };
         let over = |r: R| vis(r).is_some_and(|r| r.has(mx, my));
+        // macOS 15 环形电池小组件（本机 + 蓝牙 / 2.4G 外设电量，最多 4 格）
+        if mac {
+            let inf = crate::app::INFO.lock().unwrap().clone().unwrap_or_default();
+            let mut devs: Vec<(String, u8, bool, crate::gear::Kind)> = Vec::new();
+            if let Some((pct, ac)) = self.st.battery {
+                devs.push((t!("notes.this_pc").into(), pct, ac, crate::gear::Kind::Auto));
+            }
+            for item in inf.gear.iter().take(4usize.saturating_sub(devs.len())) {
+                devs.push((item.name.clone(), item.pct, item.charging, item.kind));
+            }
+            if !devs.is_empty() {
+                let wh = 90.0;
+                let wr = R::new(x, y, W, wh);
+                if y + wh > top && y < bot {
+                    card(wr, rad, top, bot);
+                    if over(wr) { g.fill(wr, rad, g.hover()); }
+                    let cols = 4usize;
+                    let pad_x = 12.0;
+                    let slot_w = (W - 2.0 * pad_x) / cols as f32;
+                    for (i, (name, pct, chg, kind)) in devs.iter().enumerate() {
+                        let cx = x + pad_x + i as f32 * slot_w + slot_w / 2.0;
+                        let cy = y + 32.0;
+                        let ring_c = if *pct <= 15 && !*chg {
+                            rgba(0xFF453A, 1.0)
+                        } else if *pct <= 25 && !*chg {
+                            rgba(0xFF9F0A, 1.0)
+                        } else {
+                            rgba(0x30D158, 1.0)
+                        };
+                        g.ring(cx, cy, 20.0, 4.2, 1.0, g.track());
+                        g.ring(cx, cy, 20.0, 4.2, (*pct as f32 / 100.0).clamp(0.02, 1.0), ring_c);
+                        crate::mac_icons::gear_kind(g, *kind, R::new(cx - 10.0, cy - 10.0, 20.0, 20.0), g.fg());
+                        if *chg {
+                            // 右下角微小绿色闪电标识
+                            let bx = cx + 14.0;
+                            let by = cy + 12.0;
+                            g.circle(bx, by, 6.5, rgba(0x30D158, 1.0));
+                            crate::mac_icons::bolt(g, bx, by, 8.5, rgba(0xFFFFFF, 1.0));
+                        }
+                        g.text(&format!("{pct}%"), R::new(cx - slot_w / 2.0, y + 56.0, slot_w, 16.0), 11.5, true, Al::C, g.fg());
+                        g.text(name, R::new(cx - slot_w / 2.0 + 2.0, y + 71.0, slot_w - 4.0, 15.0), 10.0, false, Al::C, g.fg2());
+                    }
+                    // 空白占位圆环（macOS Batteries Widget 经典 4 槽视觉平衡）
+                    for i in devs.len()..cols {
+                        let cx = x + pad_x + i as f32 * slot_w + slot_w / 2.0;
+                        let cy = y + 32.0;
+                        g.ring(cx, cy, 20.0, 4.2, 1.0, rgba(if g.dark { 0xFFFFFF } else { 0x000000 }, if g.dark { 0.08 } else { 0.05 }));
+                    }
+                    if let Some(q) = vis(wr) { hits.push((q, Act::BackControl)); }
+                }
+                y += wh + GAP;
+            }
+        }
         if !notify::allowed() {
             let r = R::new(x, y, W, 116.0);
             card(r, rad, top, bot);
@@ -157,7 +215,17 @@ impl App {
                     let (tx, tw) = (x + 64.0, W - 82.0);
                     if let Some(q) = vis(r) { hits.push((q, if more > 0 { Act::NoteGroup(key.clone()) } else { Act::NoteOpen(n.id, n.aumid.clone()) })); }
                     g.text(&n.app, R::new(tx, y + 9.0, tw - 84.0, 16.0), 11.0, false, Al::L, g.fg2());
-                    if hv {
+                    if hv && mac {
+                        // macOS 15 标志性左上角圆形关闭徽章
+                        let c = R::new(x + 6.0, y + 6.0, 20.0, 20.0);
+                        let chov = c.has(mx, my);
+                        let bg = if chov { rgba(0xFF453A, 1.0) } else if g.dark { rgba(0x3A3A3E, 0.94) } else { rgba(0xF5F5F7, 0.96) };
+                        g.circle(c.x + 10.0, c.y + 10.0, 9.5, bg);
+                        if !chov { g.stroke(c.inset(0.5), 9.5, if g.dark { rgba(0xFFFFFF, 0.22) } else { rgba(0x000000, 0.14) }, 0.8); }
+                        crate::mac_icons::close_x(g, c, if chov { rgba(0xFFFFFF, 1.0) } else { g.fg() }, 1.4);
+                        if let Some(q) = vis(c) { hits.push((q, if more > 0 { Act::NoteDelMany(v.iter().map(|n| n.id).collect()) } else { Act::NoteDel(n.id) })); }
+                        g.text(&crate::popup::ago(n.time), R::new(x + W - 92.0, y + 9.0, 78.0, 16.0), 11.0, false, Al::R, g.fg2());
+                    } else if hv {
                         let c = R::new(x + W - 34.0, y + 7.0, 22.0, 22.0);
                         g.fill(c, 11.0, if c.has(mx, my) { rgba(0xFF453A, 1.0) } else { g.track() });
                         g.glyph(0xE711, c, 8.5, if c.has(mx, my) { rgba(0xFFFFFF, 1.0) } else { g.fg() });

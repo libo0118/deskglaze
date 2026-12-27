@@ -912,16 +912,23 @@ impl App {
             };
             if let Some((i, t)) = tip {
                 let tw = g.width(&t, 13.0, false).min(if pos == 0 { 300.0 } else { 200.0 });
-                let cx = (rects[i].x + rects[i].w / 2.0).clamp(tw / 2.0 + 16.0, (w - tw / 2.0 - 16.0).max(tw / 2.0 + 16.0));
+                let icx = rects[i].x + rects[i].w / 2.0;
+                let icy = rects[i].y + rects[i].h / 2.0;
+                let cx = icx.clamp(tw / 2.0 + 16.0, (w - tw / 2.0 - 16.0).max(tw / 2.0 + 16.0));
                 let q = out(rects[i]);
+                let lift = if c.mac_icons { 40.0 } else { 36.0 };
                 let b = match pos {
-                    0 => R::new(cx - tw / 2.0 - 11.0, (rects[i].y - 36.0).max(2.0), tw + 22.0, 26.0),
+                    0 => R::new(cx - tw / 2.0 - 11.0, (rects[i].y - lift).max(2.0), tw + 22.0, 26.0),
                     1 => R::new(q.x + q.w + 14.0, q.y + q.h / 2.0 - 13.0, tw + 22.0, 26.0),
                     _ => R::new((q.x - 36.0 - tw).max(2.0), q.y + q.h / 2.0 - 13.0, tw + 22.0, 26.0),
                 };
-                let q = g.soft(8.0).min(13.0);
-                g.fill(b, q, if g.dark { rgba(0x323235, 0.96) } else { rgba(0xFAFAFC, 0.96) });
-                g.stroke(b.inset(0.5), q, if g.dark { rgba(0xFFFFFF, 0.20) } else { rgba(0, 0.10) }, 0.8);
+                let rad = g.soft(8.0).min(13.0);
+                if c.mac_icons {
+                    crate::mac_icons::tooltip_bubble(g, b, rad, pos, if pos == 0 { icx } else { icy }, g.dark);
+                } else {
+                    g.fill(b, rad, if g.dark { rgba(0x323235, 0.96) } else { rgba(0xFAFAFC, 0.96) });
+                    g.stroke(b.inset(0.5), rad, if g.dark { rgba(0xFFFFFF, 0.20) } else { rgba(0x000000, 0.10) }, 0.8);
+                }
                 g.text(&t, R::new(b.x + 11.0, b.y, tw + 1.0, b.h), 13.0, false, Al::L, g.fg());
             }
             #[cfg(feature = "shot")]
