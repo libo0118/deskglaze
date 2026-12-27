@@ -30,6 +30,7 @@ pub struct Now {
     /// 切歌时上一首放到了哪里：有的播放器（QQ 音乐）切歌后会把旧位置再报一次，不能当成新歌的进度
     old: Option<(f64, Instant)>,
     pub cover: Option<Pixels>,
+    cover_hash: u64,
     /// 换歌或封面更新时递增
     pub rev: u64,
     lyrics: Vec<(f64, String)>,
@@ -223,9 +224,28 @@ fn update(s: Option<&Session>, props: bool, song: &mut String, tx: &Sender<Msg>)
                 n.old = (here > 3.0).then(|| (here, Instant::now()));
                 if !moved || n.old.is_some() && (n.pos - here).abs() < 3.0 { n.pos = 0.0; }
             }
-            if fresh || n.cover.is_none() {
-                let c = p.Thumbnail().ok().and_then(|t| cover(&t));
-                if fresh || c.is_some() { n.tone = c.as_ref().map(|c| crate::wall::tone(&c.1)).unwrap_or(0); n.cover = c; n.rev += 1; }
+            // 播放器（如网易云）切歌时会分两次触发 MediaPropertiesChanged：先改歌名、稍后再换封面；
+            // 每次属性变化都核对缩略图字节哈希，变了才解码更新，没变不重复解码
+            match p.Thumbnail().ok().and_then(|t| cover_bytes(&t)) {
+                Some(b) => {
+                    let h = hash_bytes(&b);
+                    if n.cover.is_none() || h != n.cover_hash {
+                        let c = crate::tasks::image_bytes(&b, 128);
+                        if fresh || c.is_some() {
+                            n.tone = c.as_ref().map(|c| crate::wall::tone(&c.1)).unwrap_or(0);
+                            n.cover = c;
+                            n.cover_hash = if n.cover.is_some() { h } else { 0 };
+                            n.rev += 1;
+                        }
+                    }
+                }
+                None if fresh => {
+                    n.tone = 0;
+                    n.cover = None;
+                    n.cover_hash = 0;
+                    n.rev += 1;
+                }
+                None => {}
             }
             if fresh {
                 *song = key;
@@ -249,7 +269,7 @@ fn now_filetime() -> i64 {
     (f.dwHighDateTime as i64) << 32 | f.dwLowDateTime as i64
 }
 
-fn cover(r: &windows::Storage::Streams::IRandomAccessStreamReference) -> Option<Pixels> {
+fn cover_bytes(r: &windows::Storage::Streams::IRandomAccessStreamReference) -> Option<Vec<u8>> {
     use windows::Storage::Streams::*;
     let s = r.OpenReadAsync().ok()?.join().ok()?;
     let n = s.Size().ok()?;
@@ -258,7 +278,16 @@ fn cover(r: &windows::Storage::Streams::IRandomAccessStreamReference) -> Option<
     d.LoadAsync(n as u32).ok()?.join().ok()?;
     let mut b = vec![0u8; n as usize];
     d.ReadBytes(&mut b).ok()?;
-    crate::tasks::image_bytes(&b, 128)
+    Some(b)
+}
+
+fn hash_bytes(b: &[u8]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &x in b {
+        h ^= x as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 // ---------- 歌词 ----------

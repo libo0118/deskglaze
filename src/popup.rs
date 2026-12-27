@@ -111,13 +111,13 @@ pub enum Act {
     Pin(String), Unpin(String), /** 分组里的一个应用 */ Kid(String), /** 解散分组，或把一个移出来 */ Ungroup(String), Cmd(isize, u32), Sub(isize, isize, i32), Confirm(String, Box<Act>), Lock, Sleep, Hibernate, Shut(&'static str), Settings, Quit,
     EmptyBin, Vol, Mute, Bright, Wifi, Bt, /** 无线局域网面板 */ Wlan(crate::wifi::Do), Dark, Output(String), Media(u8), NoteOpen(u32, String), NoteDel(u32), NoteDelMany(Vec<u32>), NoteGroup(String), NoteMute(String), NoteClear, NoteAsk, Month(i32),
     App(String), PinApp(String, String), AppsTab(u8), /** 切换「选择常驻图标」 */ TrayEdit, /** 托盘图标常驻 / 收起，键见 Config::tray_key */ TrayKeep(String, bool), /** 恢复自动 */ TrayAuto, /** 应用面板的分组 */ Group(crate::launcher::Do), AppsJump(f32), AppsFocus, AppsClear, AppsHide(String), AppsUnhide, KindMenu(String), SetKind(String, u8), Toggle(&'static str), Slide(&'static str), Tray(isize, u32),
-    Tab(usize), Pick(&'static str, u8), Drop(&'static str, &'static [&'static str]), Accent(u32), Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), Place(u8, usize), /** 按住顶栏模块拖动 */ ModGrip(u8),
+    Tab(usize), Pick(&'static str, u8), Drop(&'static str, &'static [&'static str]), Accent(u32), Preset(usize), ClockFmt(&'static str), AppsKey(&'static str), HotkeyDrop(String), HotkeySet(String, String), Place(u8, usize), /** 按住顶栏模块拖动 */ ModGrip(u8),
     Plug(String), PlugRun(String), /** 插件菜单里交给脚本的动作 */ PlugAct(String, String), /** 复制文字 */ Copy(String), /** 点了控制中心里的插件 */ PlugCtl(String), /** 拖它的滑块 */ CtlSlide(String), PlugReload, PlugDir, PickIcon(String), ClearIcon(String), Reload,
     /// 设置窗口：0 关闭 1 最小化 2 最大化；拖边调大小（1 左 2 右 4 上 8 下）；小节；搜索结果
     Win(u8), WinMove, WinSize(u8), Sec(usize), Jump(usize), FindClear, /** 在线更新：0 检查 1 下载 2 安装 */ Update(u8), /** 反馈问题，见 feedback.rs */ Bug(u8),
     /// 打开设置的某一页；控制中心模块开关、排序、恢复；应用面板样式；倒计时等灵动岛操作
     Goto(usize), Ctl(u8), CtlMove(u8, i32), CtlReset, Monitor, /** 方案：(第几个, 是否保存) */ Slot(u8, bool), AppsView(u8), AppsViews, AppsSort(u8), AppsSortMenu, Layout(usize), IconDir, IconReset, Isle(crate::island::Do),
-    /** 面板里的动作 */ Ui(String), /** 开关、分段：(动作, 新的值) */ UiSet(String, String), /** 滑块 */ UiSlide(String), /** 画布：(动作, 位置, 倍数) */ UiAt(String, R, f32), /** 点了插件的提醒 */ PlugOpen(String), /** 插件前移 / 后移 */ PlugShift(String, i32), /** 按住拖动，给插件排序 */ PlugGrip(String), /** 允许 / 不许上灵动岛 */ IsleAllow(String), /** 这个应用的播放 / 进度不上灵动岛，再点一次恢复：(是进度, 应用, 显示名) */ IsleHush(bool, String, String), /** 岛上的活动前移 / 后移 */ IsleShift(String, i32), PlugPage(String), PlugSet(String, String), PlugSlide(String), PlugFocus(String), PlugReset, StoreGet(String), StoreList, /** 商店里选分类 */ StoreTab(String), /** 插件页只看哪一类 */ PlugKind(String), StoreClear, PlugDrop(String),
+    /** 面板里的动作 */ Ui(String), /** 开关、分段：(动作, 新的值) */ UiSet(String, String), /** 紧凑下拉选项菜单：(动作, 选项, 当前值) */ UiDrop(String, Vec<String>, String), /** 滑块 */ UiSlide(String), /** 画布：(动作, 位置, 倍数) */ UiAt(String, R, f32), /** 点了插件的提醒 */ PlugOpen(String), /** 插件前移 / 后移 */ PlugShift(String, i32), /** 按住拖动，给插件排序 */ PlugGrip(String), /** 允许 / 不许上灵动岛 */ IsleAllow(String), /** 这个应用的播放 / 进度不上灵动岛，再点一次恢复：(是进度, 应用, 显示名) */ IsleHush(bool, String, String), /** 岛上的活动前移 / 后移 */ IsleShift(String, i32), PlugPage(String), PlugSet(String, String), PlugSlide(String), PlugFocus(String), PlugReset, StoreGet(String), StoreList, /** 商店里选分类 */ StoreTab(String), /** 插件页只看哪一类 */ PlugKind(String), StoreClear, PlugDrop(String),
     /** 某块屏上的顶栏（假）/ Dock（真） */ Screen(String, bool), /** 托盘、灵动岛、通知放在哪块屏 */ Home(String),
 }
 
@@ -142,7 +142,7 @@ impl Kind {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum At { Below(f32), BelowRight(f32), /** 以 x 为中心，贴着顶栏 */ Mid(f32), /** 左右两侧的 Dock 旁边：(纵向中心, 离边距离, 右侧) */ Beside(f32, f32, bool), Above(f32, f32), Center, /** 通知位置：0 右上 1 中上 2 左上 3 右下 */ Corner(u8), /** 左上角 */ Free(f32, f32), /** 鼠标处，放不下时翻到另一侧 */ Point(f32, f32), /** 级联在父菜单某一行旁边：(父底板左, 父底板右, 该行顶) */ Side(f32, f32, f32) }
+pub enum At { Below(f32), BelowRight(f32), /** 以 x 为中心，贴着顶栏 */ Mid(f32), /** 左右两侧的 Dock 旁边：(纵向中心, 离边距离, 右侧) */ Beside(f32, f32, bool), Above(f32, f32), Center, /** 屏幕中上方（Spotlight 式悬浮） */ Spot, /** 通知位置：0 右上 1 中上 2 左上 3 右下 */ Corner(u8), /** 左上角 */ Free(f32, f32), /** 鼠标处，放不下时翻到另一侧 */ Point(f32, f32), /** 级联在父菜单某一行旁边：(父底板左, 父底板右, 该行顶) */ Side(f32, f32, f32) }
 
 /// 子菜单展开后，鼠标在别的行上停留多久（毫秒）才收起或切换
 const MENU_STAY: u32 = 320;
@@ -651,6 +651,9 @@ impl App {
         // 横幅与面板互不影响
         if !matches!(kind, Kind::Toast(_)) {
             if matches!(self.pop, Some(Popup { kind: Kind::Apps, .. })) { self.icons.apps_close(); }
+            if matches!(self.pop, Some(Popup { kind: Kind::Panel(_), .. })) {
+                self.panel_forget();
+            }
             self.cancel_menu_sub();
             self.pop = None;
             self.sub = None;
@@ -676,7 +679,7 @@ impl App {
         self.pop = Some(p);
         self.draw_pop();
         if quiet { crate::quiet::watch(true, self.ctl); }
-        else if !passive && !cfg!(feature = "shot") && self.tray_drag.is_none() { unsafe { let _ = SetForegroundWindow(h); } }
+        else if !passive && !cfg!(feature = "shot") && self.tray_drag.is_none() { unsafe { let _ = SetForegroundWindow(h); let _ = SetFocus(Some(h)); } }
         if matches!(self.pop, Some(Popup { kind: Kind::Apps, .. })) && self.cfg.apps_view == 2 && self.cfg.dock_on() { self.dock.surf.raise(); }
         self.apps_focus();
         self.dock.dirty = true;
@@ -696,7 +699,7 @@ impl App {
         self.timer(T_TRIM, 5000);
         if matches!(p.kind, Kind::Control | Kind::Monitor) { crate::monitor::stop(); }
         let (apps, front) = (matches!(p.kind, Kind::Apps), unsafe { GetForegroundWindow() } == p.surf.hwnd);
-        if let Kind::Panel(id) = &p.kind { self.plugins.hide(id); self.untimer(T_PANEL); let isle = self.live_pics(); self.icons.drop_pics(self.prefs.is_some(), &isle); }
+        if let Kind::Panel(id) = &p.kind { self.plugins.hide(id); self.untimer(T_PANEL); self.panel_forget(); let isle = self.live_pics(); self.icons.drop_pics(self.prefs.is_some(), &isle); }
         // 焦点还给原来的应用
         // 菜单里的操作针对这块屏最前面的窗口，焦点也还给它
         let to = if matches!(p.kind, Kind::Menu(_)) && self.front() != 0 { self.front() } else if self.is_prefs(p.from) && unsafe { IsWindowVisible(tasks::hw(p.from)) }.as_bool() { p.from } else { self.fg };
@@ -1082,6 +1085,7 @@ impl App {
                 At::Point(x, y) => (if x + w > sw - 6.0 { x - w - M } else { x - M }, if y + h > sh - 6.0 { (y - h - M).max(6.0 - M) } else { y - M }),
                 At::Side(pl, pr, py) => cascade_pos(pl, pr, py, w, h, sw, sh),
                 At::Center => ((sw - fw) / 2.0, (sh - fh) / 2.0),
+                At::Spot => ((sw - fw) / 2.0, (sh * 0.18).round() - M),
             }
         };
         let (x, y) = if let Some((l, t, r, b)) = apps_box {
@@ -2321,6 +2325,7 @@ impl App {
     }
 
     pub fn pop_key(&mut self, k: u16) {
+        let (panel_live, stale) = (self.panel_input_live().is_some(), self.panel_stale());
         let Some(p) = &mut self.pop else { return };
         match (VIRTUAL_KEY(k), &p.kind) {
             (VK_RETURN, Kind::Settings) if p.focus.as_deref() == Some(crate::settings::FIND) => { if !p.found.is_empty() { let i = p.sel; self.commit(); self.setting(Act::Jump(i)); } }
@@ -2357,8 +2362,59 @@ impl App {
             (VK_ESCAPE, Kind::Apps) if !p.query.is_empty() => { p.query.clear(); p.tab = 0; (p.scroll, p.sel, p.sel_all) = (0.0, 0, false); self.draw_pop(); }
             (VK_LEFT, Kind::Apps) if self.cfg.apps_view == 2 && p.query.is_empty() && p.folder.is_none() && crate::launcher::picking(p).is_none() && p.page.is_none() => { p.tab = p.tab.saturating_sub(1); self.draw_pop(); }
             (VK_RIGHT, Kind::Apps) if self.cfg.apps_view == 2 && p.query.is_empty() && p.folder.is_none() && crate::launcher::picking(p).is_none() && p.page.is_none() => { let mp = p.max as usize; p.tab = (p.tab + 1).min(mp); self.draw_pop(); }
-            (VK_BACK, Kind::Panel(_)) => { p.query.pop(); self.draw_pop(); }
-            (VK_RETURN, Kind::Panel(_)) => if !p.query.trim().is_empty() { if let Some(a) = self.panel_input() { self.panel_act(&a); } },
+            (VK_ESCAPE, Kind::Panel(_)) if panel_live && !p.query.is_empty() => {
+                p.query.clear();
+                (p.scroll, p.sel, p.sel_all) = (0.0, 0, false);
+                self.panel_input_send_now();
+                self.draw_pop();
+                self.apps_focus();
+            }
+            (VK_LEFT | VK_RIGHT, Kind::Panel(_)) if panel_live && p.sel_all => {
+                p.sel_all = false;
+                self.draw_pop();
+            }
+            (VK_BACK, Kind::Panel(_)) => {
+                if p.sel_all { p.query.clear(); p.sel_all = false; } else { p.query.pop(); }
+                if panel_live { (p.scroll, p.sel) = (0.0, 0); self.panel_input_queue(); }
+                self.draw_pop();
+                self.apps_focus();
+            }
+            (VK_DOWN | VK_UP, Kind::Panel(_)) if panel_live => {
+                let nav = self.panel_nav.borrow();
+                let n = nav.len();
+                if n == 0 { return; }
+                let cur = if p.sel == 0 { 1 } else { p.sel.min(n) };
+                let next = if k == VK_DOWN.0 { cur % n + 1 } else if cur <= 1 { n } else { cur - 1 };
+                let (yt, yb) = (nav[next - 1].y_top, nav[next - 1].y_bot);
+                drop(nav);
+                p.sel = next;
+                p.mouse = (-1.0, -1.0);
+                // 自动滚到选中行可见，并夹紧到可滚范围
+                let vh = (p.surf.h as f32 / self.scale - 2.0 * M - 20.0).max(60.0);
+                if yt < p.scroll { p.scroll = yt.max(0.0); }
+                else if yb > p.scroll + vh { p.scroll = (yb - vh).max(0.0); }
+                p.scroll = p.scroll.clamp(0.0, p.max.max(0.0));
+                self.draw_pop();
+            }
+            (VK_RETURN, Kind::Panel(_)) => {
+                if panel_live {
+                    if p.sel == 0 && stale {
+                        if self.panel_in.is_some() { self.panel_input_send_now(); self.draw_pop(); }
+                        return;
+                    }
+                    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+                    let idx = if p.sel > 0 { p.sel - 1 } else { 0 };
+                    let (has_row, picked) = {
+                        let nav = self.panel_nav.borrow();
+                        (nav.get(idx).is_some(), nav.get(idx).and_then(|n| if shift { n.aux.clone() } else { Some(n.act.clone()) }))
+                    };
+                    if let Some(a) = picked { return self.run(a); }
+                    if shift && has_row { return; }
+                    if !p.query.trim().is_empty() { if let Some(a) = self.panel_input() { self.panel_act(&a); } }
+                } else if !p.query.trim().is_empty() {
+                    if let Some(a) = self.panel_input() { self.panel_act(&a); }
+                }
+            }
             (VK_ESCAPE, Kind::Wifi) if p.page.is_some() => { p.page = None; p.query.clear(); self.draw_pop(); }
             (VK_BACK, Kind::Wifi) => { p.query.pop(); self.draw_pop(); }
             (VK_RETURN, Kind::Wifi) => self.wifi_do(&crate::wifi::Do::Join),
@@ -2432,11 +2488,14 @@ impl App {
             else if c >= 32 && c != 127 { if let Some(c) = char::from_u32(c as u32) { self.edit(|s| s.push(c)); } }
             return;
         }
-        if (c < 32 && c != 22 && c != 1) || c == 127 { return; }
+        if (c < 32 && c != 22 && c != 1 && c != 3) || c == 127 { return; }
         if matches!(self.pop, Some(Popup { kind: Kind::Wifi, .. })) { return self.wifi_type(c); }
         let typing = self.panel_input().is_some();
+        let live_panel = typing && self.panel_input_live().is_some();
+        let stale = live_panel && self.panel_stale();
         if let Some(p) = &mut self.pop {
             if matches!(p.kind, Kind::Apps) {
+                if c == 3 { return; }
                 if c == 1 {
                     p.sel_all = !p.query.is_empty();
                     self.draw_pop();
@@ -2452,9 +2511,26 @@ impl App {
                 p.sel = 0;
                 self.draw_pop();
                 self.apps_focus();
-            } else if typing && c != 1 {
+            } else if typing {
+                if c == 1 {
+                    if live_panel { p.sel_all = !p.query.is_empty(); self.draw_pop(); }
+                    return;
+                }
+                if c == 3 {
+                    if live_panel {
+                        if p.sel_all && !p.query.is_empty() {
+                            tasks::copy_text(&p.query);
+                        } else if p.sel > 0 || !stale {
+                            let idx = if p.sel > 0 { p.sel - 1 } else { 0 };
+                            let copy = self.panel_nav.borrow().get(idx).map(|n| n.copy.clone()).unwrap_or_default();
+                            if !copy.is_empty() { tasks::copy_text(&copy); }
+                        }
+                    }
+                    return;
+                }
+                if p.sel_all { p.query.clear(); p.sel_all = false; }
                 if c == 22 { p.query += &tasks::clip_text(); } else if let Some(c) = char::from_u32(c as u32) { p.query.push(c); }
-
+                if live_panel { (p.scroll, p.sel) = (0.0, 0); self.panel_input_queue(); }
                 self.draw_pop();
                 self.apps_focus();
             }
@@ -2480,7 +2556,27 @@ impl App {
                 self.plugins.act(self.ctl, &id, if act.is_empty() { "control" } else { &act }, t);
                 return self.draw_pop();
             }
-            Act::UiSet(x, v) => { let (x, v) = (x.clone(), v.clone()); return self.panel_set(&x, &v); }
+            Act::UiSet(x, v) => {
+                let (x, v) = (x.clone(), v.clone());
+                if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) {
+                    self.close_pop_ex(false);
+                    std::mem::swap(&mut self.pop, &mut self.sub);
+                    self.panel_set_ex(&x, &v, false);
+                    std::mem::swap(&mut self.pop, &mut self.sub);
+                    return;
+                }
+                return self.panel_set(&x, &v);
+            }
+            Act::UiDrop(act, opts, cur) => {
+                let Some(p) = &self.pop else { return };
+                let r = p.hit().map(|i| p.hits[i].0).unwrap_or_default();
+                let at = At::Point(
+                    (p.surf.x - self.screen.left) as f32 / self.scale + r.x,
+                    (p.surf.y - self.screen.top) as f32 / self.scale + r.y + r.h + 4.0,
+                );
+                let v = opts.iter().map(|opt| mi(opt, Act::UiSet(act.clone(), opt.clone())).check(opt == cur)).collect();
+                return self.open_sub_at(v, at);
+            }
             Act::UiAt(x, r, k) => {
                 let m = self.pop.as_ref().map_or((0.0, 0.0), |p| p.mouse);
                 let (x, v) = (x.clone(), format!("{:.0},{:.0}", (m.0 - r.x) / k, (m.1 - r.y) / k));
@@ -2604,8 +2700,23 @@ impl App {
                 let v = opts.iter().enumerate().map(|(i, s)| mi(crate::lang::tr(s), Act::Pick(k, i as u8)).check(cur == i)).collect();
                 return self.open_sub_at(v, at);
             }
-            Act::Pick(..) | Act::Plug(_) | Act::IsleAllow(_) | Act::IsleHush(..) | Act::Place(..) | Act::Screen(..) if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) => { self.close_pop(); return self.setting(a); }
-            Act::Ctl(_) | Act::CtlMove(..) | Act::CtlReset | Act::Slot(..) | Act::Layout(_) | Act::IconReset | Act::Tab(_) | Act::Sec(_) | Act::Jump(_) | Act::FindClear | Act::Pick(..) | Act::Accent(_) | Act::Preset(_) | Act::ClockFmt(_) | Act::AppsKey(_) | Act::Place(..) | Act::Plug(_) | Act::PlugReload | Act::Reload | Act::Win(_) | Act::PlugShift(..) | Act::IsleAllow(_) | Act::IsleHush(..) | Act::IsleShift(..) | Act::PlugPage(_) | Act::PlugSet(..) | Act::PlugFocus(_) | Act::PlugReset | Act::StoreGet(_) | Act::StoreList | Act::StoreTab(_) | Act::PlugKind(_) | Act::StoreClear | Act::PlugDrop(_) | Act::AppsUnhide | Act::Screen(..) | Act::Home(_) => return self.setting(a),
+            Act::HotkeyDrop(target) => {
+                let cur = self.cfg.hotkey_of(&target).to_string();
+                let Some(p) = &self.pop else { return };
+                let r = p.hit().map(|i| p.hits[i].0).unwrap_or_default();
+                let at = At::Point(
+                    (p.surf.x - self.screen.left) as f32 / self.scale + r.x,
+                    (p.surf.y - self.screen.top) as f32 / self.scale + r.y + r.h + 4.0,
+                );
+                let mut v: Vec<Mi> = crate::settings::PLUG_KEYS.iter().map(|(label, key)| mi(&crate::settings::hotkey_label(label), Act::HotkeySet(target.clone(), (*key).into())).check(cur.eq_ignore_ascii_case(key))).collect();
+                if !cur.is_empty() && !crate::settings::PLUG_KEYS.iter().any(|(_, k)| cur.eq_ignore_ascii_case(k)) {
+                    v.push(sep());
+                    v.push(mi(&cur, Act::HotkeySet(target.clone(), cur.clone())).check(true));
+                }
+                return self.open_sub_at(v, at);
+            }
+            Act::Pick(..) | Act::Plug(_) | Act::IsleAllow(_) | Act::IsleHush(..) | Act::Place(..) | Act::Screen(..) | Act::HotkeySet(..) if matches!(self.pop, Some(Popup { kind: Kind::Menu(_), .. })) => { self.close_pop(); return self.setting(a); }
+            Act::Ctl(_) | Act::CtlMove(..) | Act::CtlReset | Act::Slot(..) | Act::Layout(_) | Act::IconReset | Act::Tab(_) | Act::Sec(_) | Act::Jump(_) | Act::FindClear | Act::Pick(..) | Act::Accent(_) | Act::Preset(_) | Act::ClockFmt(_) | Act::AppsKey(_) | Act::HotkeySet(..) | Act::Place(..) | Act::Plug(_) | Act::PlugReload | Act::Reload | Act::Win(_) | Act::PlugShift(..) | Act::IsleAllow(_) | Act::IsleHush(..) | Act::IsleShift(..) | Act::PlugPage(_) | Act::PlugSet(..) | Act::PlugFocus(_) | Act::PlugReset | Act::StoreGet(_) | Act::StoreList | Act::StoreTab(_) | Act::PlugKind(_) | Act::StoreClear | Act::PlugDrop(_) | Act::AppsUnhide | Act::Screen(..) | Act::Home(_) => return self.setting(a),
             Act::Sub(..) => {
                 self.cascade_current(&a, false);
                 return;

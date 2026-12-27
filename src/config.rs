@@ -686,7 +686,13 @@ impl Config {
     }
     pub fn group_take(&mut self, name: &str, t: &str) { if let Some(g) = self.groups.iter_mut().find(|g| g.name == name) { g.items.retain(|x| x != t); } }
     pub fn kind_of(&self, t: &str) -> Option<u8> { self.kinds.iter().find(|k| k.0 == t).map(|k| k.1) }
-    pub fn apps_key(&self) -> &str { self.hotkeys.iter().find(|h| h.target == ":apps").map(|h| h.keys.as_str()).unwrap_or("") }
+    pub fn apps_key(&self) -> &str { self.hotkey_of(":apps") }
+    pub fn hotkey_of(&self, target: &str) -> &str { self.hotkeys.iter().find(|h| h.target == target).map(|h| h.keys.as_str()).unwrap_or("") }
+    pub fn set_hotkey(&mut self, target: &str, keys: &str) {
+        self.hotkeys.retain(|h| h.target != target);
+        let k = keys.trim();
+        if !k.is_empty() { self.hotkeys.push(Hotkey { keys: k.into(), target: target.into(), args: String::new() }); }
+    }
     /// 记下某个托盘图标常驻或收起
     pub fn set_tray_keep(&mut self, k: &str, on: bool) {
         self.trays.retain(|t| t.0 != k);

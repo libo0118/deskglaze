@@ -361,6 +361,9 @@ impl App {
     fn plug_piece(&self, i: usize) -> Option<Piece> {
         let (g, c, p) = (&self.g, &self.cfg, &self.plugins.list[i]);
         if p.place != crate::plugin::Place::Bar || !p.visible() { return None; }
+        if p.bar.box_w > 0.0 {
+            return Some(Piece { w: (p.bar.box_w + 8.0).min(328.0), hit: Hit::Plug(i), d: D::Plug(i) });
+        }
         let f = c.bar_font;
         let ic = if p.bar.icon != 0 || !p.bar.mac_icon.is_empty() { c.bar_icon + 5.0 } else { 0.0 };
         // 叠成两行的按较长的一行算
@@ -576,7 +579,7 @@ impl App {
             for &(x, from, to) in &pos {
                 let v = &row[n..n + to - from];
                 n += to - from;
-                let solo = |p: &Piece| matches!(p.d, D::Gap | D::Line | D::Win(..) | D::Slot);
+                let solo = |p: &Piece| matches!(p.d, D::Gap | D::Line | D::Win(..) | D::Slot) || matches!(p.d, D::Plug(i) if self.plugins.list.get(i).is_some_and(|q| q.bar.box_w > 0.0));
                 if c.bar_pill == 1 && !v.is_empty() && !v.iter().any(|p| matches!(p.0.d, D::Gap)) { pill(x, v.iter().map(|p| p.0.w).sum()); }
                 if c.bar_pill == 2 {
                     // 连着的任务图标、托盘图标算一块
@@ -695,6 +698,18 @@ impl App {
                         }
                         D::Plug(i) => {
                             let l = &plugins[*i].bar;
+                            if l.box_w > 0.0 {
+                                let box_r = R::new(x + 2.0, y + 4.0, p.w - 4.0, bh - 8.0);
+                                let rad_b = (box_r.h / 2.0).min(10.0);
+                                g.fill(box_r, rad_b, g.card());
+                                g.stroke(box_r.inset(0.4), (rad_b - 0.4).max(0.0), g.line(), 0.9);
+                                if b.hover.as_ref() == Some(&p.hit) { g.fill(box_r, rad_b, g.hover()); }
+                                let col = l.color.map(|k| rgba(k, 1.0)).unwrap_or_else(|| g.fg2());
+                                let mut tx = box_r.x + 10.0;
+                                if l.icon != 0 { g.glyph(l.icon, R::new(tx, box_r.y, c.bar_icon, box_r.h), (c.bar_icon - 1.5).max(10.0), col); tx += c.bar_icon + 6.0; }
+                                g.text(&l.text, R::new(tx, box_r.y, (box_r.x + box_r.w - 10.0 - tx).max(0.0), box_r.h), (f - 0.5).max(10.0), false, Al::L, col);
+                                continue;
+                            }
                             let col = l.color.map(|k| rgba(k, 1.0)).unwrap_or(fg);
                             let mut x = x + 7.0;
                             if !l.mac_icon.is_empty() {
@@ -998,7 +1013,10 @@ impl App {
                 }
             }
             Hit::Plug(i) if btn != 1 && self.plugins.list.get(i).is_some_and(|p| p.panel == "monitor") => self.open_monitor(At::BelowRight(r.x + r.w)),
-            Hit::Plug(i) if btn != 1 && self.plugins.list.get(i).is_some_and(|p| p.panel == "custom") => { let id = self.plugins.list[i].id.clone(); self.open_panel(&id, At::Mid(r.x + r.w / 2.0)) }
+            Hit::Plug(i) if btn != 1 && self.plugins.list.get(i).is_some_and(|p| p.panel == "custom") => {
+                let (id, at) = (self.plugins.list[i].id.clone(), if self.plugins.list[i].panel_float { At::Spot } else { At::Mid(r.x + r.w / 2.0) });
+                self.open_panel(&id, at)
+            }
             // 新写法里点一下可以直接做事；以前的插件照旧出菜单
             Hit::Plug(i) if btn != 1 && self.plugins.list.get(i).is_some_and(|p| (!p.js.is_empty() || !p.replaces.is_empty()) && !(p.bar.act.is_empty() && p.bar.open.is_empty())) => {
                 let p = &self.plugins.list[i];

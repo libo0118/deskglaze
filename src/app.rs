@@ -70,6 +70,8 @@ pub const T_UPDATE: usize = 40;
 pub const T_SAVE: usize = 42;
 /// 收起滚轮调音量时的音量条，见 osd.rs
 pub const T_OSD: usize = 43;
+/// 插件自定义面板的实时输入防抖
+pub const T_PANEL_IN: usize = 44;
 pub const CORNERS: [&str; 9] = ["corner.none", "corner.apps", "corner.control", "corner.notes", "corner.tasks", "corner.desktop", "corner.lock", "corner.monitor", "corner.search"];
 
 /// 图标加载线程的产出：(缓存键, 像素)
@@ -446,6 +448,12 @@ pub struct App {
     lift_at: Instant,
     /// 应用面板最近一帧的布局几何（用于分组拖拽、提示气泡与方向键导航）
     pub apps_geo: RefCell<crate::launcher::AppsGeo>,
+    /// 自定义实时面板最近一帧的可导航行与防抖输入
+    pub panel_nav: RefCell<Vec<crate::panel::PanelNav>>,
+    pub panel_in: Option<(String, String, String)>,
+    /// 最近告诉插件的文字；以及当时面板是第几版，插件给出新的一版之前，列表还是上一次搜索的
+    pub panel_sent: String,
+    pub panel_wait: Option<u32>,
     wheel: i32,
     /// 音乐条：该不该跳、是否还在动、上一帧的时刻，以及灵动岛上的小图层
     dance: bool,
@@ -657,7 +665,7 @@ impl App {
             pending_overlays: RefCell::default(),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, fit: Default::default(), at_corner: (0, 0),
-            plugins, hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
+            plugins, hot: 0, hot_bad: vec![], icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, osd: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], shots: HashMap::new(), shot_i: 0,
             g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
         };
@@ -744,14 +752,32 @@ impl App {
         self.hot_bad.clear();
         self.hot = self.cfg.hotkeys.len();
         let mut win = false;
+        let mut doubles: Vec<(u8, usize, bool, u64)> = vec![];
         for (i, h) in self.cfg.hotkeys.iter().enumerate() {
+            if let Some(m) = crate::winkey::parse_double(&h.keys) {
+                if doubles.iter().any(|d| d.0 == m) {
+                    log(&format!("快捷键冲突: {}", h.keys));
+                    self.hot_bad.push(h.keys.clone());
+                } else {
+                    use std::hash::{Hash, Hasher};
+                    let mut hs = std::collections::hash_map::DefaultHasher::new();
+                    (i + 1, &h.target, &h.args).hash(&mut hs);
+                    let vk = crate::winkey::double_vk(m).0 as u32;
+                    let via_hk = unsafe { RegisterHotKey(Some(self.ctl), i as i32 + 1, crate::winkey::double_mod(m) | MOD_NOREPEAT, vk) }.is_ok();
+                    if !via_hk { log(&format!("双击快捷键未能注册原生热键（将回退为消息投递）: {}", h.keys)); }
+                    doubles.push((m, i + 1, via_hk, hs.finish()));
+                }
+                continue;
+            }
             let key = sys::parse_hotkey(&h.keys);
             let ok = key.is_some_and(|(m, k)| unsafe { RegisterHotKey(Some(self.ctl), i as i32 + 1, HOT_KEY_MODIFIERS(m) | MOD_NOREPEAT, k) }.is_ok());
             if !ok { log(&format!("快捷键不可用: {}", h.keys)); self.hot_bad.push(h.keys.clone()); }
             win |= ok && key.is_some_and(|k| k.1 == crate::winkey::TAP.0 as u32);
         }
         // 离屏自检不碰键盘
-        crate::winkey::set(win && !cfg!(feature = "shot"), false);
+        let shot = cfg!(feature = "shot");
+        if shot { doubles.clear(); }
+        crate::winkey::configure(win && !shot, self.ctl.0 as isize, &doubles, false);
         admin::keys(win);
     }
     /// 快捷键打开插件面板：与点顶栏插件图标完全同一条路径（锚点、动画、toggle 语义一致）；
@@ -763,7 +789,7 @@ impl App {
         let w = (self.screen.right - self.screen.left) as f32 / self.scale;
         let r = self.bar.rect(&Hit::Plug(i));
         match self.plugins.list[i].panel.as_str() {
-            "custom" => { let at = if r.w > 0.0 { At::Mid(r.x + r.w / 2.0) } else { At::Mid(w / 2.0) }; self.open_panel(id, at) }
+            "custom" => { let at = if self.plugins.list[i].panel_float { At::Spot } else if r.w > 0.0 { At::Mid(r.x + r.w / 2.0) } else { At::Mid(w / 2.0) }; self.open_panel(id, at) }
             "monitor" => self.open_monitor(At::BelowRight(if r.w > 0.0 { r.x + r.w } else { w - 8.0 })),
             _ => log(&format!("插件没有面板，快捷键无事可做: {id}")),
         }
@@ -1018,7 +1044,7 @@ impl App {
         bar + if dock { self.dock.reserve(c) } else { 0.0 }
     }
     /// 各边要占的物理像素：左 上 右 下
-    fn edges(&self) -> [i32; 4] {
+    pub(crate) fn edges(&self) -> [i32; 4] {
         let c = &self.cfg;
         let px = |v: f32| (v * self.scale).round() as i32;
         let side = |p: u8| if c.dock_room() && c.dock_pos == p { px(self.dock.reserve(c)) } else { 0 };
@@ -1749,6 +1775,7 @@ impl App {
                 self.on_pop(|a| if a.pop.is_some() { a.draw_pop(); });
             }
             Ev::Timer(T_PANEL) => self.on_pop(|a| a.panel_tick()),
+            Ev::Timer(T_PANEL_IN) => self.on_pop(|a| a.panel_input_flush()),
             Ev::Timer(T_BEAT) => self.isle_beat(),
             Ev::Timer(T_UPDATE) => self.update_tick(),
             Ev::Timer(T_SAVE) => { self.untimer(T_SAVE); if self.cfg_unsaved { self.save_cfg(); } }

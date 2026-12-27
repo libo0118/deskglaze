@@ -42,6 +42,17 @@ const PAY_ALIPAY: &[u8] = include_bytes!("../assets/pay-alipay.png");
 const QR: f32 = 200.0;
 const ACCENTS: [u32; 8] = [0x0A84FF, 0x5E5CE6, 0xBF5AF2, 0xFF375F, 0xFF453A, 0xFF9F0A, 0x30D158, 0x8E8E93];
 const APP_KEYS: [(&str, &str); 5] = [("set.off", ""), ("set.hotkey.win", "win"), ("set.hotkey.alt", "alt+space"), ("Ctrl+`", "ctrl+`"), ("set.hotkey.ctrlalt", "ctrl+alt+space")];
+pub const PLUG_KEYS: [(&str, &str); 9] = [("set.off", ""), ("set.hotkey.dctrl", "double+ctrl"), ("set.hotkey.dalt", "double+alt"), ("set.hotkey.dshift", "double+shift"), ("set.hotkey.alt", "alt+space"), ("set.hotkey.ctrlalt", "ctrl+alt+space"), ("Ctrl+Shift+Space", "ctrl+shift+space"), ("Ctrl+Alt+K", "ctrl+alt+k"), ("Ctrl+Shift+K", "ctrl+shift+k")];
+pub fn hotkey_label(k: &str) -> String {
+    if k.is_empty() { return tr("set.off").into(); }
+    if let Some((label, _)) = PLUG_KEYS.iter().find(|(l, v)| *l == k || v.eq_ignore_ascii_case(k)) { return tr(label).into(); }
+    match k.to_ascii_lowercase().as_str() {
+        "win" => tr("set.hotkey.win").into(),
+        "ctrl+`" => "Ctrl+`".into(),
+        "double+win" => "Double Win".into(),
+        _ => k.into(),
+    }
+}
 
 /// bar 是顶栏的 (材质, 底色浓度)：1 毛玻璃 3 透明 4 纯色
 struct Preset { name: &'static str, note: &'static str, style: u8, alpha: f32, blur: f32, radius: f32, margin: f32, bar: (u8, f32), tile: bool, /** 图标配色、顶栏胶囊 */ look: u8, pill: u8, /** 配色 */ pal: u8 }
@@ -1477,10 +1488,43 @@ impl App {
         }
     }
 
+    fn hotkey_row(&self, r: &mut Rows, t: &str, target: &str) {
+        let cur = self.cfg.hotkey_of(target);
+        let text = hotkey_label(cur);
+        r.row();
+        let g = r.g;
+        r.label(t);
+        let b = R::new(r.e() - 170.0, r.y + 6.0, 170.0, 26.0);
+        g.fill(b, 13.0, g.track());
+        if r.over(b) { g.fill(b, 13.0, g.hover()); }
+        g.text(&text, R::new(b.x + 14.0, b.y, b.w - 38.0, b.h), 12.0, !cur.is_empty(), Al::L, g.fg());
+        g.glyph(0xE70D, R::new(b.x + b.w - 26.0, b.y, 20.0, b.h), 9.0, g.fg2());
+        r.hit(b, Act::HotkeyDrop(target.into()));
+        r.y += 38.0;
+        if !cur.is_empty() && self.hot_bad.iter().any(|k| k.eq_ignore_ascii_case(cur)) {
+            r.note(&t!("set.hotkey.bad", cur));
+        }
+    }
+
     fn tab_keys(&self, r: &mut Rows) {
         r.head(t!("set.hotkeys"));
         // 搜索结果里只留应用面板页的那一个
         if r.log.is_none() { self.apps_key(r); }
+        let plugs: Vec<(String, String)> = self.plugins.list.iter().filter(|p| p.on && p.panel == "custom").map(|p| (p.id.clone(), p.name.clone())).collect();
+        if !plugs.is_empty() {
+            r.head(t!("set.hotkey.plugins"));
+            for (id, name) in &plugs {
+                self.hotkey_row(r, name, &format!(":plugin:{id}"));
+            }
+            r.note(t!("set.hotkey.plugins.note"));
+        }
+        let others: Vec<_> = self.cfg.hotkeys.iter().filter(|h| h.target != ":apps" && !plugs.iter().any(|(id, _)| h.target == format!(":plugin:{id}"))).collect();
+        if !others.is_empty() {
+            r.head(t!("set.hotkey.custom"));
+            for h in others {
+                r.note(&format!("{} → {}", hotkey_label(&h.keys), h.target));
+            }
+        }
         r.note(t!("set.hotkey.note"));
         r.head(t!("set.hot"));
         for (t, k) in [(t!("set.hot.lt"), "hot_a"), (t!("set.hot.rt"), "hot_b"), (t!("set.hot.lb"), "hot_c"), (t!("set.hot.rb"), "hot_d")] { r.dropdown(t, k, &crate::app::CORNERS); }
@@ -1831,6 +1875,10 @@ impl App {
         if let Some(m) = (x.place == plugin::Place::Bar && !x.dresses()).then(|| crate::config::own(&x.id)).flatten() {
             let z = self.cfg.zone_of(m);
             r.seg(t!("set.plugins.where"), r.l(), &[t!("set.plugins.where.group"), t!("set.zone.left"), t!("set.zone.center"), t!("set.zone.right")], Some((z + 1) % 4), |i| Act::Place(m, (i + 3) % 4));
+            r.end();
+        }
+        if x.panel == "custom" {
+            self.hotkey_row(r, t!("set.hotkey.panel"), &format!(":plugin:{}", x.id));
             r.end();
         }
         if x.is_slot() && self.plugins.list.iter().filter(|q| q.on && q.is_slot()).count() > 1 {
@@ -2427,6 +2475,7 @@ impl App {
                 self.cfg.hotkeys.retain(|h| h.target != ":apps");
                 if !k.is_empty() { self.cfg.hotkeys.push(Hotkey { keys: k.into(), target: ":apps".into(), args: String::new() }); }
             }
+            Act::HotkeySet(target, k) => self.cfg.set_hotkey(&target, &k),
             Act::Place(m, z) => {
                 let is_slot = self.plugins.list.iter().any(|p| p.is_slot() && config::own(&p.id) == Some(m));
                 if is_slot && z == 2 && self.cfg.zone_of(m) != 2 {

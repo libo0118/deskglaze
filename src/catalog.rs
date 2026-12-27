@@ -15,7 +15,7 @@ use std::time::Duration;
 const BIG: usize = 24 << 20;
 /// 一个插件解压后总共最多多少；单个文件不另外限制
 const TOTAL: usize = 20 << 20;
-const PERMS: [&str; 6] = ["net", "run", "window", "media", "layer", "layout"];
+const PERMS: [&str; 7] = ["net", "run", "window", "media", "layer", "layout", "ipc"];
 const CAPS: [&str; 9] = ["js", "run", "external-open", "control", "replaces", "search", "theme", "slot", "icons"];
 
 #[derive(Clone, Debug, Deserialize)]

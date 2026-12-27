@@ -13,10 +13,31 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND,
+    ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ,
+    GENERIC_WRITE, HANDLE, HWND, LPARAM, LRESULT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FindClose, FindFirstFileW, FindNextFileW, ReadFile, WriteFile,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, OPEN_EXISTING,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WIN32_FIND_DATAW,
+};
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Pipes::{SetNamedPipeHandleState, WaitNamedPipeW, PIPE_READMODE_MESSAGE};
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateWaitableTimerExW, SetEvent, SetWaitableTimer, WaitForMultipleObjects,
+    CreateEventW, CreateWaitableTimerExW, GetCurrentProcessId, ResetEvent, SetEvent,
+    SetWaitableTimer, WaitForMultipleObjects, WaitForSingleObject,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
+    GetWindowThreadProcessId, MsgWaitForMultipleObjects, PeekMessageW, RegisterClassW,
+    SendMessageTimeoutW, TranslateMessage, HWND_MESSAGE, MSG, PM_REMOVE, QS_ALLINPUT,
+    SMTO_ABORTIFHUNG, WM_COPYDATA, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
 };
 
 const MEMORY: usize = 32 << 20;
@@ -30,6 +51,11 @@ const PUT: usize = 256 << 10;
 const FILE: usize = 1 << 20;
 const BODY: usize = 256 << 10;
 const NET: u64 = 1 << 20;
+/// 通用 WM_COPYDATA 请求/回复字节与超时上限
+const IPC_REQ: usize = 256 << 10;
+const IPC_REPLY: usize = 512 << 10;
+const IPC_MIN_MS: u32 = 50;
+const IPC_MAX_MS: u32 = 3000;
 /// 每个插件同时进行的联网和命令、排队的、定时器、一轮里的日志和提醒
 const JOBS: usize = 4;
 const WAIT: usize = 64;
@@ -37,6 +63,7 @@ const TIMERS: usize = 200;
 const SAYS: usize = 100;
 const SETS: usize = 64;
 const KEYS: [&str; 6] = ["bar", "sub", "menu", "ui", "island", "control"];
+const UI: usize = 3;
 
 fn tr(zh: &str, en: &str) -> String { if crate::lang::zh() { zh } else { en }.into() }
 fn cut(s: &str, n: usize) -> String { s.chars().take(n).collect() }
@@ -68,9 +95,344 @@ fn read(dir: &Path, name: &str) -> Result<String, String> {
 
 // ---------- 联网和命令 ----------
 
-enum Work { Run { cmd: String, secs: u32 }, Fetch { cfg: String, body: Option<String>, head: bool } }
+enum Work {
+    Run { cmd: String, secs: u32 },
+    Fetch { cfg: String, body: Option<String>, head: bool },
+    CopyData { class: String, title: Option<String>, dw_data: u64, data: Vec<u8>, reply_at: Option<usize>, reply_dw: Option<u64>, timeout_ms: u32, want_bytes: bool, expect_reply: bool },
+    Pipe { name: String, data: Vec<u8>, message_mode: bool, timeout_ms: u32, want_bytes: bool },
+    ListPipes { prefix: String },
+}
 struct Job { call: u32, work: Work }
 type Answer = Result<(u16, String), String>;
+
+// ---------- base64 与通用 WM_COPYDATA ----------
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+fn b64_encode(b: &[u8]) -> String {
+    let mut o = String::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let n = ((c[0] as u32) << 16) | ((*c.get(1).unwrap_or(&0) as u32) << 8) | (*c.get(2).unwrap_or(&0) as u32);
+        o.push(B64[((n >> 18) & 63) as usize] as char);
+        o.push(B64[((n >> 12) & 63) as usize] as char);
+        o.push(if c.len() > 1 { B64[((n >> 6) & 63) as usize] as char } else { '=' });
+        o.push(if c.len() > 2 { B64[(n & 63) as usize] as char } else { '=' });
+    }
+    o
+}
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+fn b64_decode(s: &str, max: usize) -> Result<Vec<u8>, String> {
+    if s.len() > max.saturating_mul(4) / 3 + 1024 {
+        return Err(tr("IPC 请求超过 256 KB", "IPC request exceeds 256 KB"));
+    }
+    let raw: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if raw.is_empty() { return Ok(vec![]); }
+    if raw.len() % 4 != 0 { return Err(tr("base64 长度不合法", "Invalid base64 length")); }
+    let est = raw.len() / 4 * 3;
+    if est > max + 2 { return Err(tr("IPC 请求超过 256 KB", "IPC request exceeds 256 KB")); }
+    let mut out = Vec::with_capacity(est);
+    for (i, c) in raw.chunks_exact(4).enumerate() {
+        let a = b64_val(c[0]).ok_or_else(|| tr("base64 字符不合法", "Invalid base64 character"))?;
+        let b = b64_val(c[1]).ok_or_else(|| tr("base64 字符不合法", "Invalid base64 character"))?;
+        let last = (i + 1) * 4 == raw.len();
+        out.push((a << 2) | (b >> 4));
+        if c[2] == b'=' {
+            if !last || c[3] != b'=' { return Err(tr("base64 填充不合法", "Invalid base64 padding")); }
+            break;
+        }
+        let d = b64_val(c[2]).ok_or_else(|| tr("base64 字符不合法", "Invalid base64 character"))?;
+        out.push(((b & 15) << 4) | (d >> 2));
+        if c[3] == b'=' {
+            if !last { return Err(tr("base64 填充不合法", "Invalid base64 padding")); }
+            break;
+        }
+        let e = b64_val(c[3]).ok_or_else(|| tr("base64 字符不合法", "Invalid base64 character"))?;
+        out.push(((d & 3) << 6) | e);
+    }
+    if out.len() > max { return Err(tr("IPC 请求超过 256 KB", "IPC request exceeds 256 KB")); }
+    Ok(out)
+}
+
+#[derive(Default)]
+struct IpcReply { want_dw: Option<u64>, got: Option<(u64, Vec<u8>, bool)> }
+thread_local! { static IPC_WAIT: RefCell<Option<IpcReply>> = const { RefCell::new(None) }; }
+
+unsafe extern "system" fn ipc_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if m == WM_COPYDATA && lp.0 != 0 {
+        let cds = &*(lp.0 as *const COPYDATASTRUCT);
+        let dw = cds.dwData as u64;
+        let accept = IPC_WAIT.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let Some(st) = slot.as_mut() else { return false };
+            if st.got.is_some() || st.want_dw.is_some_and(|w| w != dw) { return false; }
+            let len = cds.cbData as usize;
+            let (take, truncated) = if len > IPC_REPLY { (IPC_REPLY, true) } else { (len, false) };
+            let data = if take == 0 || cds.lpData.is_null() { vec![] } else { std::slice::from_raw_parts(cds.lpData as *const u8, take).to_vec() };
+            st.got = Some((dw, data, truncated));
+            true
+        });
+        return LRESULT(accept as isize);
+    }
+    DefWindowProcW(h, m, wp, lp)
+}
+
+fn wide_z(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
+fn ipc_class_name() -> Vec<u16> { wide_z("DeskGlazeJsIpc") }
+fn ipc_register() -> Result<(), String> {
+    static ONCE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| unsafe {
+        let name = ipc_class_name();
+        let hi = GetModuleHandleW(None).map_err(|e| e.to_string())?;
+        let wc = WNDCLASSW { lpfnWndProc: Some(ipc_proc), hInstance: hi.into(), lpszClassName: PCWSTR(name.as_ptr()), ..Default::default() };
+        if RegisterClassW(&wc) == 0 {
+            let err = GetLastError().0;
+            // ERROR_CLASS_ALREADY_EXISTS = 1410
+            if err != 1410 { return Err(format!("RegisterClassW: {err}")); }
+        }
+        Ok(())
+    }).clone()
+}
+fn ipc_clean(s: &str, name: &str, allow_empty: bool) -> Result<(), String> {
+    if !allow_empty && s.trim().is_empty() { return Err(tr(&format!("{name} 不能为空"), &format!("{name} cannot be empty"))); }
+    if s.chars().count() > 256 || s.chars().any(char::is_control) { return Err(tr(&format!("{name} 不合法"), &format!("Invalid {name}"))); }
+    Ok(())
+}
+static HOST_PID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+fn host_pid() -> Option<u32> {
+    *HOST_PID.get_or_init(|| std::env::var("DESKGLAZE_HOST_PID").ok().and_then(|s| s.parse::<u32>().ok()).filter(|&p| p != 0))
+}
+fn is_self_pid_with(tpid: u32, self_pid: u32, parent_pid: Option<u32>) -> bool {
+    tpid != 0 && (tpid == self_pid || parent_pid == Some(tpid))
+}
+fn copy_data(class: &str, title: Option<&str>, dw_data: u64, mut data: Vec<u8>, reply_at: Option<usize>, reply_dw: Option<u64>, timeout_ms: u32, want_bytes: bool, expect_reply: bool) -> Answer {
+    let cw = wide_z(class);
+    let tw = title.map(wide_z);
+    let target = unsafe { FindWindowW(PCWSTR(cw.as_ptr()), tw.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()))) }.ok().filter(|h| !h.0.is_null());
+    let Some(target) = target else {
+        return Ok((0, r#"{"found":false,"sent":false,"replied":false,"result":0,"error":0,"dwData":0,"text":"","b64":"","truncated":false}"#.into()));
+    };
+    let mut tpid = 0u32;
+    unsafe { GetWindowThreadProcessId(target, Some(&mut tpid)); }
+    #[cfg(not(test))]
+    let self_hit = is_self_pid_with(tpid, unsafe { GetCurrentProcessId() }, host_pid());
+    #[cfg(test)]
+    let self_hit = is_self_pid_with(tpid, unsafe { GetCurrentProcessId() }, host_pid()) && !class.starts_with("DeskGlazeIpcTest_");
+    if self_hit {
+        return Err(tr("禁止向宿主自身窗口发送 IPC 消息", "Cannot send IPC messages to the host process"));
+    }
+    ipc_register()?;
+    let cls = ipc_class_name();
+    let hwnd = unsafe {
+        let hi = GetModuleHandleW(None).map_err(|e| e.to_string())?;
+        CreateWindowExW(WINDOW_EX_STYLE(0), PCWSTR(cls.as_ptr()), PCWSTR::null(), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(hi.into()), None)
+    }.map_err(|e| format!("CreateWindowExW: {e}"))?;
+    if let Some(off) = reply_at { data[off..off + 4].copy_from_slice(&(hwnd.0 as usize as u32).to_le_bytes()); }
+    IPC_WAIT.with(|cell| *cell.borrow_mut() = Some(IpcReply { want_dw: reply_dw, got: None }));
+    let start = Instant::now();
+    let budget = Duration::from_millis(timeout_ms as u64);
+    let cds = COPYDATASTRUCT {
+        dwData: dw_data as usize,
+        cbData: data.len() as u32,
+        lpData: if data.is_empty() { std::ptr::null_mut() } else { data.as_mut_ptr() as _ },
+    };
+    let mut res = 0usize;
+    let sent = unsafe { SendMessageTimeoutW(target, WM_COPYDATA, WPARAM(hwnd.0 as usize), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, timeout_ms, Some(&mut res)) }.0 != 0;
+    let err = if sent { 0 } else { unsafe { GetLastError().0 } };
+    if sent && expect_reply && res != 0 {
+        // 兼容先返回再异步回发 WM_COPYDATA 的服务端
+        while IPC_WAIT.with(|c| c.borrow().as_ref().is_some_and(|s| s.got.is_none())) {
+            let mut msg = MSG::default();
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe { let _ = TranslateMessage(&msg); DispatchMessageW(&msg); }
+            }
+            if IPC_WAIT.with(|c| c.borrow().as_ref().is_some_and(|s| s.got.is_some())) { break; }
+            let left = budget.saturating_sub(start.elapsed());
+            if left.is_zero() { break; }
+            unsafe { let _ = MsgWaitForMultipleObjects(None, false, left.as_millis().min(200) as u32, QS_ALLINPUT); }
+        }
+    }
+    let reply = IPC_WAIT.with(|cell| cell.borrow_mut().take()).and_then(|s| s.got);
+    unsafe { let _ = DestroyWindow(hwnd); }
+    let (replied, rdw, text, b64, truncated) = match reply {
+        Some((dw, bytes, trc)) if want_bytes => (true, dw, String::new(), b64_encode(&bytes), trc),
+        Some((dw, bytes, trc)) => (true, dw, String::from_utf8_lossy(&bytes).into_owned(), String::new(), trc),
+        None => (false, 0, String::new(), String::new(), false),
+    };
+    Ok((0, format!(
+        "{{\"found\":true,\"sent\":{sent},\"replied\":{replied},\"result\":{res},\"error\":{err},\"dwData\":{rdw},\"text\":{},\"b64\":{},\"truncated\":{truncated}}}",
+        quote(&text), quote(&b64),
+    )))
+}
+
+/// 校验并规范化本地命名管道路径，只允许 \\.\pipe\<name>，禁止远程主机与路径分隔符
+fn pipe_path(name: &str) -> Result<String, String> {
+    let raw = name.trim();
+    let short = match raw.get(..9) {
+        Some(p) if p.eq_ignore_ascii_case(r"\\.\pipe\") => &raw[9..],
+        _ => raw,
+    };
+    if short.is_empty() || short.chars().count() > 200 || short.contains(['\\', '/']) || short.chars().any(char::is_control) {
+        return Err(tr("管道名称不合法", "Invalid pipe name"));
+    }
+    Ok(format!(r"\\.\pipe\{short}"))
+}
+fn ipc_list_pipes(prefix: &str) -> Answer {
+    let pref_low = prefix.to_ascii_lowercase();
+    let pat = wide_z(r"\\.\pipe\*");
+    let mut names = vec![];
+    unsafe {
+        let mut fd = WIN32_FIND_DATAW::default();
+        let Ok(h) = FindFirstFileW(PCWSTR(pat.as_ptr()), &mut fd) else {
+            return Ok((0, "[]".into()));
+        };
+        loop {
+            let len = fd.cFileName.iter().position(|&c| c == 0).unwrap_or(fd.cFileName.len());
+            let name = String::from_utf16_lossy(&fd.cFileName[..len]);
+            if name.to_ascii_lowercase().starts_with(&pref_low) {
+                names.push(quote(&name));
+                if names.len() >= 64 { break; }
+            }
+            if FindNextFileW(h, &mut fd).is_err() { break; }
+        }
+        let _ = FindClose(h);
+    }
+    Ok((0, format!("[{}]", names.join(","))))
+}
+struct OwnHandle(HANDLE);
+impl Drop for OwnHandle {
+    fn drop(&mut self) { if !self.0.is_invalid() && !self.0.0.is_null() { unsafe { let _ = CloseHandle(self.0); } } }
+}
+fn wait_ov(h: HANDLE, ev: HANDLE, ov: &mut OVERLAPPED, deadline: Instant) -> Result<u32, u32> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        unsafe { let _ = CancelIoEx(h, Some(ov)); let mut n = 0u32; let _ = GetOverlappedResult(h, ov, &mut n, true); }
+        return Err(1460);
+    }
+    if unsafe { WaitForSingleObject(ev, left.as_millis().clamp(1, IPC_MAX_MS as u128) as u32) } != WAIT_OBJECT_0 {
+        unsafe { let _ = CancelIoEx(h, Some(ov)); let mut n = 0u32; let _ = GetOverlappedResult(h, ov, &mut n, true); }
+        return Err(1460);
+    }
+    let mut n = 0u32;
+    match unsafe { GetOverlappedResult(h, ov, &mut n, false) } {
+        Ok(()) => Ok(n),
+        Err(e) => Err((e.code().0 as u32) & 0xFFFF),
+    }
+}
+fn ipc_pipe_exchange(path: &str, data: &[u8], message_mode: bool, timeout_ms: u32) -> (bool, bool, u32, Vec<u8>, bool) {
+    let wide = wide_z(path);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+    let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
+    let h = loop {
+        match unsafe { CreateFileW(PCWSTR(wide.as_ptr()), GENERIC_READ.0 | GENERIC_WRITE.0, FILE_SHARE_MODE(0), None, OPEN_EXISTING, flags, None) } {
+            Ok(h) => break OwnHandle(h),
+            Err(e) => {
+                let code = (e.code().0 as u32) & 0xFFFF;
+                if code == ERROR_PIPE_BUSY.0 {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() { return (true, false, code, vec![], false); }
+                    let _ = unsafe { WaitNamedPipeW(PCWSTR(wide.as_ptr()), left.as_millis().clamp(1, 500) as u32) };
+                    continue;
+                }
+                return (code != ERROR_FILE_NOT_FOUND.0, false, code, vec![], false);
+            }
+        }
+    };
+    let Ok(ev) = (unsafe { CreateEventW(None, true, false, None) }) else {
+        return (true, false, unsafe { GetLastError().0 }, vec![], false);
+    };
+    let ev = OwnHandle(ev);
+    if message_mode {
+        let mode = PIPE_READMODE_MESSAGE;
+        if let Err(e) = unsafe { SetNamedPipeHandleState(h.0, Some(&mode), None, None) } {
+            return (true, false, (e.code().0 as u32) & 0xFFFF, vec![], false);
+        }
+    }
+    let mut sent = 0usize;
+    while sent < data.len() {
+        let _ = unsafe { ResetEvent(ev.0) };
+        let mut ov = OVERLAPPED { hEvent: ev.0, ..Default::default() };
+        let mut written = 0u32;
+        let r = unsafe { WriteFile(h.0, Some(&data[sent..]), Some(&mut written), Some(&mut ov)) };
+        let n = match r {
+            Ok(()) => written,
+            Err(e) => {
+                let code = (e.code().0 as u32) & 0xFFFF;
+                if code != ERROR_IO_PENDING.0 { return (true, false, code, vec![], false); }
+                match wait_ov(h.0, ev.0, &mut ov, deadline) { Ok(n) => n, Err(c) => return (true, false, c, vec![], false) }
+            }
+        };
+        if n == 0 { return (true, false, ERROR_BROKEN_PIPE.0, vec![], false); }
+        sent += n as usize;
+    }
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    let mut truncated = false;
+    loop {
+        let _ = unsafe { ResetEvent(ev.0) };
+        let mut ov = OVERLAPPED { hEvent: ev.0, ..Default::default() };
+        let mut read = 0u32;
+        let res = unsafe { ReadFile(h.0, Some(&mut chunk), Some(&mut read), Some(&mut ov)) };
+        let (got, code) = match res {
+            Ok(()) => (read as usize, 0u32),
+            Err(e) => {
+                let c = (e.code().0 as u32) & 0xFFFF;
+                if c == ERROR_IO_PENDING.0 {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() || unsafe { WaitForSingleObject(ev.0, left.as_millis().clamp(1, IPC_MAX_MS as u128) as u32) } != WAIT_OBJECT_0 {
+                        unsafe { let _ = CancelIoEx(h.0, Some(&ov)); let mut n = 0u32; let _ = GetOverlappedResult(h.0, &ov, &mut n, true); }
+                        return (true, false, 1460, buf, truncated);
+                    }
+                    let mut n = 0u32;
+                    match unsafe { GetOverlappedResult(h.0, &ov, &mut n, false) } {
+                        Ok(()) => (n as usize, 0u32),
+                        Err(e2) => (n as usize, (e2.code().0 as u32) & 0xFFFF),
+                    }
+                } else { (read as usize, c) }
+            }
+        };
+        if buf.len() + got > IPC_REPLY {
+            buf.extend_from_slice(&chunk[..IPC_REPLY.saturating_sub(buf.len())]);
+            truncated = true;
+            break;
+        }
+        buf.extend_from_slice(&chunk[..got]);
+        if code == 0 {
+            if message_mode || got == 0 { break; }
+        } else if message_mode && code == ERROR_MORE_DATA.0 {
+            continue;
+        } else if !message_mode && !buf.is_empty() && matches!(code, x if x == ERROR_BROKEN_PIPE.0 || x == ERROR_PIPE_NOT_CONNECTED.0) {
+            break;
+        } else {
+            return (true, false, code, buf, truncated);
+        }
+    }
+    (true, true, 0, buf, truncated)
+}
+fn ipc_pipe(path: &str, data: Vec<u8>, message_mode: bool, timeout_ms: u32, want_bytes: bool) -> Answer {
+    let (found, ok, err, bytes, truncated) = ipc_pipe_exchange(path, &data, message_mode, timeout_ms);
+    let (text, b64) = if want_bytes { (String::new(), b64_encode(&bytes)) } else { (String::from_utf8_lossy(&bytes).into_owned(), String::new()) };
+    Ok((0, format!(
+        "{{\"found\":{found},\"ok\":{ok},\"error\":{err},\"text\":{},\"b64\":{},\"truncated\":{truncated}}}",
+        quote(&text), quote(&b64),
+    )))
+}
+fn parse_ipc_payload(req_text: Option<String>, req_b64: Option<String>) -> Result<Vec<u8>, String> {
+    if let Some(b) = req_b64 { return b64_decode(&b, IPC_REQ); }
+    let t = req_text.unwrap_or_default();
+    if t.len() > IPC_REQ { return Err(tr("IPC 请求超过 256 KB", "IPC request exceeds 256 KB")); }
+    Ok(t.into_bytes())
+}
+fn parse_ipc_timeout(timeout_ms: f64) -> u32 {
+    if timeout_ms.is_finite() && timeout_ms > 0.0 { timeout_ms.clamp(IPC_MIN_MS as f64, IPC_MAX_MS as f64) as u32 } else { 1500 }
+}
 
 /// 只允许 https，以及本机的 http。带 @ 的 http 地址真正的主机在 @ 后面，一律不要
 fn url_ok(u: &str) -> bool {
@@ -256,6 +618,8 @@ impl Plug {
     }
     fn event(&mut self, name: &str, data: &str) {
         if name == "window" && !self.s.borrow().may("window") { return; }
+        // 换了搜索词，结果碰巧一样也要再发一次：主程序靠它知道列表已经是新的
+        if name == "input" { self.s.borrow_mut().last[UI] = None; }
         self.turn(|c, p| p.event.clone().restore(c)?.call((name, data)));
     }
     fn answer(&mut self, call: u32, r: Answer) {
@@ -286,10 +650,17 @@ impl Plug {
             let (id, gen, dir, t) = (s.id.clone(), self.gen, s.dir.clone(), tx.clone());
             let call = j.call;
             let ok = std::thread::Builder::new().stack_size(256 << 10).spawn(move || {
-                let r = match &j.work {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &j.work {
                     Work::Run { cmd, secs } => crate::plugin::exec(cmd, &dir, *secs, 256).map(|o| (0, o)),
                     Work::Fetch { cfg, body, head } => fetch(cfg, body.as_deref(), *head, &format!("DeskGlaze-{}-{gen}-{call}", std::process::id())),
-                };
+                    Work::CopyData { class, title, dw_data, data, reply_at, reply_dw, timeout_ms, want_bytes, expect_reply } => {
+                        copy_data(class, title.as_deref(), *dw_data, data.clone(), *reply_at, *reply_dw, *timeout_ms, *want_bytes, *expect_reply)
+                    }
+                    Work::Pipe { name, data, message_mode, timeout_ms, want_bytes } => {
+                        ipc_pipe(name, data.clone(), *message_mode, *timeout_ms, *want_bytes)
+                    }
+                    Work::ListPipes { prefix } => ipc_list_pipes(prefix),
+                })).unwrap_or_else(|_| Err("worker panic".into()));
                 let _ = t.send(Msg::Done(id, gen, call, r));
             }).is_ok();
             if !ok { let _ = tx.send(Msg::Done(s.id.clone(), self.gen, call, Err("thread".into()))); }
@@ -392,6 +763,57 @@ fn native<'js>(c: &Ctx<'js>, s: &Share) -> rquickjs::Result<Object<'js>> {
         let h: Vec<String> = h.iter::<String>().collect::<rquickjs::Result<_>>()?;
         add(&q, "net", call, || Ok(Work::Fetch { cfg: request(&url, &method, &h, body.as_deref())?, head: method == "HEAD", body })).map_err(|e| oops(&c, &e))
     })?)?;
+    let q = s.clone();
+    o.set("copyData", Function::new(c.clone(), move |c: Ctx<'js>, call: u32, cfg: Object<'js>| -> rquickjs::Result<()> {
+        let class: String = cfg.get::<_, Option<String>>("class")?.unwrap_or_default();
+        let title: Option<String> = cfg.get("title")?;
+        let dw_data: f64 = cfg.get::<_, Option<f64>>("dwData")?.unwrap_or(0.0);
+        let req_text: Option<String> = cfg.get("text")?;
+        let req_b64: Option<String> = cfg.get("b64")?;
+        let reply_at: f64 = cfg.get::<_, Option<f64>>("replyAt")?.unwrap_or(-1.0);
+        let reply_dw: f64 = cfg.get::<_, Option<f64>>("replyDwData")?.unwrap_or(-1.0);
+        let timeout_ms: f64 = cfg.get::<_, Option<f64>>("timeout")?.unwrap_or(1500.0);
+        let want_bytes: bool = cfg.get::<_, Option<bool>>("wantBytes")?.unwrap_or(false);
+        let expect_reply: bool = cfg.get::<_, Option<bool>>("expectReply")?.unwrap_or(true);
+        add(&q, "ipc", call, || {
+            ipc_clean(&class, "class", false)?;
+            let title = match title.filter(|t| !t.is_empty()) { Some(t) => { ipc_clean(&t, "title", true)?; Some(t) } None => None };
+            if !dw_data.is_finite() || dw_data.fract() != 0.0 || dw_data < 0.0 || dw_data > u32::MAX as f64 { return Err(tr("dwData 不合法", "Invalid dwData")); }
+            let data = parse_ipc_payload(req_text, req_b64)?;
+            let reply_at = if reply_at == -1.0 { None } else if reply_at.is_finite() && reply_at.fract() == 0.0 && reply_at >= 0.0 {
+                let off = reply_at as usize;
+                if off.checked_add(4).is_none_or(|e| e > data.len()) { return Err(tr("replyAt 超出请求体范围", "replyAt is out of bounds")); }
+                Some(off)
+            } else { return Err(tr("replyAt 不合法", "Invalid replyAt")); };
+            let reply_dw = if reply_dw == -1.0 { None } else if reply_dw.is_finite() && reply_dw.fract() == 0.0 && reply_dw >= 0.0 && reply_dw <= u32::MAX as f64 {
+                Some(reply_dw as u64)
+            } else { return Err(tr("replyDwData 不合法", "Invalid replyDwData")); };
+            Ok(Work::CopyData { class: class.trim().into(), title, dw_data: dw_data as u64, data, reply_at, reply_dw, timeout_ms: parse_ipc_timeout(timeout_ms), want_bytes, expect_reply })
+        }).map_err(|e| oops(&c, &e))
+    })?)?;
+    let q = s.clone();
+    o.set("pipe", Function::new(c.clone(), move |c: Ctx<'js>, call: u32, cfg: Object<'js>| -> rquickjs::Result<()> {
+        let name: String = cfg.get::<_, Option<String>>("name")?.unwrap_or_default();
+        let req_text: Option<String> = cfg.get("text")?;
+        let req_b64: Option<String> = cfg.get("b64")?;
+        let message_mode: bool = cfg.get::<_, Option<bool>>("messageMode")?.unwrap_or(true);
+        let timeout_ms: f64 = cfg.get::<_, Option<f64>>("timeout")?.unwrap_or(1500.0);
+        let want_bytes: bool = cfg.get::<_, Option<bool>>("wantBytes")?.unwrap_or(false);
+        add(&q, "ipc", call, || {
+            let name = pipe_path(&name)?;
+            let data = parse_ipc_payload(req_text, req_b64)?;
+            Ok(Work::Pipe { name, data, message_mode, timeout_ms: parse_ipc_timeout(timeout_ms), want_bytes })
+        }).map_err(|e| oops(&c, &e))
+    })?)?;
+    let q = s.clone();
+    o.set("listPipes", Function::new(c.clone(), move |c: Ctx<'js>, call: u32, prefix: String| -> rquickjs::Result<()> {
+        add(&q, "ipc", call, || {
+            if prefix.trim().is_empty() || prefix.chars().count() > 128 || prefix.contains(['\\', '/']) || prefix.chars().any(char::is_control) {
+                return Err(tr("管道前缀不合法", "Invalid pipe prefix"));
+            }
+            Ok(Work::ListPipes { prefix: prefix.trim().into() })
+        }).map_err(|e| oops(&c, &e))
+    })?)?;
     Ok(o)
 }
 fn add(s: &Share, perm: &str, call: u32, f: impl FnOnce() -> Result<Work, String>) -> Result<(), String> {
@@ -416,6 +838,31 @@ const list = (k, v) => { if (!Array.isArray(v)) throw new TypeError('array expec
 const text = v => v == null ? '' : S(v);
 const save = () => n.store(stringify(data));
 const call = f => new Promise((ok, no) => { const id = ++seq; f(id); calls.set(id, { ok, no }); });
+const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const b64enc = bytes => {
+  let o = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i], b = i + 1 < bytes.length ? bytes[i + 1] : 0, c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    const v = (a << 16) | (b << 8) | c;
+    o += B64[(v >> 18) & 63] + B64[(v >> 12) & 63] + (i + 1 < bytes.length ? B64[(v >> 6) & 63] : '=') + (i + 2 < bytes.length ? B64[v & 63] : '=');
+  }
+  return o;
+};
+const b64dec = s => {
+  const c = new Int8Array(128).fill(-1);
+  for (let i = 0; i < 64; i++) c[B64.charCodeAt(i)] = i;
+  const len = s.length, pad = s.endsWith('==') ? 2 : s.endsWith('=') ? 1 : 0;
+  const out = new Uint8Array((len >> 2) * 3 - pad);
+  let p = 0;
+  for (let i = 0; i < len; i += 4) {
+    const v = (c[s.charCodeAt(i)] << 18) | (c[s.charCodeAt(i + 1)] << 12) | ((Math.max(0, c[s.charCodeAt(i + 2)])) << 6) | Math.max(0, c[s.charCodeAt(i + 3)]);
+    out[p++] = (v >> 16) & 255;
+    if (p < out.length) out[p++] = (v >> 8) & 255;
+    if (p < out.length) out[p++] = v & 255;
+  }
+  return out;
+};
+const toBytes = x => x instanceof Uint8Array ? x : ArrayBuffer.isView(x) ? new Uint8Array(x.buffer, x.byteOffset, x.byteLength) : new Uint8Array(x);
 const desk = {
   lang: i.lang, dark: !!i.dark, api: i.api, settings: i.sets ?? {},
   bar: v => put(0, v), sub: v => put(1, text(v)), menu: v => list(2, v), panel: v => list(3, v), island: v => put(4, v), control: v => put(5, v),
@@ -436,6 +883,34 @@ const desk = {
   },
   readText: f => n.read(S(f)),
   run: (cmd, o) => call(id => n.run(id, S(cmd), Number(o?.timeout ?? 10) || 10)).then(r => r.body),
+  ipc: {
+    copyData(o = {}) {
+      const wantBytes = o.encoding === 'bytes';
+      const hasRaw = o.data != null;
+      let reqText = null, reqB64 = null;
+      if (hasRaw) reqB64 = b64enc(toBytes(o.data));
+      else reqText = o.text == null ? '' : S(o.text);
+      const replyAt = o.replyAt == null ? -1 : Number(o.replyAt);
+      const replyDw = o.replyDwData == null ? -1 : Number(o.replyDwData);
+      const timeout = o.timeout == null ? 1500 : Number(o.timeout);
+      const expectReply = o.expectReply !== false;
+      return call(id => n.copyData(id, { class: S(o.class ?? ''), title: o.title == null ? null : S(o.title), dwData: Number(o.dwData ?? 0), text: reqText, b64: reqB64, replyAt: replyAt, replyDwData: replyDw, timeout: timeout, wantBytes: wantBytes, expectReply: expectReply })).then(r => {
+        const p = parse(r.body);
+        return { found: p.found, sent: p.sent, replied: p.replied, result: p.result, error: p.error, dwData: p.dwData, text: p.text, bytes: wantBytes && p.replied ? b64dec(p.b64) : null, truncated: p.truncated };
+      });
+    },
+    pipe(o = {}) {
+      const wantBytes = o.encoding === 'bytes';
+      let reqText = null, reqB64 = null;
+      if (o.data != null) reqB64 = b64enc(toBytes(o.data));
+      else reqText = o.text == null ? '' : S(o.text);
+      return call(id => n.pipe(id, { name: S(o.name ?? ''), text: reqText, b64: reqB64, messageMode: o.messageMode !== false, timeout: o.timeout == null ? 1500 : Number(o.timeout), wantBytes: wantBytes })).then(r => {
+        const p = parse(r.body);
+        return { found: p.found, ok: p.ok, error: p.error, text: p.text, bytes: wantBytes && p.ok ? b64dec(p.b64) : null, truncated: p.truncated };
+      });
+    },
+    listPipes: prefix => call(id => n.listPipes(id, S(prefix ?? ''))).then(r => parse(r.body)),
+  },
 };
 const wait = (fn, ms, args, again) => {
   if (typeof fn !== 'function') throw new TypeError('function expected');
@@ -605,6 +1080,7 @@ impl Host {
 
 /// 子进程入口；主程序退出或关闭管道后自行结束
 pub fn main() {
+    let _ = host_pid();
     crate::lang::set(crate::config::Config::pick_lang());
     let Some((mut h, rx)) = Host::new() else { return };
     let tx = h.tx.clone();
@@ -882,5 +1358,119 @@ mod tests {
         assert!(!o.contains("\"error\"") && t.act("a", "start").contains("\"act\":\"stop\"") && t.act("a", "note").contains("del:0"));
         let o = t.act("a", "del:0") + &t.act("a", "stop");
         assert!(!o.contains("\"error\"") && o.contains("\"act\":\"start\"") && t.h.due().is_none(), "{o}");
+    }
+    #[test]
+    fn same_results_are_sent_again_after_input() {
+        let mut t = T::new("input");
+        t.load("a", "const draw = () => desk.panel([{ tag: 'row', text: 'x' }]); draw(); desk.on('input', draw); desk.on('act', draw);", "");
+        assert_eq!((t.act("a", "n"), KEYS[UI]), (String::new(), "ui"));
+        let o = t.send(r#"{"t":"event","id":"a","name":"input","data":{"act":"q","text":"字"}}"#);
+        assert_eq!(o, r#"{"t":"out","id":"a","ui":[{"tag":"row","text":"x"}]}"#);
+    }
+    #[test]
+    fn ipc_b64_and_validation() {
+        for raw in [&b""[..], b"a", b"ab", b"abc", &[0u8, 1, 254, 255, 128]] {
+            assert_eq!(b64_decode(&b64_encode(raw), 64).unwrap(), raw);
+        }
+        assert!(b64_decode("abc", 64).is_err() && b64_decode("ab==", 64).is_ok() && b64_decode("a===", 64).is_err() && b64_decode("YWJjZA==", 3).is_err());
+        assert!(is_self_pid_with(100, 100, Some(200)) && is_self_pid_with(200, 100, Some(200)) && !is_self_pid_with(300, 100, Some(200)) && !is_self_pid_with(0, 100, None));
+        let mut t = T::new("ipc_perm");
+        let o = t.load("a", "desk.ipc.copyData({ class: 'NoSuchClass', text: 'hi' }).catch(e => desk.sub(e.message));", "");
+        assert!(o.contains("permissions=ipc"), "{o}");
+        let o = t.load("b", "Promise.all([desk.ipc.copyData({ class: '', text: 'x' }).catch(e => 'e1'), desk.ipc.copyData({ class: 'X', data: new Uint8Array(2), replyAt: 0 }).catch(e => 'e2')]).then(v => desk.sub(v.join(',')));", "\"ipc\"");
+        assert!(o.contains("e1,e2"), "{o}");
+    }
+    #[test]
+    fn ipc_copy_data_loopback() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, PostThreadMessageW, SendMessageW, WM_QUIT};
+        unsafe extern "system" fn echo(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if m == WM_COPYDATA && lp.0 != 0 {
+                let cds = &*(lp.0 as *const COPYDATASTRUCT);
+                let src = if cds.cbData == 0 || cds.lpData.is_null() { vec![] } else { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize).to_vec() };
+                let (to, dw, mut reply) = if cds.dwData == 0x1111 {
+                    (HWND(wp.0 as _), 0x1111usize, format!("ok:{}", String::from_utf8_lossy(&src)).into_bytes())
+                } else {
+                    let rh = u32::from_le_bytes(src[0..4].try_into().unwrap());
+                    let rdw = u32::from_le_bytes(src[4..8].try_into().unwrap()) as usize;
+                    (HWND(rh as usize as _), rdw, src[8..].iter().map(|b| b.wrapping_add(1)).collect())
+                };
+                let out = COPYDATASTRUCT { dwData: dw, cbData: reply.len() as u32, lpData: reply.as_mut_ptr() as _ };
+                SendMessageW(to, WM_COPYDATA, Some(WPARAM(h.0 as usize)), Some(LPARAM(&out as *const _ as isize)));
+                return LRESULT(1);
+            }
+            DefWindowProcW(h, m, wp, lp)
+        }
+        let cls = format!("DeskGlazeIpcTest_{}", std::process::id());
+        let self_cls = format!("DeskGlazeSelfReject_{}", std::process::id());
+        let (tx, rx) = channel();
+        let cname = cls.clone();
+        let sname = self_cls.clone();
+        let th = std::thread::spawn(move || unsafe {
+            let cw = wide_z(&cname);
+            let sw = wide_z(&sname);
+            let hi = GetModuleHandleW(None).unwrap();
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(echo), hInstance: hi.into(), lpszClassName: PCWSTR(cw.as_ptr()), ..Default::default() });
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(echo), hInstance: hi.into(), lpszClassName: PCWSTR(sw.as_ptr()), ..Default::default() });
+            let h = CreateWindowExW(WINDOW_EX_STYLE(0), PCWSTR(cw.as_ptr()), PCWSTR::null(), WINDOW_STYLE(0), 0, 0, 0, 0, None, None, Some(hi.into()), None).unwrap();
+            let h2 = CreateWindowExW(WINDOW_EX_STYLE(0), PCWSTR(sw.as_ptr()), PCWSTR::null(), WINDOW_STYLE(0), 0, 0, 0, 0, None, None, Some(hi.into()), None).unwrap();
+            tx.send(windows::Win32::System::Threading::GetCurrentThreadId()).unwrap();
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 { let _ = TranslateMessage(&msg); DispatchMessageW(&msg); }
+            let _ = DestroyWindow(h2);
+            let _ = DestroyWindow(h);
+        });
+        let tid = rx.recv().unwrap();
+        let mut t = T::new("ipc_echo");
+        t.load("a", &format!(r#"
+            (async () => {{
+                const a = await desk.ipc.copyData({{ class: '{cls}', dwData: 0x1111, text: 'hello' }});
+                const b = new Uint8Array([0, 0, 0, 0, 42, 0, 0, 0, 10, 20]);
+                const c = await desk.ipc.copyData({{ class: '{cls}', dwData: 18, data: b, replyAt: 0, replyDwData: 42, encoding: 'bytes' }});
+                const d = await desk.ipc.copyData({{ class: 'DeskGlazeNoSuchWindowClass_999', text: 'x' }});
+                const e = await desk.ipc.copyData({{ class: '{self_cls}', text: 'x' }}).then(() => 'bad', () => 'blocked');
+                desk.sub(`${{a.replied}}:${{a.text}}:${{c.replied}}:${{c.dwData}}:${{c.bytes[0]}},${{c.bytes[1]}}:${{d.found}}:${{e}}`);
+            }})();
+        "#), "\"ipc\"");
+        let o = t.wait();
+        unsafe { let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)); }
+        th.join().unwrap();
+        assert_eq!(o, r#"{"t":"out","id":"a","sub":"true:ok:hello:true:42:11,21:false:blocked"}"#);
+    }
+    #[test]
+    fn ipc_pipe_loopback() {
+        use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT};
+        use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+        let short = format!("deskglaze_ipc_test_{}", std::process::id());
+        let full = format!(r"\\.\pipe\{short}");
+        let wname = wide_z(&full);
+        assert!(pipe_path(&short).is_ok() && pipe_path(&full).is_ok() && pipe_path(r"\\other\pipe\x").is_err() && pipe_path("a\\b").is_err() && pipe_path("a一二三").is_ok());
+        let (tx, rx) = channel();
+        let th = std::thread::spawn(move || unsafe {
+            let h = CreateNamedPipeW(PCWSTR(wname.as_ptr()), PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 4096, 4096, 0, None);
+            assert!(!h.is_invalid());
+            tx.send(()).unwrap();
+            let _ = ConnectNamedPipe(h, None);
+            let mut b = [0u8; 256];
+            let mut n = 0u32;
+            let _ = ReadFile(h, Some(&mut b), Some(&mut n), None);
+            let rep = format!("got:{}", String::from_utf8_lossy(&b[..n as usize]));
+            let mut w = 0u32;
+            let _ = WriteFile(h, Some(rep.as_bytes()), Some(&mut w), None);
+            let _ = windows::Win32::Storage::FileSystem::FlushFileBuffers(h);
+            let _ = CloseHandle(h);
+        });
+        rx.recv().unwrap();
+        let mut t = T::new("ipc_pipe");
+        t.load("a", &format!(r#"
+            (async () => {{
+                const names = await desk.ipc.listPipes('deskglaze_ipc_test_');
+                const r = await desk.ipc.pipe({{ name: '{short}', text: 'ping' }});
+                const bad = await desk.ipc.pipe({{ name: 'deskglaze_no_such_pipe_999', text: 'x' }});
+                desk.sub(`${{names.includes('{short}')}}:${{r.ok}}:${{r.text}}:${{bad.found}}`);
+            }})();
+        "#), "\"ipc\"");
+        let o = t.wait();
+        th.join().unwrap();
+        assert_eq!(o, r#"{"t":"out","id":"a","sub":"true:true:got:ping:false"}"#);
     }
 }

@@ -99,7 +99,7 @@ fn text(v: &IJsonValue) -> Option<String> {
 fn word(o: &JsonObject, k: &str) -> String { get(o, k).and_then(|v| text(&v)).unwrap_or_default() }
 fn list(v: &IJsonValue, max: usize) -> Vec<JsonObject> { v.GetArray().map(|a| (0..a.Size().unwrap_or(0)).filter_map(|i| a.GetObjectAt(i).ok()).take(max).collect()).unwrap_or_default() }
 
-const KEYS: [&str; 25] = ["right", "sub", "value", "icon", "color", "open", "args", "act", "check", "dim", "bold", "fit", "size", "cols", "data", "labels", "level", "refresh", "min", "max", "step", "options", "w", "draw", "bare"];
+const KEYS: [&str; 32] = ["right", "sub", "value", "icon", "color", "open", "args", "act", "check", "dim", "bold", "fit", "size", "cols", "data", "labels", "level", "refresh", "min", "max", "step", "options", "w", "draw", "bare", "live", "aux_icon", "aux_act", "aux_open", "aux_args", "copy", "drop"];
 /// 画布的指令：一整段，或一条一个的数组。数组里的分号换成全角，一条不会变成两条
 fn ops(v: &IJsonValue) -> Option<String> {
     let Ok(a) = v.GetArray() else { return text(v) };
@@ -130,7 +130,7 @@ fn el(o: &JsonObject, tag: panel::Tag) -> El {
     for k in KEYS {
         let Some(v) = get(o, k).and_then(|v| if k == "draw" { ops(&v) } else { text(&v) }) else { continue };
         // 开关类的写 false 等于没写
-        if matches!(k, "dim" | "bold" | "fit" | "refresh" | "bare") && v != "1" { continue; }
+        if matches!(k, "dim" | "bold" | "fit" | "refresh" | "bare" | "live" | "drop") && v != "1" { continue; }
         panel::opt(&mut e, k, &v);
     }
     e
@@ -153,7 +153,13 @@ fn found(o: &JsonObject) -> Option<crate::seek::Found> {
 fn line(o: &JsonObject) -> Line {
     let clean = |k: &str, n: usize| word(o, k).chars().filter(|c| !c.is_control()).take(n).collect::<String>();
     let value = word(o, "value").parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0) as u8);
-    Line { text: clean("text", 80), icon: crate::plugin::hex(&word(o, "icon")).unwrap_or(0), mac_icon: clean("mac_icon", 40), color: crate::plugin::hex(&word(o, "color")), value, open: clean("open", 1000), args: clean("args", 1000), act: clean("act", 100), sep: word(o, "sep") == "1", refresh: false }
+    let box_w = get(o, "box").and_then(|v| match v.ValueType().ok()? {
+        JsonValueType::Boolean => Some(if v.GetBoolean().ok()? { 160.0 } else { 0.0 }),
+        JsonValueType::Number => { let n = v.GetNumber().ok()? as f32; Some(if n.is_finite() && n > 0.0 { n.clamp(60.0, 320.0) } else { 0.0 }) }
+        JsonValueType::String => { let s = v.GetString().ok()?.to_string(); Some(if s == "1" || s.eq_ignore_ascii_case("true") { 160.0 } else { s.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0).map_or(0.0, |n| n.clamp(60.0, 320.0)) }) }
+        _ => None,
+    }).unwrap_or(0.0);
+    Line { text: clean("text", 80), icon: crate::plugin::hex(&word(o, "icon")).unwrap_or(0), mac_icon: clean("mac_icon", 40), color: crate::plugin::hex(&word(o, "color")), value, open: clean("open", 1000), args: clean("args", 1000), act: clean("act", 100), sep: word(o, "sep") == "1", refresh: false, box_w }
 }
 pub fn parse(s: &str) -> Option<Msg> {
     let o = JsonObject::Parse(&HSTRING::from(s)).ok()?;
@@ -237,7 +243,7 @@ impl Link {
         use std::os::windows::process::CommandExt;
         let e = |e: std::io::Error| t!("plugin.js.start", e);
         // 0x0800_4000：不要控制台窗口，低于普通优先级
-        let mut c = Command::new(std::env::current_exe().map_err(e)?).arg("--plugin-host").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(0x0800_4000).spawn().map_err(e)?;
+        let mut c = Command::new(std::env::current_exe().map_err(e)?).arg("--plugin-host").env("DESKGLAZE_HOST_PID", std::process::id().to_string()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(0x0800_4000).spawn().map_err(e)?;
         let (Some(mut w), Some(r)) = (c.stdin.take(), c.stdout.take()) else { return Err(t!("plugin.js.start", "stdio")) };
         self.gen += 1;
         let gen = self.gen;

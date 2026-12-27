@@ -1449,7 +1449,12 @@ impl App {
             K::Sep => {}
             K::Prefs => { self.close_pop(); self.prefs_click(); }
             K::Plug if self.plugins.list.iter().any(|p| p.id == it.target && p.panel == "monitor") => { let at = self.above(i); self.open_monitor(at); self.pop_from = it.key; }
-            K::Plug if self.plugins.list.iter().any(|p| p.id == it.target && p.panel == "custom") => { let at = self.above(i); self.open_panel(&it.target, at); self.pop_from = it.key; }
+            K::Plug if self.plugins.list.iter().any(|p| p.id == it.target && p.panel == "custom") => {
+                let float = self.plugins.list.iter().any(|p| p.id == it.target && p.panel_float);
+                let at = if float { At::Spot } else { self.above(i) };
+                self.open_panel(&it.target, at);
+                self.pop_from = it.key;
+            }
             K::Plug => { let (m, at) = (self.dock_menu(i), self.above(i)); self.toggle(Kind::Menu(m), at); self.pop_from = it.key; }
             K::App | K::Group if it.k == K::Group || self.cfg.stack && it.folder() => {
                 if self.pressed == it.key { return; }

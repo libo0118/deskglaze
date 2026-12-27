@@ -19,7 +19,17 @@ pub struct El {
     pub size: f32, pub cols: usize, pub data: Vec<f32>, pub labels: Vec<String>, /** 只有灵动岛的活动用 */ pub level: crate::plugin::Level,
     /** 滑块的范围和一格 */ pub lo: f32, pub hi: f32, pub step: f32, /** 画布的逻辑宽度，0 是和实际一样 */ pub w: f32, pub draw: Vec<crate::canvas::Op>,
     /** 灵动岛展开时不要标题，面板里的画布也放上来 */ pub bare: bool,
+    /** 输入框实时触发 input 事件且回车不清空 */ pub live: bool,
+    /** Select 以紧凑下拉按钮形式显示，并可与相邻按钮/下拉并排 */ pub drop: bool,
+    /** 行内次要动作（右侧小按钮或 Shift+Enter）与 Ctrl+C 复制内容 */ pub aux_icon: u32, pub aux_act: String, pub aux_open: String, pub aux_args: String, pub copy: String,
 }
+
+/// 等插件更新面板最多多久（毫秒）
+const PANEL_WAIT: u32 = 3000;
+
+/// 实时面板中可被键盘上下键选中的行
+#[derive(Clone, Debug)]
+pub struct PanelNav { pub act: Act, pub aux: Option<Act>, pub copy: String, pub y_top: f32, pub y_bot: f32 }
 
 fn clean(s: &str, n: usize) -> String { s.trim().chars().filter(|c| !c.is_control()).take(n).collect() }
 /// 图片只能写文件名：先找插件的数据目录，再找插件文件夹
@@ -44,7 +54,7 @@ pub fn tag(k: &str) -> Option<Tag> {
 pub fn isle(s: &str) -> Option<El> { read(Tag::Isle, s) }
 /// 只有文字、没有选项的元素
 pub fn blank(tag: Tag, r: &str) -> El {
-    El { tag, text: clean(r, 300), right: String::new(), sub: String::new(), value: String::new(), icon: 0, wx: None, color: None, open: String::new(), args: String::new(), act: String::new(), on: None, dim: false, bold: false, fit: false, size: 0.0, cols: 0, data: vec![], labels: vec![], level: Default::default(), lo: 0.0, hi: 100.0, step: 1.0, w: 0.0, draw: vec![], bare: false }
+    El { tag, text: clean(r, 300), right: String::new(), sub: String::new(), value: String::new(), icon: 0, wx: None, color: None, open: String::new(), args: String::new(), act: String::new(), on: None, dim: false, bold: false, fit: false, size: 0.0, cols: 0, data: vec![], labels: vec![], level: Default::default(), lo: 0.0, hi: 100.0, step: 1.0, w: 0.0, draw: vec![], bare: false, live: false, drop: false, aux_icon: 0, aux_act: String::new(), aux_open: String::new(), aux_args: String::new(), copy: String::new() }
 }
 fn read(tag: Tag, r: &str) -> Option<El> {
     let mut e = blank(tag, r);
@@ -87,6 +97,13 @@ pub fn opt(e: &mut El, k: &str, v: &str) -> bool {
             "options" if e.tag == Tag::Select => e.labels = v.split(',').map(|x| clean(x, 24)).filter(|x| !x.is_empty()).take(8).collect(),
             "w" if matches!(e.tag, Tag::Canvas | Tag::Isle) => e.w = v.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0).map_or(0.0, |n| n.clamp(10.0, 4000.0)),
             "draw" if matches!(e.tag, Tag::Canvas | Tag::Isle) => e.draw = crate::canvas::parse(v),
+            "live" if e.tag == Tag::Input => e.live = v != "0",
+            "drop" if e.tag == Tag::Select => e.drop = v != "0",
+            "aux_icon" if e.tag == Tag::Row => e.aux_icon = crate::plugin::hex(v).unwrap_or(0),
+            "aux_act" if e.tag == Tag::Row => e.aux_act = clean(v, 100),
+            "aux_open" if e.tag == Tag::Row => e.aux_open = v.into(),
+            "aux_args" if e.tag == Tag::Row => e.aux_args = v.into(),
+            "copy" if e.tag == Tag::Row => e.copy = v.chars().take(10_000).collect(),
             _ => return false,
         }
         true
@@ -134,6 +151,9 @@ impl El {
         let media = [":prev", ":playpause", ":next"].iter().position(|m| *m == self.open);
         if let Some(c) = media { Some(Act::Media(c as u8)) } else if !self.act.is_empty() { Some(Act::Ui(self.act.clone())) } else if !self.open.is_empty() { Some(Act::Launch(self.open.clone(), self.args.clone())) } else { None }
     }
+    pub fn aux(&self) -> Option<Act> {
+        if !self.aux_act.is_empty() { Some(Act::Ui(self.aux_act.clone())) } else if !self.aux_open.is_empty() { Some(Act::Launch(self.aux_open.clone(), self.aux_args.clone())) } else { None }
+    }
 }
 
 /// 排版结果：每个元素的位置，和各张卡片的位置（y 从 0 开始）
@@ -180,28 +200,27 @@ fn flow(v: &[El], first: usize, (x0, y, cw): (f32, f32, f32), lines: &dyn Fn(&El
             _ => {}
         }
         if top.is_none() { top = Some(y); y += 8.0; }
-        // 相邻的按钮、格子并排
+        // 相邻的按钮、紧凑下拉并排，格子并排
+        let inline = |x: &El| x.tag == Tag::Button || (x.tag == Tag::Select && x.drop);
+        if inline(e) {
+            let run = v[i..].iter().take_while(|x| inline(x)).count();
+            for (r, c) in v[i..i + run].chunks(4).enumerate() {
+                let bw = (w - 8.0 * (c.len() - 1) as f32) / c.len() as f32;
+                for k in 0..c.len() { at.push((first + i + r * 4 + k, R::new(x + k as f32 * (bw + 8.0), y + 3.0, bw, 28.0))); }
+                y += 34.0;
+            }
+            i += run;
+            continue;
+        }
         let run = v[i..].iter().take_while(|x| x.tag == e.tag).count();
-        match e.tag {
-            Tag::Button => {
-                for (r, c) in v[i..i + run].chunks(4).enumerate() {
-                    let bw = (w - 8.0 * (c.len() - 1) as f32) / c.len() as f32;
-                    for k in 0..c.len() { at.push((first + i + r * 4 + k, R::new(x + k as f32 * (bw + 8.0), y + 3.0, bw, 28.0))); }
-                    y += 34.0;
-                }
-                i += run;
-                continue;
-            }
-            Tag::Cell => {
-                let s = &v[i..i + run];
-                let n = if e.cols > 0 { e.cols } else { run.min(6) };
-                let h = cell_h(s);
-                for (k, _) in s.iter().enumerate() { at.push((first + i + k, R::new(x + (k % n) as f32 * w / n as f32, y + (k / n) as f32 * h, w / n as f32, h))); }
-                y += run.div_ceil(n) as f32 * h;
-                i += run;
-                continue;
-            }
-            _ => {}
+        if e.tag == Tag::Cell {
+            let s = &v[i..i + run];
+            let n = if e.cols > 0 { e.cols } else { run.min(6) };
+            let h = cell_h(s);
+            for (k, _) in s.iter().enumerate() { at.push((first + i + k, R::new(x + (k % n) as f32 * w / n as f32, y + (k / n) as f32 * h, w / n as f32, h))); }
+            y += run.div_ceil(n) as f32 * h;
+            i += run;
+            continue;
         }
         let h = match e.tag {
             Tag::Big => 50.0,
@@ -266,19 +285,67 @@ impl App {
         let id = self.panel_id()?;
         self.plugins.list.iter().find(|p| p.id == id)?.els().iter().find(|e| e.tag == Tag::Input).map(|e| e.act.clone())
     }
+    /// 实时输入框的动作名（仅看首个 Input，与渲染一致；存在即启用 live 输入与键盘导航）
+    pub fn panel_input_live(&self) -> Option<String> {
+        let id = self.panel_id()?;
+        self.plugins.list.iter().find(|p| p.id == id)?.els().iter().find(|e| e.tag == Tag::Input).filter(|e| e.live).map(|e| e.act.clone())
+    }
+    /// 排队防抖发送实时输入事件
+    pub fn panel_input_queue(&mut self) {
+        let (Some(id), Some(act), Some(p)) = (self.panel_id(), self.panel_input_live(), self.pop.as_ref()) else { return };
+        let q = p.query.clone();
+        self.panel_in = Some((id, act, q));
+        self.timer(T_PANEL_IN, 90);
+    }
+    pub fn panel_input_flush(&mut self) {
+        self.untimer(T_PANEL_IN);
+        // 等得太久：插件可能不打算更新面板，不再拦着回车
+        let Some((id, act, q)) = self.panel_in.take() else { if self.panel_wait.take().is_some() { self.draw_pop(); } return };
+        if self.panel_id().as_deref() == Some(id.as_str()) { self.panel_send(&id, &act, &q); }
+    }
+    pub fn panel_input_send_now(&mut self) {
+        self.untimer(T_PANEL_IN);
+        self.panel_in = None;
+        let (Some(id), Some(act), Some(p)) = (self.panel_id(), self.panel_input_live(), self.pop.as_ref()) else { return };
+        let q = p.query.clone();
+        self.panel_send(&id, &act, &q);
+    }
+    fn panel_send(&mut self, id: &str, act: &str, q: &str) {
+        // 只多了空格不算换了搜索词，插件多半不会更新面板
+        if q.trim() != self.panel_sent {
+            self.panel_sent = q.trim().into();
+            self.panel_wait = self.panel_rev(id);
+        }
+        if self.panel_wait.is_some() { self.timer(T_PANEL_IN, PANEL_WAIT); }
+        self.plugins.live_input(id, act, q);
+    }
+    fn panel_rev(&self, id: &str) -> Option<u32> { self.plugins.list.iter().find(|p| p.id == id).map(|p| p.ui_rev) }
+    /// 列表还是上一次搜索的：没有特意选中哪一行时，回车和复制不能用它
+    pub fn panel_stale(&self) -> bool {
+        self.panel_in.is_some() || self.panel_wait.is_some() && self.panel_id().is_some_and(|id| self.panel_rev(&id) == self.panel_wait)
+    }
+    /// 面板关掉或换成别的：没发的输入不要了
+    pub fn panel_forget(&mut self) {
+        self.untimer(T_PANEL_IN);
+        (self.panel_in, self.panel_wait) = (None, None);
+        self.panel_sent.clear();
+        self.panel_nav.borrow_mut().clear();
+    }
     pub fn panel_act(&mut self, act: &str) {
         let Some(id) = self.panel_id() else { return };
-        let sent = self.panel_input().is_some_and(|a| a == act);
+        let live = self.panel_input_live().is_some();
+        let sent = !live && self.panel_input().is_some_and(|a| a == act);
         let Some(p) = &mut self.pop else { return };
         let t = if sent { std::mem::take(&mut p.query) } else { p.query.clone() };
         self.plugins.act(self.ctl, &id, act, t.trim());
         self.draw_pop();
     }
     /// 开关、分段、滑块、画布：带着新的值告诉插件，不动输入框里的字
-    pub fn panel_set(&mut self, act: &str, v: &str) {
+    pub fn panel_set(&mut self, act: &str, v: &str) { self.panel_set_ex(act, v, true); }
+    pub fn panel_set_ex(&mut self, act: &str, v: &str, redraw: bool) {
         let Some(id) = self.panel_id() else { return };
         self.plugins.act(self.ctl, &id, act, v);
-        self.draw_pop();
+        if redraw { self.draw_pop(); }
     }
     fn panel_slider(&self, act: &str) -> Option<(String, &El)> {
         let id = self.panel_id()?;
@@ -309,7 +376,9 @@ impl App {
     pub fn panel(&self, g: &Gfx, p: &Popup, id: &str, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
         let Some(q) = self.plugins.list.iter().find(|p| p.id == id) else { return (280.0, 60.0, 0.0) };
         let v = q.els();
-        let w = q.width;
+        let [el, _, er, _] = self.edges();
+        let sw = (self.screen.right - self.screen.left - el - er) as f32 / self.scale;
+        let w = q.width.min((sw - 2.0 * M - 16.0).max(40.0));
         let (x0, cw) = (M + 10.0, w - 20.0);
         let (fg, fg2) = (g.fg(), g.fg2());
         if v.is_empty() {
@@ -334,16 +403,34 @@ impl App {
         for r in &l.cards { let r = shift(*r); if seen(r) { g.fill(r, g.soft(12.0), g.card()); } }
         // 滚出去的部分点不到
         let inside = |hits: &mut Vec<(R, Act)>, r: R, a: Act| { let (a0, a1) = (r.y.max(view.y), (r.y + r.h).min(view.y + view.h)); if a1 > a0 { hits.push((R { y: a0, h: a1 - a0, ..r }, a)); } };
+        let live_panel = v.iter().find(|e| e.tag == Tag::Input).is_some_and(|e| e.live);
+        let pending = self.panel_stale();
+        let mut nav = self.panel_nav.borrow_mut();
+        nav.clear();
         let mut typed = false;
         for (i, r) in &l.at {
-            let (e, r) = (&v[*i], shift(*r));
+            let (e, base_r) = (&v[*i], *r);
+            let r = shift(base_r);
+            let row_nav = if live_panel && e.tag == Tag::Row {
+                e.click().map(|act| {
+                    let idx = nav.len();
+                    nav.push(PanelNav { act, aux: e.aux(), copy: e.copy.clone(), y_top: base_r.y, y_bot: base_r.y + base_r.h });
+                    idx
+                })
+            } else { None };
             if !seen(r) { continue; }
+            let kb = row_nav.is_some_and(|idx| p.sel == idx + 1 || !pending && p.sel == 0 && idx == 0);
             let ink = e.color.map(|c| rgba(c, 1.0)).unwrap_or(if e.dim { fg2 } else { fg });
             let tone = e.color.map(|c| rgba(c, 1.0)).unwrap_or(g.accent);
             let icon = |q: R, size: f32, c: C| match e.wx { Some((code, day)) => crate::weather::icon(g, q, &crate::weather::Now { temp: 0, code, day }, if g.lit() { rgba(0xF2F4F8, 1.0) } else { rgba(0x8E98A8, 1.0) }), None if e.icon != 0 => g.glyph(e.icon, q, size, c), _ => {} };
             let has = e.icon != 0 || e.wx.is_some();
             let mut hit = r;
-            if e.live() && over(r) && matches!(e.tag, Tag::Row | Tag::Big | Tag::Bar | Tag::Image) { hit = R::new(r.x - 6.0, r.y, r.w + 12.0, r.h); g.fill(hit, 7.0, g.hover()); }
+            if e.live() && (over(r) || kb) && matches!(e.tag, Tag::Row | Tag::Big | Tag::Bar | Tag::Image) {
+                hit = R::new(r.x - 6.0, r.y, r.w + 12.0, r.h);
+                g.fill(hit, 7.0, g.hover());
+                if kb { g.stroke(hit.inset(0.8), 7.0, g.accent, 1.4); }
+            }
+            let mut aux_r: Option<R> = None;
             match e.tag {
                 Tag::Title => {
                     let k = if has { icon(R::new(r.x, r.y + 3.0, 18.0, 18.0), 14.0, tone); 24.0 } else { 0.0 };
@@ -371,12 +458,19 @@ impl App {
                         k = 28.0;
                     }
                     if has { icon(R::new(r.x + k, r.y + r.h / 2.0 - 10.0, 20.0, 20.0), 14.0, if e.color.is_some() { ink } else { fg }); k += 28.0; }
-                    let rw = if e.right.is_empty() { 0.0 } else { g.width(&e.right, 12.0, false).min(r.w * 0.6) + 8.0 };
+                    let aw = if e.aux_icon != 0 && e.aux().is_some() { 30.0 } else { 0.0 };
+                    let rw = if e.right.is_empty() { 0.0 } else { g.width(&e.right, 12.0, false).min((r.w - aw) * 0.6) + 8.0 };
                     let th = if e.sub.is_empty() { r.h } else { 22.0 };
                     let ty = if e.sub.is_empty() { r.y } else { r.y + 3.0 };
-                    g.text(&e.text, R::new(r.x + k, ty, r.w - k - rw, th), 12.5, e.bold, Al::L, ink);
-                    g.text(&e.sub, R::new(r.x + k, r.y + 22.0, r.w - k - rw, 16.0), 11.0, false, Al::L, fg2);
-                    g.text(&e.right, R::new(r.x + r.w - rw, r.y, rw, r.h), 12.0, false, Al::R, fg2);
+                    g.text(&e.text, R::new(r.x + k, ty, (r.w - k - rw - aw).max(0.0), th), 12.5, e.bold, Al::L, ink);
+                    g.text(&e.sub, R::new(r.x + k, r.y + 22.0, (r.w - k - rw - aw).max(0.0), 16.0), 11.0, false, Al::L, fg2);
+                    g.text(&e.right, R::new(r.x + r.w - aw - rw, r.y, rw, r.h), 12.0, false, Al::R, fg2);
+                    if aw > 0.0 {
+                        let b = R::new(r.x + r.w - 26.0, r.y + r.h / 2.0 - 12.0, 24.0, 24.0);
+                        if over(b) { g.fill(b, 6.0, g.hover()); }
+                        g.glyph(e.aux_icon, b, 12.5, if over(b) { fg } else { fg2 });
+                        aux_r = Some(b);
+                    }
                 }
                 Tag::Bar => {
                     g.text(&e.text, R::new(r.x, r.y + 2.0, r.w * 0.6, 18.0), 12.0, false, Al::L, if e.dim { fg2 } else { fg });
@@ -450,14 +544,17 @@ impl App {
                     typed = true;
                     let q = R::new(r.x, r.y + 3.0, r.w, 30.0);
                     g.fill(q, 9.0, g.track());
+                    let lead = if e.icon != 0 { g.glyph(e.icon, R::new(q.x + 8.0, q.y, 18.0, q.h), 13.0, fg2); 22.0 } else { 0.0 };
+                    let tx = q.x + 10.0 + lead;
                     let tw = g.width(&p.query, 12.5, false);
-                    let room = q.w - 24.0;
+                    let room = (q.w - 22.0 - lead).max(20.0);
                     // 太长时显示末尾
                     let mut t = &p.query[..];
                     if tw > room { for (k, _) in p.query.char_indices() { t = &p.query[k..]; if g.width(t, 12.5, false) <= room { break; } } }
-                    if t.is_empty() { g.text(&e.text, R::new(q.x + 15.0, q.y, room, q.h), 12.5, false, Al::L, fg2); }
-                    g.text(t, R::new(q.x + 10.0, q.y, room + 6.0, q.h), 12.5, false, Al::L, fg);
-                    let cx = q.x + 10.0 + if t.is_empty() { 0.0 } else { tw.min(room) + 1.0 };
+                    if p.sel_all && !t.is_empty() { g.fill(R::new(tx - 2.0, q.y + 5.0, tw.min(room) + 4.0, 20.0), 4.0, rgba(0x0A84FF, 0.28)); }
+                    if t.is_empty() { g.text(&e.text, R::new(tx + 2.0, q.y, room, q.h), 12.5, false, Al::L, fg2); }
+                    g.text(t, R::new(tx, q.y, room + 4.0, q.h), 12.5, false, Al::L, fg);
+                    let cx = tx + if t.is_empty() { 0.0 } else { tw.min(room) + 1.0 };
                     g.fill(R::new(cx, q.y + 7.0, 1.5, 16.0), 0.0, g.accent);
                     self.caret.set((cx, q.y + 6.0));
                 }
@@ -488,6 +585,22 @@ impl App {
                     slider(g, &mut h, r.x, r.y + head + 2.0, r.w, (v - lo) / (hi - lo), e.icon, Act::UiSlide(e.act.clone()));
                     if !e.act.is_empty() { for (q, a) in h { inside(hits, q, a); } }
                 }
+                Tag::Select if e.drop => {
+                    g.fill(r, 14.0, g.track());
+                    if over(r) { g.fill(r, 14.0, g.hover()); }
+                    let mut x = r.x + 10.0;
+                    if has { icon(R::new(x, r.y + 6.0, 16.0, 16.0), 11.5, fg2); x += 20.0; }
+                    let room = (r.x + r.w - 22.0 - x).max(0.0);
+                    let pre = if e.text.is_empty() { String::new() } else { format!("{}: ", e.text) };
+                    let pw = if pre.is_empty() { 0.0 } else { g.width(&pre, 11.5, false).min(room * 0.55) };
+                    if pw > 0.0 { g.text(&pre, R::new(x, r.y, pw + 2.0, r.h), 11.5, false, Al::L, fg2); }
+                    let val = if e.value.is_empty() { "" } else { &e.value };
+                    if room > pw { g.text(val, R::new(x + pw, r.y, room - pw, r.h), 11.5, true, Al::L, fg); }
+                    g.glyph(0xE70D, R::new(r.x + r.w - 20.0, r.y, 14.0, r.h), 8.5, fg2);
+                    if !e.act.is_empty() && !e.labels.is_empty() {
+                        inside(hits, r, Act::UiDrop(e.act.clone(), e.labels.clone(), val.into()));
+                    }
+                }
                 Tag::Select => {
                     let head = if e.text.is_empty() { 0.0 } else { 20.0 };
                     g.text(&e.text, R::new(r.x, r.y + 2.0, r.w, 18.0), 12.0, false, Al::L, if e.dim { fg2 } else { fg });
@@ -517,10 +630,13 @@ impl App {
                 Tag::Input | Tag::Gap | Tag::Isle | Tag::Columns | Tag::Col | Tag::End => {}
             }
             if let Some(a) = e.click().filter(|_| !matches!(e.tag, Tag::Input | Tag::Switch | Tag::Slider | Tag::Select | Tag::Canvas | Tag::Columns | Tag::Col | Tag::End)) {
+                let row_w = aux_r.map_or(hit.w, |b| (b.x - hit.x - 2.0).max(0.0));
                 let (a0, a1) = (hit.y.max(view.y), (hit.y + hit.h).min(view.y + view.h));
-                hits.push((R { y: a0, h: a1 - a0, ..hit }, a));
+                if a1 > a0 && row_w > 0.0 { hits.push((R { y: a0, h: a1 - a0, w: row_w, ..hit }, a)); }
             }
+            if let (Some(b), Some(aux)) = (aux_r, e.aux()) { inside(hits, b, aux); }
         }
+        drop(nav);
         if note > 0.0 { g.text(&q.err, R::new(x0 + 4.0, dy + l.h + 6.0, cw - 8.0, 18.0), 11.0, false, Al::L, rgba(0xFF9F0A, 1.0)); }
         g.clip(None);
         // 动作执行中：顶边一条细线
