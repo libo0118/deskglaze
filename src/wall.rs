@@ -10,6 +10,7 @@ use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+pub type Pic = (u32, u32, Vec<u8>);
 pub struct Wall {
     /// 所在屏的左上角
     org: (i32, i32),
@@ -19,6 +20,9 @@ pub struct Wall {
     /// 第一行对应的半分辨率纵坐标
     y0: i32,
     px: Vec<u8>,
+    /// 整张壁纸的缩略图、模糊过的（BGRX）：(宽, 高, 像素)，设置里的小样用
+    pub mini: Pic,
+    pub fog: Pic,
     /// 顶栏区域的平均亮度 0..1
     pub top: f32,
     /// 屏幕底边同样高度的平均亮度
@@ -199,7 +203,45 @@ fn read(path: &str, sw: i32, sh: i32, bar: i32) -> Option<Wall> {
     let rows = ((bar / 2).clamp(4, h) * w * 4) as usize;
     let avg = |b: &[u8]| (b.chunks_exact(4).map(|p| lum(p[0] as f32, p[1] as f32, p[2] as f32) as f64).sum::<f64>() / (rows / 4) as f64 / 255.0) as f32;
     let y0 = h - h / 4;
-    Some(Wall { org: (0, 0), w, h: h - y0, y0, top: avg(&px[..rows]), bot: avg(&px[px.len() - rows..]), tone: tone(&px), px: px[(y0 * w * 4) as usize..].to_vec() })
+    let mini = shrink(&px, w, h, 480);
+    let fog = fog(shrink(&mini.2, mini.0 as i32, mini.1 as i32, 120));
+    Some(Wall { org: (0, 0), mini, fog, w, h: h - y0, y0, top: avg(&px[..rows]), bot: avg(&px[px.len() - rows..]), tone: tone(&px), px: px[(y0 * w * 4) as usize..].to_vec() })
+}
+
+/// 缩到不超过 to 宽，每格取平均
+fn shrink(px: &[u8], w: i32, h: i32, to: i32) -> Pic {
+    let (nw, nh) = if w <= to { (w, h) } else { (to, (h * to / w).max(1)) };
+    let mut o = Vec::with_capacity((nw * nh * 4) as usize);
+    for y in 0..nh {
+        let (a, b) = (y * h / nh, ((y + 1) * h / nh).max(y * h / nh + 1));
+        for x in 0..nw {
+            let (l, r) = (x * w / nw, ((x + 1) * w / nw).max(x * w / nw + 1));
+            let mut s = [0u32; 3];
+            for j in a..b { for i in l..r { let p = &px[((j * w + i) * 4) as usize..]; for c in 0..3 { s[c] += p[c] as u32; } } }
+            let n = ((b - a) * (r - l)) as u32;
+            o.extend([(s[0] / n) as u8, (s[1] / n) as u8, (s[2] / n) as u8, 255]);
+        }
+    }
+    (nw as u32, nh as u32, o)
+}
+/// 毛玻璃后面看到的样子：糊开，颜色更鲜一点，与系统里的一致
+fn fog((w, h, mut px): Pic) -> Pic {
+    let (iw, ih) = (w as i32, h as i32);
+    for _ in 0..2 {
+        for (dx, dy) in [(1, 0), (0, 1)] {
+            let from = px.clone();
+            for y in 0..ih { for x in 0..iw {
+                let mut s = [0u32; 3];
+                for d in -3..=3 { let p = &from[(((y + d * dy).clamp(0, ih - 1) * iw + (x + d * dx).clamp(0, iw - 1)) * 4) as usize..]; for c in 0..3 { s[c] += p[c] as u32; } }
+                for c in 0..3 { px[((y * iw + x) * 4) as usize + c] = (s[c] / 7) as u8; }
+            } }
+        }
+    }
+    for p in px.chunks_exact_mut(4) {
+        let l = lum(p[0] as f32, p[1] as f32, p[2] as f32);
+        for c in &mut p[..3] { *c = (l + (*c as f32 - l) * 1.4).clamp(0.0, 255.0) as u8; }
+    }
+    (w, h, px)
 }
 
 /// 自检：整张图片，尺寸同屏幕
@@ -300,7 +342,7 @@ mod tests {
     }
     #[test]
     fn bend_matches_full_redraw() {
-        let wall = |k: i32| Arc::new(Wall { org: (-1920, 0), w: 1920, h: 200, y0: 880, px: (0..1920 * 200 * 4).map(|i: i32| (i.wrapping_mul(k) >> 7) as u8).collect(), top: 0.0, bot: 0.0, tone: 0 });
+        let wall = |k: i32| Arc::new(Wall { mini: Default::default(), fog: Default::default(), org: (-1920, 0), w: 1920, h: 200, y0: 880, px: (0..1920 * 200 * 4).map(|i: i32| (i.wrapping_mul(k) >> 7) as u8).collect(), top: 0.0, bot: 0.0, tone: 0 });
         let (w, w2) = (wall(7919), wall(104729));
         let mut b = Bend::default();
         let mut same = |w: &Arc<Wall>, r: [f32; 4], rad: f32, s: f32, org: (i32, i32)| {

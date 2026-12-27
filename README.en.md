@@ -36,7 +36,7 @@ https://github.com/user-attachments/assets/f132726a-ed70-4f90-89b3-f9efb504036b
 | | |
 | :---: | --- |
 | 🪶 **Small** | Rust and plain Win32. A single exe under 4 MB, no installer |
-| 🫧 **Glassy** | Liquid glass, frosted glass, transparent or solid, with 15 built-in styles and 12 layouts |
+| 🫧 **Glassy** | Liquid glass, frosted glass, transparent or solid, with 23 built-in styles and 12 layouts |
 | 🖥️ **Multi-monitor** | Every screen gets its own top bar and Dock, each with its own switch. Runs on x64 and ARM64 |
 | 🧩 **Extensible** | A plugin is just a folder with a `plugin.ini`, installed online with one click |
 | 🛟 **Safe** | Never injects into or kills Explorer, and leaves the Shell registry keys alone (when it takes over notification banners it changes each app's banner switch, and restores it on exit). The system taskbar comes back automatically after a crash |
@@ -44,7 +44,7 @@ https://github.com/user-attachments/assets/f132726a-ed70-4f90-89b3-f9efb504036b
 ## ✨ Features
 
 - 🚢 **Dock**: magnification, running indicators, window previews (rest on one to see the full window), task progress and badges (optionally each app's own badge icon, animation included), recent files (jump lists), context menus (with End task), drag to reorder, hold an icon over another to group them and click the group to fan it out, drag in to pin, drag up to remove, drop files on an icon to open them, hold a drag over an icon to bring its window forward, Recycle Bin; auto-hide always, only when a window is maximized or full screen, or only when a window covers the Dock
-- 🎨 **Styles**: 4 materials and 15 presets; 12 color schemes (Nord, Catppuccin, Dracula, Gruvbox, Tokyo Night, Rosé Pine and more), each with a light and a dark version; light, dark, follow system or automatic at night; accent color, optionally taken from the wallpaper; monochrome, tinted or soft icons; running indicator style, borders, shadows and font; three slots for saving a complete setup
+- 🎨 **Styles**: 4 materials and 23 presets; 12 color schemes (Nord, Catppuccin, Dracula, Gruvbox, Tokyo Night, Rosé Pine and more), each with a light and a dark version; light, dark, follow system or automatic at night; accent color, optionally taken from the wallpaper; monochrome, tinted or soft icons; running indicator style, borders, shadows and font; three slots for saving a complete setup
 - 💧 **Real liquid glass** (optional, off by default): the GPU refracts whatever is behind the glass in real time, with bent edges and slight color fringing; nothing is redrawn while the picture is unchanged
 - 🧭 **Layout presets**: macOS, Windows 11 / 10, classic taskbar, Ubuntu, GNOME, ChromeOS, elementary, Linux Mint, right-hand Dock, touch and compact. Switch with one click and go back any time
 - 🔍 **App panel**: Frequent / All / Alphabet / Category tabs, plus your own groups for files, folders and apps, search with full pinyin or initials, seven views (grid, list, full screen, start menu, split, compact list, spotlight search); icons can zoom, rise, bounce or just highlight on hover; lists apps only, without uninstallers, documents or URLs

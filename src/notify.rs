@@ -2,8 +2,9 @@
 //! 未授权时系统原生通知照常工作。通知内容只在内存中，不写日志。
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::*;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows::core::{s, w, Interface, GUID, HSTRING, PCWSTR, PWSTR};
 use windows::UI::Notifications::Management::*;
 use windows::UI::Notifications::*;
@@ -19,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, GetForeg
 #[derive(Clone, Debug, PartialEq)]
 pub struct Note { pub id: u32, pub app: String, pub aumid: String, pub title: String, pub body: String, /** UTC FILETIME */ pub time: i64 }
 
-pub enum Cmd { Sync, Quiet, Remove(u32), RemoveMany(Vec<u32>), Clear, Ask }
+pub enum Cmd { Sync, /** 通知库变了，看看通知有没有变 */ Check, Quiet, Remove(u32), RemoveMany(Vec<u32>), Clear, Ask }
 
 pub static LIST: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 pub static FRESH: Mutex<Vec<Note>> = Mutex::new(Vec::new());
@@ -143,26 +144,84 @@ fn merge(list: Vec<Note>, shown: Vec<Note>, skip: impl Fn(&Note) -> bool) -> Vec
 /// 目录监听不可用：系统会延迟更新内存映射文件的时间戳。由界面线程现有的每秒定时器调用。
 pub fn poll() {
     use std::io::Read;
-    static LAST: Mutex<[u8; 48]> = Mutex::new([0; 48]);
-    static AGAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static LAST: Mutex<([u8; 48], Pace)> = Mutex::new(([0; 48], Pace { want: 0, sent: None, moved: None }));
     if !allowed() { return; }
     static PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
     let p = PATH.get_or_init(|| std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Microsoft\\Windows\\Notifications\\wpndatabase.db-shm"));
     let mut b = [0u8; 48];
     if std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut b)).is_err() { return; }
     let mut l = LAST.lock().unwrap();
-    let changed = *l != b;
-    *l = b;
-    // 变化后下一秒再补一次，避免计数先于通知可读
-    if AGAIN.swap(changed, std::sync::atomic::Ordering::Relaxed) || changed { send(Cmd::Sync); }
+    let changed = l.0 != b;
+    l.0 = b;
+    if l.1.step(changed, &IDLE, Instant::now()) { send(Cmd::Check); }
+}
+/// 连着几次同步都没发现通知有变化。有变化就清零
+static IDLE: AtomicU32 = AtomicU32::new(0);
+/// 通知库一直在变、通知却没变（系统或别的应用在反复写库，也可能是我们的读取引起的）时，同步越来越稀，免得跟着空转
+struct Pace { /** 还要同步几次 */ want: u8, sent: Option<Instant>, /** 库上次变化 */ moved: Option<Instant> }
+impl Pace {
+    fn gap(idle: u32) -> Duration { Duration::from_secs(match idle { 0..=5 => 0, n => (1u64 << (n - 5).min(5)).min(30) }) }
+    fn step(&mut self, changed: bool, idle: &AtomicU32, now: Instant) -> bool {
+        let mut gap = Self::gap(idle.load(Relaxed));
+        if changed {
+            // 变化后下一秒再补一次，避免计数先于通知可读
+            self.want = 2;
+            self.moved = Some(now);
+        } else if self.moved.is_none_or(|t| now - t > gap + Duration::from_secs(5)) {
+            // 隔了比同步间隔还久都没再变：消停了，恢复随到随读
+            idle.store(0, Relaxed);
+            gap = Duration::ZERO;
+        }
+        if self.want == 0 || self.sent.is_some_and(|t| now - t < gap) { return false; }
+        self.want -= 1;
+        self.sent = Some(now);
+        true
+    }
+}
+
+/// 每条通知是哪个应用发的。每读一次 `AppInfo`，系统都会在推送日志里记一条 3049，所以同一个应用只读一次
+#[derive(Default)]
+struct Apps {
+    /// 通知编号 →（通知时间，应用名，应用标识，读过几次）
+    ids: HashMap<u32, (i64, String, String, u8)>,
+    /// 库里记的应用标识 →（应用名，应用标识）
+    names: HashMap<String, (String, String)>,
+}
+/// 读不到应用信息时最多试几次
+const APP_TRIES: u8 = 3;
+/// key 是库里记的应用标识，不知道就是空的
+fn app_of(apps: &mut Apps, id: u32, time: i64, key: &str, load: impl FnOnce() -> (String, String)) -> (String, String) {
+    // 系统重建通知库后编号会从头来，时间对不上就不是同一条
+    let tries = match apps.ids.get(&id) {
+        Some((t, app, aumid, n)) if *t == time => {
+            if !aumid.is_empty() || *n >= APP_TRIES { return (app.clone(), aumid.clone()); }
+            *n
+        }
+        _ => 0,
+    };
+    let (app, aumid) = apps.names.get(key).cloned().unwrap_or_else(load);
+    if !key.is_empty() && !app.is_empty() && !aumid.is_empty() { apps.names.insert(key.into(), (app.clone(), aumid.clone())); }
+    apps.ids.insert(id, (time, app.clone(), aumid.clone(), tries + 1));
+    (app, aumid)
+}
+
+/// 库里的一条通知：编号，内容有没有变的凭据，应用标识
+type Row = (u32, String, String);
+/// 要不要向系统取通知：库里的通知变了，或者有的还没取到（库可能比接口先看到，最多取 3 次）。库读不了就只能每次都取
+fn stale(rows: &Option<Vec<Row>>, was: &Option<Vec<Row>>, sys: &[Note], tries: u8) -> bool {
+    let Some(v) = rows else { return true };
+    rows != was || tries < 3 && v.iter().any(|r| !sys.iter().any(|n| n.id == r.0))
 }
 
 /// 任何一项读不到都不丢弃整条通知：至少显示是哪个应用、什么时候
-fn read(n: &UserNotification) -> Option<Note> {
+fn read(n: &UserNotification, apps: &mut Apps, rows: &[Row]) -> Option<Note> {
     let id = n.Id().ok()?;
-    let info = n.AppInfo().ok();
-    let app = info.as_ref().and_then(|i| i.DisplayInfo().ok()).and_then(|d| d.DisplayName().ok()).map(|s| s.to_string()).unwrap_or_default();
-    let aumid = info.and_then(|i| i.AppUserModelId().ok()).map(|s| s.to_string()).unwrap_or_default();
+    let time = n.CreationTime().map(|t| t.UniversalTime).unwrap_or(0);
+    let (app, aumid) = app_of(apps, id, time, rows.iter().find(|r| r.0 == id).map_or("", |r| &r.2), || {
+        let info = n.AppInfo().ok();
+        let app = info.as_ref().and_then(|i| i.DisplayInfo().ok()).and_then(|d| d.DisplayName().ok()).map(|s| s.to_string()).unwrap_or_default();
+        (app, info.and_then(|i| i.AppUserModelId().ok()).map(|s| s.to_string()).unwrap_or_default())
+    });
     let texts = |b: NotificationBinding| -> Vec<String> {
         b.GetTextElements().map(|t| t.into_iter().filter_map(|t| t.Text().ok()).map(|s| s.to_string()).filter(|s| !s.trim().is_empty()).collect()).unwrap_or_default()
     };
@@ -173,7 +232,7 @@ fn read(n: &UserNotification) -> Option<Note> {
     let mut t = t.into_iter();
     let title = t.next().unwrap_or_else(|| t!("notify.untitled").into());
     let app = if app.is_empty() { aumid.rsplit(['\\', '.']).next().unwrap_or("").to_string() } else { app };
-    Some(Note { id, app, aumid, title, body: t.collect::<Vec<_>>().join("\n"), time: n.CreationTime().map(|t| t.UniversalTime).unwrap_or(0) })
+    Some(Note { id, app, aumid, title, body: t.collect::<Vec<_>>().join("\n"), time })
 }
 
 /// 取图标、打开应用用的目标：系统通知给的是应用标识，代记的是程序路径
@@ -709,6 +768,37 @@ fn payloads(s: &Sq, ids: &[u32]) -> Option<Vec<(u32, String, String)>> {
     }
 }
 
+/// 库里现有的通知。None 是库读不了
+fn toasts(s: &Sq, now: i64) -> Option<Vec<Row>> {
+    let mut path = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Microsoft\\Windows\\Notifications\\wpndatabase.db").to_string_lossy().into_owned().into_bytes();
+    path.push(0);
+    let sql = c"SELECT N.Id, ifnull(N.ArrivalTime,0)||','||ifnull(N.DataVersion,0)||','||ifnull(length(N.Payload),0)||','||(ifnull(N.ExpiryTime,0) BETWEEN 1 AND ?1)||','||\
+        ifnull((SELECT group_concat(D.Key||'='||ifnull(D.Value,'')) FROM NotificationData D WHERE D.NotificationId=N.Id),''), ifnull(H.PrimaryId,'') \
+        FROM Notification N LEFT JOIN NotificationHandler H ON H.RecordId=N.HandlerId WHERE N.Type='toast' ORDER BY N.Id";
+    let (mut db, mut st, mut out): (P, P, _) = (std::ptr::null_mut(), std::ptr::null_mut(), vec![]);
+    unsafe {
+        // 1 = 只读：不建库、不改库
+        let mut ok = (s.open)(path.as_ptr(), &mut db, 1, std::ptr::null()) == 0 && (s.prepare)(db, sql.as_ptr() as _, -1, &mut st, std::ptr::null_mut()) == 0;
+        if ok {
+            (s.bind)(st, 1, now);
+            let col = |i: i32| {
+                let (p, n) = ((s.blob)(st, i), (s.bytes)(st, i));
+                if p.is_null() || n <= 0 { String::new() } else { String::from_utf8_lossy(std::slice::from_raw_parts(p, n as usize)).into_owned() }
+            };
+            // 100 = 有一行，101 = 读完了，其他是出错
+            let end = loop {
+                let r = (s.step)(st);
+                if r != 100 { break r; }
+                if let Ok(id) = col(0).parse() { out.push((id, col(1), col(2))); }
+            };
+            ok = end == 101;
+        }
+        if !st.is_null() { (s.finalize)(st); }
+        if !db.is_null() { (s.close)(db); }
+        ok.then_some(out)
+    }
+}
+
 /// 最多重试几次读取通知库正文（刚到通知时 SQLite WAL 可能尚未落盘，而 condensed 历史通知本身无 Payload）
 const PAYLOAD_TRIES: u8 = 3;
 
@@ -737,6 +827,9 @@ pub fn start(ui: HWND) {
         let Ok(l) = UserNotificationListener::Current() else { return };
         let mut seen: HashSet<u32> = HashSet::new();
         let mut first = true;
+        let mut apps = Apps::default();
+        // 上次向系统取到的通知，以及当时库里的样子、照这个样子取过几次
+        let (mut sys, mut was, mut tries): (Vec<Note>, Option<Vec<Row>>, u8) = (vec![], None, 0);
         // 主人清除过、系统却还在返回的：不再显示
         let mut gone: HashSet<u32> = HashSet::new();
         // 系统横幅现在是不是由我们关着；已经确认处理过横幅设置的应用；每条通知读取正文的尝试状态
@@ -745,6 +838,7 @@ pub fn start(ui: HWND) {
         let mut cmd = Some(Cmd::Sync);
         loop {
             let mut recheck_banners = false;
+            let check = matches!(cmd, Some(Cmd::Check));
             match cmd.take() {
                 Some(Cmd::Ask) => {
                     let ok = l.RequestAccessAsync().and_then(|o| o.join()).ok() == Some(UserNotificationListenerAccessStatus::Allowed);
@@ -771,15 +865,28 @@ pub fn start(ui: HWND) {
                 }
                 _ => {}
             }
-            let ok = l.GetAccessStatus().ok() == Some(UserNotificationListenerAccessStatus::Allowed);
+            // 有的电脑上，向系统取一次通知就会让通知服务写几十 MB 硬盘，写了库又变、又来取，没完没了。
+            // 所以先自己只读地看一眼库：通知没变就用上次取到的，不去惊动系统
+            let rows = sq.get_or_insert_with(sq_load).as_ref().and_then(|s| toasts(s, now_filetime()));
+            let ask = stale(&rows, &was, &sys, tries);
+            let ok = if check && !ask { allowed() } else { l.GetAccessStatus().ok() == Some(UserNotificationListenerAccessStatus::Allowed) };
             ALLOWED.store(ok, std::sync::atomic::Ordering::Relaxed);
             // 没有读取权限就显示不了自己的横幅，系统的必须留着
             let own = ok && OWN.load(Relaxed);
             if own != quiet { banners(own); quiet = own; known.clear(); }
             else if recheck_banners && quiet { banners(true); }
             if ok {
-                if let Ok(v) = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|o| o.join()) {
-                    let mut all: Vec<Note> = v.into_iter().filter_map(|n| read(&n)).collect();
+                let got = if ask {
+                    #[cfg(test)]
+                    tests::ASKED.fetch_add(1, Relaxed);
+                    l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|o| o.join()).map(|v| v.into_iter().filter_map(|n| read(&n, &mut apps, rows.as_deref().unwrap_or_default())).collect())
+                } else { Ok(sys.clone()) };
+                if let Ok(mut all) = got {
+                    if ask {
+                        tries = if rows == was { tries.saturating_add(1) } else { 1 };
+                        was = rows;
+                        sys = all.clone();
+                    }
                     // 头一回发通知的应用：系统刚给它建了设置项，现在才关得了它的横幅；只有确实在注册表里处理过才记入 known，避免键晚写时漏关
                     if quiet && all.iter().any(|n| !n.aumid.is_empty() && !known.contains(&n.aumid)) {
                         banners(true);
@@ -787,6 +894,7 @@ pub fn start(ui: HWND) {
                             if !n.aumid.is_empty() && banner_handled(&n.aumid) { known.insert(n.aumid.clone()); }
                         }
                     }
+                    apps.ids.retain(|id, _| all.iter().any(|n| n.id == *id));
                     asked.retain(|id, _| all.iter().any(|n| n.id == *id));
                     OPENS.lock().unwrap().retain(|l| all.iter().any(|n| n.id == l.0));
                     LOGOS.lock().unwrap().retain(|l| all.iter().any(|n| n.id == l.0));
@@ -833,9 +941,11 @@ pub fn start(ui: HWND) {
                     seen = all.iter().map(|n| n.id).collect();
                     if !faked() { *LIST.lock().unwrap() = all; }
                     first = false;
+                    if !same { IDLE.store(0, Relaxed); } else if check { IDLE.fetch_add(1, Relaxed); }
                     if same { match rx.recv() { Ok(c) => { cmd = Some(c); continue } Err(_) => return } }
                 }
             } else {
+                was = None;
                 *LIST.lock().unwrap() = LOCAL.lock().unwrap().iter().map(|(n, _)| n.clone()).chain(HELD.lock().unwrap().iter().cloned()).collect();
             }
             tell();
@@ -858,6 +968,84 @@ mod tests {
         assert_eq!(ids(merge(vec![], vec![n(OURS + 1, "wx", "x", 5), n(PLUG, "p", "1", 3), n(PLUG, "p", "2", 4)], |_| false)), [PLUG, PLUG]);
         assert_eq!(ids(merge(list, vec![], |n| n.aumid == "a")), [4]);
         assert_eq!(ids(merge((0..9).map(|i| n(i, "a", &i.to_string(), i as i64)).collect(), vec![], |_| false)), [8, 7, 6, 5, 4]);
+    }
+
+    /// 每秒检查一次，跑 secs 秒，moves 说这一秒库有没有变。返回同步的时刻
+    fn paced(secs: u64, useful: bool, moves: impl Fn(u64, &[u64]) -> bool) -> Vec<u64> {
+        let (mut p, idle, t0, mut at) = (Pace { want: 0, sent: None, moved: None }, AtomicU32::new(0), Instant::now(), vec![]);
+        for s in 0..secs {
+            if p.step(moves(s, &at), &idle, t0 + Duration::from_secs(s)) {
+                at.push(s);
+                if useful { idle.store(0, Relaxed); } else { idle.fetch_add(1, Relaxed); }
+            }
+        }
+        at
+    }
+    #[test]
+    fn sync_slows_down_when_nothing_new() {
+        // 变一次：马上同步，下一秒补一次
+        assert_eq!(paced(60, false, |s, _| s == 10), [10, 11]);
+        // 隔一阵来一条，一直随到随读
+        assert_eq!(paced(300, false, |s, _| s % 30 == 0).len(), 20);
+        // 通知真的在变（下载进度）：不放慢
+        assert_eq!(paced(100, true, |_, _| true).len(), 100);
+        // 库不停地写、通知没变：放慢到 30 秒一次
+        let v = paced(600, false, |_, _| true);
+        assert!(v.len() < 32 && v[v.len() - 1] - v[v.len() - 2] == 30, "{v:?}");
+        // 每次同步都引起下一次变化：同样会慢下来，不会自己恢复成每秒一次
+        let v = paced(600, false, |s, at| s == 0 || at.last() == Some(&(s - 1)));
+        assert!(v.len() < 32 && v[v.len() - 1] - v[v.len() - 2] == 30, "{v:?}");
+        // 消停之后又来一条：立即同步
+        let v = paced(400, false, |s, _| s < 200 || s == 350);
+        assert!(v.ends_with(&[350, 351]), "{v:?}");
+    }
+    #[test]
+    fn app_info_is_read_once() {
+        let (mut apps, n) = (Apps::default(), std::cell::Cell::new(0));
+        let mut get = |id, time, key: &str, aumid: &str| app_of(&mut apps, id, time, key, || { n.set(n.get() + 1); (aumid.to_uppercase(), aumid.into()) });
+        for _ in 0..5 { assert_eq!(get(1, 10, "", "a"), ("A".to_string(), "a".to_string())); }
+        assert_eq!(n.get(), 1);
+        // 编号被另一条通知用了
+        assert_eq!(get(1, 20, "", "b").1, "b");
+        assert_eq!(n.get(), 2);
+        // 读不到的只试几次；中途读到了就用读到的
+        for _ in 0..9 { get(2, 10, "", ""); }
+        assert_eq!(n.get(), 2 + APP_TRIES as i32);
+        get(3, 10, "", "");
+        assert_eq!(get(3, 10, "", "c").1, "c");
+        // 同一个应用的下一条不用再读；读不到的不能当成读到了
+        let k = n.get();
+        for id in 10..20 { assert_eq!(get(id, 10, "d", "d").1, "d"); }
+        assert_eq!(n.get(), k + 1);
+        get(30, 10, "e", "");
+        assert_eq!(get(31, 10, "e", "e").1, "e");
+    }
+    #[test]
+    fn system_is_asked_only_when_changed() {
+        let row = |id: u32, v: &str| (id, v.to_string(), "a".to_string());
+        let note = |id| Note { id, app: String::new(), aumid: "a".into(), title: String::new(), body: String::new(), time: 0 };
+        let one = Some(vec![row(1, "x")]);
+        // 头一次、库读不了、被清掉、多了一条、内容更新：要取
+        assert!(stale(&one, &None, &[], 0) && stale(&None, &None, &[note(1)], 9) && stale(&Some(vec![]), &one, &[note(1)], 1));
+        assert!(stale(&Some(vec![row(1, "x"), row(2, "x")]), &one, &[note(1)], 1) && stale(&Some(vec![row(1, "y")]), &one, &[note(1)], 1));
+        // 没变就不取；库里有、接口一直不给的，只多取两次
+        assert!(!stale(&one, &one, &[note(1)], 1) && !stale(&Some(vec![]), &Some(vec![]), &[], 1));
+        assert!(stale(&one, &one, &[], 1) && stale(&one, &one, &[], 2) && !stale(&one, &one, &[], 3));
+    }
+    /// 向系统取过几次通知
+    pub static ASKED: AtomicU32 = AtomicU32::new(0);
+    /// 通知中心里先留几条通知再手动运行：反复同步 8 秒，通知没变就不该再向系统取。期间可以增减通知，看列表跟不跟得上
+    #[test]
+    #[ignore]
+    fn sync_many_times() {
+        start(HWND::default());
+        std::thread::sleep(Duration::from_millis(500));
+        for s in 0..8 {
+            poll();
+            for _ in 0..10 { std::thread::sleep(Duration::from_millis(100)); send(Cmd::Sync); }
+            println!("第 {s} 秒：列表 {} 条，库里 {:?} 条，向系统取过 {} 次", LIST.lock().unwrap().len(), sq_load().and_then(|s| toasts(&s, now_filetime())).map(|v| v.len()), ASKED.load(Relaxed));
+        }
+        assert!(allowed() && ASKED.load(Relaxed) < 12);
     }
 
     #[test]

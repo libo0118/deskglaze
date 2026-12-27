@@ -561,10 +561,10 @@ impl App {
             if let Some(k) = solid { g.fill(plate, rad, rgba(k, 1.0)); }
             else if float || rad > 0.0 { g.plate(plate, rad, look); } else {
                 // 底色跟着文字走：深色壁纸上是深底白字，不会发灰
-                let t = g.tint(look.0, look.1);
+                let t = g.wear(plate, g.tint(look.0, look.1));
                 g.fill(plate, 0.0, match b.ink { _ if g.pal > 0 && look.0 != crate::config::CLEAR => t, 1 if see => rgba(0x1E1E20, t.a), 2 if see => rgba(0xF6F6F8, t.a), _ => t });
                 if look.0 == crate::config::CLEAR { g.fade(plate, if g.lit() { rgba(0, 0.20) } else { rgba(0xFFFFFF, 0.22) }, c.low()); }
-                else { g.fill(R::new(0.0, if c.low() { y } else { y + bh - 0.6 }, sw, 0.6), 0.0, g.line()); }
+                else { g.trim(plate, c.low(), t.a); }
             }
             let fg = g.fg();
             // 分组胶囊：每个区域一块，或每个模块一块
@@ -1423,7 +1423,10 @@ pub fn mark(g: &Gfx, o: &crate::config::Opts, style: u8, (x, y): (f32, f32), wid
 }
 #[allow(clippy::too_many_arguments)]
 fn mark_one(g: &Gfx, o: &crate::config::Opts, style: u8, (x, y): (f32, f32), wide: f32, on: bool, side: bool, bar: bool) {
-    let c = match (on, o.dot_accent || (bar && o.dot_style == 0)) { (true, true) => g.accent, (true, false) => g.fg(), _ => g.fg2() };
+    use crate::config::{BOLD, FLAT, NEON, TILES};
+    // 这几种底板带着强调色，指示也用强调色才搭；主人自己选过样式的照旧
+    let own = !bar && o.dot_style == 0 && matches!(o.finish, BOLD | NEON | FLAT | TILES);
+    let c = match (on, own || o.dot_accent || (bar && o.dot_style == 0)) { (true, true) => g.accent, (false, _) if own => C { a: 0.6, ..g.accent }, (true, false) => g.fg(), _ => g.fg2() };
     let (w, h) = match style {
         1 => { let k = if on { 2.2 } else { 1.9 }; return g.circle(x, y, k, c); }
         2 => (if on { 15.0 } else { 6.0 }, 2.6),

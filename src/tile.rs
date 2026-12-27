@@ -8,8 +8,9 @@ pub static CUSTOM: AtomicBool = AtomicBool::new(false);
 /// 图标配色：高 8 位是方式（0 原色 1 黑白 2 染色 3 淡雅），低 24 位是染色用的颜色
 pub static LOOK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// 上传显示前处理；缓存里存的始终是原色，换配色不用重新提取图标
-pub fn tone(px: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    let k = LOOK.load(Relaxed);
+pub fn tone(px: &[u8]) -> std::borrow::Cow<'_, [u8]> { tone_as(px, LOOK.load(Relaxed)) }
+/// 按指定的配色处理，k 同 LOOK
+pub fn tone_as(px: &[u8], k: u32) -> std::borrow::Cow<'_, [u8]> {
     if k >> 24 == 0 { return px.into(); }
     let t = [(k & 255) as f32, (k >> 8 & 255) as f32, (k >> 16 & 255) as f32];
     let mut o = px.to_vec();
@@ -246,7 +247,8 @@ const PAD: f32 = 100.0 / 1024.0;
 /// 图形在底板中的占比
 const LOGO: f32 = 0.74;
 
-pub fn apply(p: Pixels) -> Pixels { if ON.load(Relaxed) { tile(&p).unwrap_or(p) } else { p } }
+pub fn apply(p: Pixels) -> Pixels { apply_as(p, ON.load(Relaxed)) }
+pub fn apply_as(p: Pixels, on: bool) -> Pixels { if on { tile(&p).unwrap_or(p) } else { p } }
 
 /// 超椭圆的「半径」：1 在边线上
 fn sup(u: f32, v: f32) -> f32 { (u.abs().powi(5) + v.abs().powi(5)).powf(0.2) }

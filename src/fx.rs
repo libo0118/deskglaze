@@ -290,6 +290,10 @@ impl Drop for Quiet { fn drop(&mut self) { if !prepped(self.0) { quiet(self.0, f
 struct Fade(HWND);
 impl Drop for Fade { fn drop(&mut self) { fade(self.0, false); } }
 
+/// 藏起画布，放到所有窗口的最底下。不能只取消置顶：那样它会停在普通窗口的最前面，紧挨着主人刚用的窗口。
+/// Win+D 收起时系统记下「这个窗口排在画布后面」，恢复时照着放回去，而画布正置顶播动画，窗口就跟着变成置顶，别的窗口再也盖不住它
+fn park(h: HWND) { unsafe { let _ = SetWindowPos(h, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW); } }
+
 /// 看得见的边框（不含阴影），与捕获的画面一致
 pub fn frame(h: HWND) -> Option<Box4> {
     let mut r = RECT::default();
@@ -1764,7 +1768,7 @@ impl Gpu {
     fn hide(&self) {
         if !self.up.replace(false) { return; }
         unsafe {
-            let _ = SetWindowPos(self.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW);
+            park(self.hwnd);
             // 清空，下次显示时不会闪出旧画面
             self.ctx.OMSetRenderTargets(Some(&[Some(self.rtv.clone())]), None);
             self.ctx.ClearRenderTargetView(&self.rtv, &[0.0; 4]);
@@ -2840,6 +2844,21 @@ mod tests {
         assert!(can_prep(false, false));
         assert!(can_prep(true, true));
         assert!(!can_prep(true, false));
+    }
+    /// 藏起来的画布不能留在应用窗口前面，否则 Win+D 恢复时会把应用窗口带成置顶。全用自己的隐藏窗口，不碰桌面
+    #[test]
+    fn hidden_canvas_leaves_app_windows() {
+        let make = |ex| unsafe { CreateWindowExW(ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, None, None) }.unwrap();
+        let (app, canvas) = (make(WINDOW_EX_STYLE(0)), make(WS_EX_TOPMOST));
+        let topmost = |h| style(h) as u32 & WS_EX_TOPMOST.0 != 0;
+        assert!(topmost(canvas));
+        park(canvas);
+        let (mut h, mut below) = (app, false);
+        while let Ok(n) = unsafe { GetWindow(h, GW_HWNDNEXT) } { if n == canvas { below = true; break; } h = n; }
+        let flags = (topmost(canvas), topmost(app), unsafe { IsWindowVisible(canvas) }.as_bool());
+        unsafe { let _ = DestroyWindow(canvas); let _ = DestroyWindow(app); }
+        assert!(below, "画布还排在应用窗口前面");
+        assert_eq!(flags, (false, false, false));
     }
     #[test]
     fn hold_decisions() {

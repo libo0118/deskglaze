@@ -1210,7 +1210,13 @@ impl App {
                 self.content(g, p, &mut hits, &mut thumbs);
                 g.ink.set(0);
             } else {
-                if !loose && !bare { g.plate(plate, rad, look); }
+                if !loose && !bare {
+                    // 设置是普通窗口，边栏后面不画花样
+                    let was = g.finish.get();
+                    if matches!(p.kind, Kind::Settings) { g.finish.set(0); }
+                    g.plate(plate, rad, look);
+                    g.finish.set(was);
+                }
                 #[cfg(feature = "shot")] { g.flush(); crate::shot::lap(6, lap); }
                 self.content(g, p, &mut hits, &mut thumbs);
             }

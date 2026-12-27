@@ -11,7 +11,7 @@ const SLIDE: f32 = 0.20;
 const PAGE: f32 = 0.16;
 const FLASH: f32 = 1.6;
 
-struct Go { from: f32, to: f32, at: Instant, live: bool }
+struct Go { from: f32, to: f32, at: Instant, live: bool, /** 走完要几秒 */ len: f32 }
 #[derive(Default)]
 pub struct Glide {
     v: RefCell<HashMap<String, Go>>,
@@ -34,23 +34,25 @@ fn speed() -> f32 { crate::fx::SPEED.load(std::sync::atomic::Ordering::Relaxed).
 
 impl Glide {
     /// 名为 key 的东西该在 to，现在画在哪。头一次见到直接就位
-    pub fn at(&self, key: &str, to: f32) -> f32 { self.at_time(key, to, Instant::now()) }
-    fn at_time(&self, key: &str, to: f32, now: Instant) -> f32 {
+    pub fn at(&self, key: &str, to: f32) -> f32 { self.at_time(key, to, SLIDE, Instant::now()) }
+    fn at_time(&self, key: &str, to: f32, len: f32, now: Instant) -> f32 {
         let mut m = self.v.borrow_mut();
-        let Some(g) = m.get_mut(key) else { m.insert(key.into(), Go { from: to, to, at: now, live: false }); return to };
-        let here = |g: &Go| if g.live { g.from + (g.to - g.from) * ease((now - g.at).as_secs_f32() * speed() / SLIDE) } else { g.to };
+        let Some(g) = m.get_mut(key) else { m.insert(key.into(), Go { from: to, to, at: now, live: false, len }); return to };
+        let here = |g: &Go| if g.live { g.from + (g.to - g.from) * ease((now - g.at).as_secs_f32() * speed() / g.len) } else { g.to };
         // 途中又改了主意：从现在的位置接着走
-        if g.to != to { *g = Go { from: here(g), to, at: now, live: true }; }
-        if g.live && (now - g.at).as_secs_f32() * speed() >= SLIDE { g.live = false; }
+        if g.to != to { *g = Go { from: here(g), to, at: now, live: true, len }; }
+        if g.live && (now - g.at).as_secs_f32() * speed() >= g.len { g.live = false; }
         here(g)
     }
     /// 忘掉名字以 key 开头的，下次直接就位
     pub fn forget(&self, key: &str) { self.v.borrow_mut().retain(|k, _| !k.starts_with(key)); }
     /// 直接放到 x，之后从这里出发
-    fn put(&self, key: &str, x: f32) { self.v.borrow_mut().insert(key.into(), Go { from: x, to: x, at: Instant::now(), live: false }); }
+    fn put(&self, key: &str, x: f32) { self.v.borrow_mut().insert(key.into(), Go { from: x, to: x, at: Instant::now(), live: false, len: SLIDE }); }
     /// 同 at，并记下它占的地方
-    pub fn at_in(&self, key: &str, to: f32, r: R) -> f32 {
-        let x = self.at(key, to);
+    pub fn at_in(&self, key: &str, to: f32, r: R) -> f32 { self.slow_in(key, to, SLIDE, r) }
+    /// 同上，走 len 秒
+    pub fn slow_in(&self, key: &str, to: f32, len: f32, r: R) -> f32 {
+        let x = self.at_time(key, to, len, Instant::now());
         if self.v.borrow().get(key).is_some_and(|g| g.live) { self.mark(r); }
         x
     }
@@ -103,6 +105,9 @@ impl Glide {
         x
     }
 }
+
+/// 一排图标依次跳一下：整个过程走到 k（0..1）时，第 i 个跳起来多高（0..1），两头都是 0
+pub fn hop(k: f32, i: usize) -> f32 { ((k * 1.7 - i as f32 * 0.12).clamp(0.0, 1.0) * std::f32::consts::PI).sin().max(0.0) }
 
 /// 拖过头时越拉越紧，最多露出 14 像素
 pub fn rubber(x: f32, lo: f32, hi: f32) -> f32 {
@@ -173,7 +178,7 @@ mod tests {
     #[test]
     fn slides_and_rests() {
         let (g, t) = (Glide::default(), Instant::now());
-        let at = |to: f32, ms: u64| g.at_time("a", to, t + Duration::from_millis(ms));
+        let at = |to: f32, ms: u64| g.at_time("a", to, SLIDE, t + Duration::from_millis(ms));
         assert_eq!(at(0.0, 0), 0.0);
         assert!(!g.moving());
         assert_eq!(at(1.0, 10), 0.0);
@@ -185,6 +190,12 @@ mod tests {
         assert!(at(0.0, 120) < mid);
         assert_eq!(at(0.0, 900), 0.0);
         assert!(!g.moving());
+    }
+    #[test]
+    fn hops_in_turn() {
+        for i in 0..6 { assert!(hop(0.0, i) < 0.001 && hop(1.0, i) < 0.001, "{i}"); }
+        assert!(hop(0.2, 0) > hop(0.2, 1) && hop(0.2, 1) > hop(0.2, 3));
+        assert!((hop(0.5 / 1.7, 0) - 1.0).abs() < 0.001);
     }
     #[test]
     fn forgets() {

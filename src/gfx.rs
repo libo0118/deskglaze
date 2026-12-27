@@ -126,6 +126,8 @@ pub struct Gfx {
     /// 边框、阴影强弱（1 为默认），字体序号
     pub edge: f32,
     pub shadow: f32,
+    /// 底板的画法，见 config::FINISHES
+    pub finish: std::cell::Cell<u8>,
     font: u8,
     /// (正文, 图标) 字体；Windows 10 没有 Win11 的新字体，用旧的
     fams: (PCWSTR, PCWSTR, PCWSTR),
@@ -193,7 +195,7 @@ impl Gfx {
             let ui_fam = or(w!("Segoe UI Variable Text"), w!("Segoe UI"));
             let pf_fam = if has(w!("PingFang SC")) { w!("PingFang SC") } else if has(w!("HarmonyOS Sans SC")) { w!("HarmonyOS Sans SC") } else { ui_fam };
             let fams = (ui_fam, or(w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")), pf_fam);
-            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, round_stroke, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), scale: std::cell::Cell::new(1.0) })
+            Ok(Gfx { fams, old_icons: !has(w!("Segoe Fluent Icons")), dw, rt, soft, gpu, d2d, kind, lost: Default::default(), fails: Default::default(), brush, round_stroke, p_text, p_bold, p_smooth, rmode: std::cell::Cell::new(1), fmts: Default::default(), widths: Default::default(), lines: Default::default(), clips: Default::default(), comp: None, acrylic: false, queue: None, dark: false, pal: 0, tones: None, accent: rgba(0x0A84FF, 1.0), edge: 1.0, shadow: 1.0, finish: Default::default(), font: 0, style: 0, alpha: 0.55, blur: 1.0, ink: Default::default(), grads: Default::default(), origin: Default::default(), lens: Default::default(), bend: Default::default(), dry: std::cell::Cell::new(false), look: std::cell::Cell::new(255), scale: std::cell::Cell::new(1.0) })
         }
     }
 
@@ -381,7 +383,7 @@ impl Gfx {
     /// 圆角图片
     pub fn image_round(&self, b: &ID2D1Bitmap, r: R, rad: f32) { self.image_part(b, r, r, rad, 1.0); }
     /// 图片铺在 r，只露出圆角框 q 里的部分
-    fn image_part(&self, b: &ID2D1Bitmap, r: R, q: R, rad: f32, opacity: f32) {
+    pub fn image_part(&self, b: &ID2D1Bitmap, r: R, q: R, rad: f32, opacity: f32) {
         if self.dry.get() { return; }
         unsafe {
             let z = b.GetSize();
@@ -482,6 +484,18 @@ impl Gfx {
         let mut q = D2D1_LAYER_PARAMETERS { contentBounds: r.d2(), geometricMask: std::mem::ManuallyDrop::new(Some(p.clone())), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 }, opacity: op, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS_NONE };
         unsafe { self.rt.PushLayer(&q, None); std::mem::ManuallyDrop::drop(&mut q.geometricMask); }
     }
+    /// f 里画的东西绕 (x, y) 整体放大 k 倍
+    pub fn zoom(&self, (x, y): (f32, f32), k: f32, f: impl FnOnce()) {
+        if self.dry.get() || (k - 1.0).abs() < 0.0005 { return f(); }
+        let mut o = Matrix3x2::default();
+        unsafe {
+            self.rt.GetTransform(&mut o);
+            let (dx, dy) = (x - x * k, y - y * k);
+            self.rt.SetTransform(&Matrix3x2 { M11: o.M11 * k, M12: o.M12 * k, M21: o.M21 * k, M22: o.M22 * k, M31: dx * o.M11 + dy * o.M21 + o.M31, M32: dx * o.M12 + dy * o.M22 + o.M32 });
+            f();
+            self.rt.SetTransform(&o);
+        }
+    }
     /// 之后画在 r 里的内容整体半透明，直到 unlayer
     pub fn sheer(&self, r: R, op: f32) {
         let q = D2D1_LAYER_PARAMETERS { contentBounds: r.d2(), geometricMask: std::mem::ManuallyDrop::new(None), maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED, maskTransform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 }, opacity: op, opacityBrush: std::mem::ManuallyDrop::new(None), layerOptions: D2D1_LAYER_OPTIONS_NONE };
@@ -530,7 +544,7 @@ impl Gfx {
     /// 自检计时用：把攒着的绘制指令马上做完
     #[cfg(feature = "shot")]
     pub fn flush(&self) { unsafe { let _ = self.rt.Flush(None, None); } }
-    fn out(&self, r: R, pad: f32) -> bool {
+    pub fn out(&self, r: R, pad: f32) -> bool {
         self.clips.borrow().last().is_some_and(|c| r.x - pad > c.x + c.w || r.x + r.w + pad < c.x || r.y - pad > c.y + c.h || r.y + r.h + pad < c.y)
     }
     pub fn clip(&self, r: Option<R>) {
@@ -694,8 +708,91 @@ impl Gfx {
         if let Some((_, b)) = &*c { self.image(b, R::new(x0 / s, y0 / s, pw as f32 / s, ph as f32 / s), 1.0); }
     }
 
-    /// 玻璃板：阴影、底色、描边
+    /// 从左到右的强调色渐变，叠在底色上
+    fn blend(&self, r: R, rad: f32) {
+        if self.dry.get() || r.w <= 0.0 || r.h <= 0.0 || self.out(r, 1.0) { return; }
+        let a = self.accent;
+        // 面板里有强调色的字和按钮，大块的淡一些才看得清
+        let k = if r.w.min(r.h) > 120.0 { 0.45 } else { 1.0 };
+        // 色相转过去一截，单一强调色也能过渡出两种颜色
+        let b = C { r: (a.r + a.b) / 2.0, g: (a.g + a.r) / 2.0 * 0.6, b: (a.b + a.g) / 2.0, a: 1.0 };
+        let s = [(0.0, C { a: 0.50 * k, ..a }), (0.5, C { a: 0.26 * k, ..b }), (1.0, C { a: 0.50 * k, ..b })].map(|(position, color)| D2D1_GRADIENT_STOP { position, color });
+        let p = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: r.x, Y: r.y }, endPoint: Vector2 { X: r.x + r.w, Y: r.y + r.h } };
+        unsafe {
+            if let Ok(b) = self.rt.CreateGradientStopCollection(&s, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).and_then(|s| self.rt.CreateLinearGradientBrush(&p, None, &s)) {
+                self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }, &b);
+            }
+        }
+    }
+    /// 浅色下这几种画法的底板垫一层强调色：图标多半是白底的，放在白板上看不清。面板里字多，不动
+    pub fn wear(&self, r: R, t: C) -> C {
+        use crate::config::*;
+        if self.dark || r.w.min(r.h) > 120.0 || !matches!(self.finish.get(), BOLD | NEON | FLAT | TILES) { return t; }
+        let (a, k) = (self.accent, 0.30);
+        C { r: t.r + (a.r - t.r) * k, g: t.g + (a.g - t.g) * k, b: t.b + (a.b - t.b) * k, a: t.a }
+    }
+    /// 贴边满宽的顶栏没有整圈边框，只在朝里的一侧收个边。a 是底色浓度
+    pub fn trim(&self, r: R, low: bool, a: f32) {
+        use crate::config::*;
+        let k = self.finish.get();
+        if k == BLEND { self.blend(r, 0.0); }
+        let (h, c) = match k {
+            BOLD => (2.0, C { a: 1.0, ..self.fg() }),
+            NEON => (1.6, self.accent),
+            WIRE => (1.2, C { a: 0.7, ..self.fg() }),
+            FLAT => (2.0, self.accent),
+            _ => (0.6, self.line()),
+        };
+        if k == NEON { self.fade(R::new(r.x, if low { r.y } else { r.y + r.h - 9.0 }, r.w, 9.0), C { a: 0.22 * a.max(0.4), ..self.accent }, !low); }
+        self.fill(R::new(r.x, if low { r.y } else { r.y + r.h - h }, r.w, h), 0.0, c);
+    }
+    /// 底板：画法由 finish 决定，0 是一直以来的玻璃板
     pub fn plate(&self, r: R, rad: f32, (style, alpha): (u8, f32)) {
+        use crate::config::*;
+        let t = self.wear(r, self.tint(style, alpha));
+        let halo = |n: usize, step: f32, dy: f32, c: C| for i in 0..n {
+            let (d, k) = (i as f32 * step + 0.6, 1.0 - i as f32 / n as f32);
+            self.stroke(R::new(r.x - d, r.y - d + dy, r.w + 2.0 * d, r.h + 2.0 * d), rad + d, C { a: (c.a * k * k * self.shadow).min(1.0), ..c }, step + 0.15);
+        };
+        match self.finish.get() {
+            BOLD => {
+                let ink = C { a: 1.0, ..self.fg() };
+                // 底色透的时候影子会从里面透出来，干脆不画
+                if t.a > 0.85 && self.shadow > 0.0 { self.fill(R::new(r.x + 3.0, r.y + 3.0, r.w, r.h), rad, if self.dark { self.accent } else { ink }); }
+                self.fill(r, rad, t);
+                self.stroke(r.inset(1.0), (rad - 1.0).max(0.0), ink, 2.0);
+            }
+            NEON => {
+                halo(8, 1.35, 0.0, C { a: 0.34, ..self.accent });
+                self.fill(r, rad, t);
+                self.stroke(r.inset(2.2), (rad - 2.2).max(0.0), C { a: 0.22, ..self.accent }, 2.0);
+                self.stroke(r.inset(0.75), (rad - 0.75).max(0.0), self.accent, 1.5);
+            }
+            BLEND => {
+                halo(8, 1.35, 1.2, rgba(0, 0.075));
+                self.fill(r, rad, t);
+                self.blend(r, rad);
+                self.stroke(r.inset(0.5), (rad - 0.5).max(0.0), rgba(0xFFFFFF, (0.30 * self.edge).min(1.0)), 1.0);
+            }
+            WIRE => {
+                self.fill(r, rad, t);
+                self.stroke(r.inset(0.6), (rad - 0.6).max(0.0), C { a: (0.75 * self.edge).min(1.0), ..self.fg() }, 1.2);
+            }
+            LIFT => {
+                halo(9, 1.3, 2.0, rgba(0, 0.17));
+                self.fill(r, rad, t);
+            }
+            FLAT => {
+                self.fill(r, rad, t);
+                // 圆角的面板接不上直线，改成一圈淡边；竖着的 Dock 由它自己画在朝里的一侧
+                if rad > 0.0 { self.stroke(r.inset(0.5), (rad - 0.5).max(0.0), self.line(), 1.0); }
+                else if r.w >= r.h { self.fill(R::new(r.x, r.y, r.w, 2.0), 0.0, self.accent); }
+            }
+            _ => self.glass_plate(r, rad, (style, alpha)),
+        }
+    }
+    /// 玻璃板：阴影、底色、描边
+    fn glass_plate(&self, r: R, rad: f32, (style, alpha): (u8, f32)) {
         if style == crate::config::CLEAR {
             self.fill(r, rad, self.tint(style, alpha));
             return;
@@ -706,7 +803,7 @@ impl Gfx {
             let k = 1.0 - i as f32 / 8.0;
             self.stroke(R::new(r.x - d, r.y - d + 1.2, r.w + 2.0 * d, r.h + 2.0 * d), rad + d, rgba(0, 0.075 * k * k * self.shadow), 1.5);
         }
-        self.fill(r, rad, self.tint(style, alpha));
+        self.fill(r, rad, self.wear(r, self.tint(style, alpha)));
         if style == crate::config::LIQUID { self.refract(r, rad); return self.liquid(r, rad); }
         self.stroke(r.inset(0.5), rad - 0.5, rgba(0xFFFFFF, (if self.dark { 0.20 } else { 0.65 } * self.edge).min(1.0)), 1.0);
         self.stroke(r.inset(-0.4), rad + 0.4, rgba(0, (if self.dark { 0.45 } else { 0.14 } * self.edge).min(1.0)), 0.8);

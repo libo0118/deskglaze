@@ -84,7 +84,10 @@ impl App {
             o.draw(&self.g, |g| {
                 g.look.set(look.0);
                 // 与控制中心/通知中心共用 plate()：macOS 15 为磨砂玻璃，macOS 27 自动接入液态折射与镜面高光边
+                let was_fin = g.finish.get();
+                g.finish.set(0);
                 g.plate(r, rad, look);
+                g.finish.set(was_fin);
                 let fg = g.fg();
                 let ir = R::new(r.x + (r.w - 68.0) / 2.0, r.y + 34.0, 68.0, 68.0);
                 let fill_ratio = match kind {

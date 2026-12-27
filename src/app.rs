@@ -106,6 +106,15 @@ pub const RAW: &str = "raw:";
 pub const TPL: &str = "tpl:";
 /// 灵动岛中转站里的文件图标，文件离开中转站就释放
 pub const SHELF: &str = "shelf:";
+/// 设置里小样用的图标和壁纸：「card:配色,统一形状,强调色#原来的键」，离开设置后释放
+pub const CARD: &str = "card:";
+/// 从键里读出 (配色方式和颜色, 要不要统一形状)
+fn card_look(k: &str) -> Option<(u32, bool)> {
+    let mut p = k.strip_prefix(CARD)?.split_once('#')?.0.split(',');
+    let look: u32 = p.next()?.parse().ok()?;
+    let tile = p.next()? == "1";
+    Some((look << 24 | u32::from_str_radix(p.next()?, 16).ok()?, tile))
+}
 /// 输入法的图标：原样显示，不加底板、不改色调
 pub const TIP: &str = "tip:";
 pub enum AppIcon { Ready(ID2D1Bitmap), Wait, Missing }
@@ -153,7 +162,7 @@ impl Icons {
                     else { plain().or_else(|| if win != 0 { tasks::window_icon(win) } else { None }) };
                 let is_custom = key.starts_with("file:") || tasks::is_image(&target) || target.to_lowercase().ends_with(".ico");
                 let skip_tile = target.starts_with("bin:") || key.starts_with(PIC) || key.starts_with(TIP) || key.starts_with(RAW) || key.starts_with(TPL) || (is_custom && !crate::tile::CUSTOM.load(std::sync::atomic::Ordering::Relaxed));
-                let px = if skip_tile { px } else { px.map(crate::tile::apply) };
+                let px = if skip_tile { px } else if let Some((_, on)) = card_look(&key) { px.map(|p| crate::tile::apply_as(p, on)) } else { px.map(crate::tile::apply) };
                 LOADED.lock().unwrap().push((key, px));
                 icon_ready(ui);
             }
@@ -328,7 +337,7 @@ impl Icons {
                 continue;
             }
             let raw = k.starts_with(PIC) || k.starts_with(TIP) || k.starts_with(RAW);
-            let b = p.and_then(|(n, px)| if raw { g.bitmap(n, &px) } else { g.bitmap(n, &crate::tile::tone(&px)) });
+            let b = p.and_then(|(n, px)| if raw { g.bitmap(n, &px) } else if let Some((l, _)) = card_look(&k) { g.bitmap(n, &crate::tile::tone_as(&px, l)) } else { g.bitmap(n, &crate::tile::tone(&px)) });
             if let Some(t) = k.strip_prefix(APP) { r.0 = true; if b.is_none() { self.none.borrow_mut().insert(t.into()); } } else { r.1 = true }
             if b.is_none() && k.starts_with(TIP) { self.none.borrow_mut().insert(k.clone()); }
             // 已不需要的（面板关了）直接丢弃
@@ -336,6 +345,24 @@ impl Icons {
         }
         self.warm_done();
         r
+    }
+    /// 设置里小样用的应用图标。look 是配色方式，accent 是染色用的颜色，与正用着的配色无关
+    pub fn card(&self, look: u8, tile: bool, accent: u32, key: &str, target: &str, win: isize) -> Option<ID2D1Bitmap> {
+        self.get(&format!("{CARD}{look},{},{:06X}#{key}", tile as u8, if look == 2 { accent & 0xFFFFFF } else { 0 }), target, win, 64)
+    }
+    /// 设置里小样用的壁纸：(清楚的, 模糊的)
+    pub fn card_wall(&self, g: &Gfx) -> Option<(ID2D1Bitmap, ID2D1Bitmap)> {
+        let w = crate::wall::get()?;
+        let take = |n: &str, p: &crate::wall::Pic| {
+            let k = format!("{CARD}{n}{:p}", std::sync::Arc::as_ptr(&w));
+            if let Some(Some(b)) = self.map.borrow().get(&k) { return Some(b.clone()); }
+            // 换过壁纸，旧的不要了
+            self.map.borrow_mut().retain(|k, _| !k.starts_with(&format!("{CARD}{n}")));
+            let b = g.bitmap_wh(p.0, p.1, &p.2)?;
+            self.map.borrow_mut().insert(k, Some(b.clone()));
+            Some(b)
+        };
+        Some((take("wall", &w.mini)?, take("fog", &w.fog)?))
     }
     pub fn clear(&self) {
         self.map.borrow_mut().clear();
@@ -444,6 +471,8 @@ pub struct App {
     pub isle: crate::island::Isle,
     /// 换布局之前的配置，可以退回
     pub undo: Option<Config>,
+    /// 换风格之前的外观
+    pub undo_look: Option<crate::config::Opts>,
     /// 顶栏音乐动画的叠加层：只有十几像素宽，跳动时不必重绘整条顶栏
     eq: Option<Surface>,
     /// 平滑后的输出电平
@@ -574,6 +603,7 @@ fn look(g: &mut Gfx, c: &Config, ctl: HWND) {
     let accent = if c.accent_auto { crate::wall::get().map(|w| w.tone).unwrap_or(c.accent) } else { c.accent };
     g.accent = rgba(accent, 1.0);
     (g.edge, g.shadow) = (c.edge, c.shadow);
+    g.finish.set(c.finish);
     g.set_font(c.font);
     fx::SPEED.store((c.speed * 100.0) as u32, SeqCst);
     view::set_ui(c.ui_scale, c.text_follow);
@@ -683,7 +713,7 @@ impl App {
             pending_overlays: RefCell::default(),
             top: AppBar::new(top, ABE_TOP), bot: AppBar::new(bot, ABE_BOTTOM), full: false, full_win: 0, pending: false, cfg_unsaved: false, cfg_save_try: 0, look: (0, 0, String::new()), closed_at: None,
             pop_from: String::new(), pressed: String::new(), win_order: vec![], tray_at: None, tray_menu: None, pending_launch: None, note_opened: vec![], pending_alerts: vec![], tray_drag: None, no_fx: vec![], redo_icon: vec![], fronts: vec![], fanning: false, busy: false, fit: Default::default(), at_corner: (0, 0),
-            plugins, hot: 0, hot_bad: vec![], apps_as: None, apps_next: None, icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, osd: None, bright: None, isle: Default::default(), undo: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
+            plugins, hot: 0, hot_bad: vec![], apps_as: None, apps_next: None, icons_due: false, status_due: false, prefs: None, tall: Default::default(), island: None, osd: None, bright: None, isle: Default::default(), undo: None, undo_look: None, eq: None, level: Default::default(), lift: Default::default(), lift_at: Instant::now(), apps_geo: Default::default(), panel_nav: Default::default(), panel_in: None, panel_sent: String::new(), panel_wait: None, wheel: 0, dance: false, beating: false, beat_at: Instant::now(), eq2: None, born: Instant::now(),
             sub: None, menu_sub_hwnd: 0, leave: false, eat: false, extra: Default::default(), used: Default::default(), caret: Default::default(), shimmer: Default::default(), loading: Default::default(), glide: Default::default(), seen: Default::default(), note_open: Default::default(), cards: Default::default(), wraps: Default::default(), pack: pack(), arts: vec![], arts_of: vec![], shots: HashMap::new(), shot_i: 0,
             g, cfg, ctl, scale, hz, screen, id, mon, rest: vec![], at: None, listers: vec![], st: Default::default(), room: vec![], spring: None, layers: vec![], start_at: Instant::now(),
         };
@@ -2198,8 +2228,8 @@ impl App {
                     let tone = crate::tile::LOOK.load(SeqCst);
                     look(&mut self.g, &self.cfg, self.ctl);
                     if tone != crate::tile::LOOK.load(SeqCst) { self.icons.clear(); }
-                    self.draw_prefs();
                 }
+                self.draw_prefs();
                 self.draw_bars();
                 self.dirty_docks();
             }

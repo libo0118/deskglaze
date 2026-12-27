@@ -1,7 +1,7 @@
 //! Dock：放大动画、运行指示、进度 / 角标、拖拽排序、自动隐藏
 use crate::app::*;
 use crate::bar::Hit;
-use crate::config::{Opts, Pin, CLEAR};
+use crate::config::{Opts, Pin, CLEAR, FLAT, FROST, SOLID, STAND, TILES};
 use crate::gfx::*;
 use crate::glide::Carry;
 use crate::popup::*;
@@ -330,7 +330,7 @@ impl Dock {
     fn plate_h(c: &Opts) -> f32 { c.icon + PAD + FOOT + c.dock_h }
     /// 需要向系统申请保留的高度
     pub fn reserve(&self, c: &Opts) -> f32 { Self::plate_h(c) + c.margin + c.margin.min(6.0) }
-    fn size(k: K, c: &Opts) -> f32 { if k == K::Sep { SEP } else { c.icon + c.gap } }
+    fn size(k: K, c: &Opts) -> f32 { if k == K::Sep { SEP } else { c.icon + c.gap + if c.finish == TILES { 10.0 } else { 0.0 } } }
     fn base(&self, c: &Opts) -> f32 { self.items.iter().map(|i| Self::size(i.k, c)).sum::<f32>() }
     /// 静止时底板宽度：内容宽度与「最小宽度」设置取大者
     fn rest(base: f32, c: &Opts, sw: f32) -> f32 { (base + 2.0 * PAD).max(sw * c.dock_w / 100.0).min(sw) }
@@ -534,7 +534,8 @@ impl App {
         let live: Vec<String> = self.rest.iter().map(|v| &v.dock).chain([&self.dock]).flat_map(|d| flat(&d.items).chain(&d.others).map(|i| i.icon_key().into_owned())).collect();
         let store = self.on_pop(|a| a.panel_id().is_some()) || self.home(|a| a.prefs_mut().is_some_and(|p| p.page.as_deref() == Some(crate::store::PAGE) || matches!(p.tab, crate::settings::PLUG | crate::settings::ABOUT)));
         let isle = self.live_pics();
-        self.icons.retain(|k| k.starts_with("bin:") || self.icons.pic_used(k, &isle) || store && k.starts_with(crate::app::PIC) || live.iter().any(|l| l == k));
+        let cards = self.home(|a| a.prefs_mut().is_some());
+        self.icons.retain(|k| k.starts_with("bin:") || cards && k.starts_with(crate::app::CARD) || self.icons.pic_used(k, &isle) || store && k.starts_with(crate::app::PIC) || live.iter().any(|l| l == k));
     }
     /// 托盘图标增减时只同步固定项的后台托盘态，避免闪烁/提示更新引起整栏重排
     pub fn sync_tray_dock(&mut self) {
@@ -641,7 +642,7 @@ impl App {
         // 太多图标时自动缩小，避免超出屏幕
         while width(&c, &self.dock) > sw && c.icon > 24.0 { c.icon -= 2.0; }
         self.dock.icon = c.icon;
-        self.dock.gap = c.gap;
+        self.dock.gap = Dock::size(K::App, &c) - c.icon;
         let c = &c;
         let rest = Dock::rest(self.dock.base(c), c, sw);
         let w = width(c, &self.dock).max(rest + (c.icon + 16.0).max(24.0));
@@ -758,9 +759,11 @@ impl App {
         let plate = R::new(pl + dl, py, pr + dr - pl - dl, plate_h);
         self.dock.rects = rects.clone();
         self.dock.plate = plate;
-        let rad = plate_h * c.radius;
+        // 真正画出来的底板：半截的只到图标腰部
+        let face = if c.finish == STAND { let cut = snap(plate_h * 0.46); R::new(plate.x, plate.y + cut, plate.w, plate_h - cut) } else { plate };
+        let rad = (plate_h * c.radius).min(face.h / 2.0);
         self.dock.surf.liquid.set(c.style == crate::config::LIQUID);
-        self.dock.surf.glass((self.dock.hide < 0.98 && c.style < CLEAR).then_some(out(plate)), rad, c.blur);
+        self.dock.surf.glass((self.dock.hide < 0.98 && c.style < CLEAR).then_some(out(face)).filter(|_| c.finish != TILES), rad, c.blur);
         let hover = self.dock.mouse.and_then(|m| self.dock.at(m.0, m.1));
         // 鼠标先落进底板上方阴影区并停住时，放大动画会把图标顶到光标下面；此时补挂悬停计时
         if self.cfg.previews && !self.full && !self.dock.armed
@@ -824,7 +827,8 @@ impl App {
             g.fill(out(R::new(hit_l, hit_y0, hit_r - hit_l, hit_y1 - hit_y0)), 0.0, rgba(0, 0.005));
             // 全透明底板保留最小命中 Alpha（约 1/255），防止鼠标停在图标间隙时穿透触发隐藏
             let plate_alpha = if c.style == CLEAR { c.alpha.max(0.005) } else { c.alpha };
-            g.plate(out(plate), rad, (c.style, plate_alpha));
+            if c.finish != TILES { g.plate(out(face), rad, (c.style, plate_alpha)); }
+            if c.finish == FLAT && pos != 0 && rad <= 0.0 { g.fill(out(R::new(face.x, face.y, face.w, 2.0)), 0.0, g.accent); }
             g.origin.set(None);
             // 拿着的最后画，压在别的上面
             let top = held.map(|h| h.0);
@@ -833,8 +837,17 @@ impl App {
                 let mut r = rects[i];
                 r.x += off[i];
                 if it.k == K::Sep {
-                    g.fill(out(R::new(r.x + r.w / 2.0 - 0.5, py + 9.0, 1.0, plate_h - 18.0)), 0.0, g.line());
+                    // 一块块分开的，空隙本身就是分隔
+                    let d = if c.finish == STAND { 6.0 } else { 9.0 };
+                    if c.finish != TILES { g.fill(out(R::new(r.x + r.w / 2.0 - 0.5, face.y + d, 1.0, face.h - 2.0 * d)), 0.0, g.line()); }
                     continue;
+                }
+                if c.finish == TILES {
+                    let x = held.filter(|h| h.0 == i).map_or(r.x, |h| h.1.x);
+                    let q = R::new(x - 5.0, py, r.w + 10.0, plate_h);
+                    // 每块单独一片模糊太费，液态玻璃也改成磨砂底色，浓一些才托得住图标
+                    let look = match c.style { CLEAR => (CLEAR, plate_alpha), SOLID => (SOLID, c.alpha), _ => (FROST, c.alpha.max(0.6)) };
+                    g.plate(out(q), q.w.min(q.h) * c.radius, look);
                 }
                 if let Some(t) = bounce.get(&it.key) {
                     let t = t.elapsed().as_secs_f32();
@@ -868,7 +881,7 @@ impl App {
                 if !it.wins.is_empty() || it.k == K::Prefs || tray_alive {
                     let on = it.wins.contains(&fg_win);
                     let q = out(R::new(cx, py + ph - c.dock_h / 2.0 - 4.6, 0.0, 0.0));
-                    crate::bar::mark(g, &c, if c.dot_style == 0 { 1 } else { c.dot_style }, (q.x, q.y), c.icon * 0.72, on, pos != 0, false, it.wins.len());
+                    crate::bar::mark(g, &c, c.dot(), (q.x, q.y), c.icon * 0.72, on, pos != 0, false, it.wins.len());
                 }
                 // 进度条
                 let p = it.wins.iter().filter_map(|h| tk.get(h)).find(|t| t.state != 0);

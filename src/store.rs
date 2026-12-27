@@ -86,6 +86,8 @@ impl Shop {
         if let Some(n) = self.kinds.iter().find(|k| k.key == key).and_then(|k| k.names.iter().find(|n| n.0 == code)) { return n.1.clone(); }
         KINDS.iter().position(|k| *k == key).map_or(key, |i| crate::lang::tr(NAMES[i])).into()
     }
+    /// 已安装的插件归在哪一类：商店里有的听商店的，分类改过后不用等插件更新；没有的看它自己写的
+    pub fn kind_of(&self, id: &str, tag: &str) -> String { self.list.iter().find(|e| e.id == id).map_or_else(|| kind(tag), |e| e.kind.clone()) }
     /// 所有分类 (分类, 显示的名称, 几个插件)。先照清单的顺序，再是自带的，最后是只有插件写了的；「其他」总在末尾
     pub fn kinds(&self, used: &[&str]) -> Vec<(String, String, usize)> {
         let mut v: Vec<&str> = vec![];
@@ -592,6 +594,8 @@ mod tests {
         assert_eq!(v.iter().filter(|k| k.2 > 0).map(|k| (k.0.as_str(), k.2)).collect::<Vec<_>>(), [("游戏", 1), ("新的", 1), ("其他", 1)]);
         assert_eq!((s.label_in("en", "游戏"), s.label_in("en", "系统"), s.label_in("zh", "游戏"), s.label_in("en", "新的")), ("Games".into(), "PC".into(), "游戏".into(), "新的".into()));
         // 旧清单没有列：用自带的先后，插件写的新分类照样有
+        let t = Shop { list: x.list.clone(), ..Default::default() };
+        assert_eq!((t.kind_of("a", "系统"), t.kind_of("没有", "系统"), t.kind_of("没有", "")), (x.list[0].kind.clone(), "系统".into(), OTHER.into()));
         let v = Shop::default().kinds(&["新的", "音乐"]);
         assert_eq!(v.iter().filter(|k| k.2 > 0).map(|k| k.0.as_str()).collect::<Vec<_>>(), ["音乐", "新的"]);
         assert_eq!((kind(" :have "), kind(""), kind("一二三四五六七八九十一二三四")), ("have".into(), "其他".into(), "一二三四五六七八九十一二".into()));

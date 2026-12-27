@@ -3,7 +3,7 @@
 use crate::app::*;
 use crate::config::*;
 use crate::gfx::*;
-use crate::glide::rubber;
+use crate::glide::{hop, rubber};
 use crate::plugin::Ctl;
 use crate::popup::*;
 use crate::*;
@@ -22,15 +22,15 @@ const WIDE: f32 = 820.0;
 /// 搜索框的输入焦点，与插件的键区分开
 pub const FIND: &str = "#find";
 use crate::lang::tr;
-const TABS: [(&str, u32, u32); 13] = [("tab.style", 0xE790, 0xBF5AF2), ("tab.layout", 0xF0E2, 0x32ADE6), ("Dock", 0xE90E, 0x0A84FF), ("tab.bar", 0xE7F4, 0x5E5CE6), ("set.apps", 0xE71D, 0xFF9F0A), ("tab.panels", 0xE737, 0x00A5A8), ("tab.icons", 0xEB9F, 0xFF375F), ("tab.control", 0xE9E9, 0x64748B), ("tab.notes", 0xEA8F, 0xFF453A), ("set.hotkeys", 0xE765, 0xAC8E68), ("tab.system", 0xE713, 0x8E8E93), ("tab.plugins", 0xEA86, 0x30B94D), ("tab.about", 0xE946, 0x3A7BD5)];
+const TABS: [(&str, u32, u32); 12] = [("tab.style", 0xE790, 0xBF5AF2), ("Dock", 0xE90E, 0x0A84FF), ("tab.bar", 0xE7F4, 0x5E5CE6), ("set.apps", 0xE71D, 0xFF9F0A), ("tab.panels", 0xE737, 0x00A5A8), ("tab.icons", 0xEB9F, 0xFF375F), ("tab.control", 0xE9E9, 0x64748B), ("tab.notes", 0xEA8F, 0xFF453A), ("set.hotkeys", 0xE765, 0xAC8E68), ("tab.system", 0xE713, 0x8E8E93), ("tab.plugins", 0xEA86, 0x30B94D), ("tab.about", 0xE946, 0x3A7BD5)];
 /// Act::Tab、Act::Goto 的编号：第几页 + 第几小节 × 100
-pub const UPDATE: usize = 110;
-const BUG: usize = 310;
-pub const CONTROL: usize = 7;
-pub const TRAY: usize = 403;
-pub const APPS: usize = 4;
-pub const PLUG: usize = 11;
-pub const ABOUT: usize = 12;
+pub const UPDATE: usize = 109;
+const BUG: usize = 309;
+pub const CONTROL: usize = 6;
+pub const TRAY: usize = 402;
+pub const APPS: usize = 3;
+pub const PLUG: usize = 10;
+pub const ABOUT: usize = 11;
 const HOME: &str = "https://github.com/perfree/deskglaze";
 use crate::people::AUTHOR;
 /// 收款码，从 assets 里的原图裁出来的，只留二维码和一圈白边
@@ -53,34 +53,85 @@ pub fn hotkey_label(k: &str) -> String {
 }
 
 /// bar 是顶栏的 (材质, 底色浓度)：1 毛玻璃 3 透明 4 纯色
-struct Preset { name: &'static str, note: &'static str, style: u8, alpha: f32, blur: f32, radius: f32, margin: f32, bar: (u8, f32), tile: bool, /** 图标配色、顶栏胶囊 */ look: u8, pill: u8, /** 配色 */ pal: u8 }
-const PRESETS: [Preset; 15] = [
-    Preset { name: "set.liquid", note: "macOS 27", style: LIQUID, alpha: 0.24, blur: 1.0, radius: 0.38, margin: 7.0, bar: (3, 0.0), tile: true, look: 0, pill: 0, pal: 0 },
-    Preset { name: "preset.clear_glass", note: "macOS 26", style: LIQUID, alpha: 0.06, blur: 0.55, radius: 0.42, margin: 7.0, bar: (3, 0.0), tile: true, look: 0, pill: 0, pal: 0 },
-    Preset { name: "set.frost", note: "macOS 11–15", style: FROST, alpha: 0.42, blur: 1.0, radius: 0.30, margin: 6.0, bar: (1, 0.35), tile: true, look: 0, pill: 0, pal: 0 },
-    Preset { name: "preset.classic", note: "OS X 10.10", style: FROST, alpha: 0.62, blur: 1.0, radius: 0.07, margin: 0.0, bar: (1, 0.80), tile: false, look: 0, pill: 0, pal: 0 },
-    Preset { name: "set.clear", note: "preset.clear.note", style: CLEAR, alpha: 0.0, blur: 0.0, radius: 0.3, margin: 6.0, bar: (3, 0.0), tile: true, look: 0, pill: 0, pal: 0 },
-    Preset { name: "set.solid", note: "preset.solid.note", style: SOLID, alpha: 1.0, blur: 0.0, radius: 0.3, margin: 6.0, bar: (4, 1.0), tile: true, look: 0, pill: 0, pal: 0 },
-    Preset { name: "preset.pill", note: "preset.pill.note", style: FROST, alpha: 0.50, blur: 1.0, radius: 0.50, margin: 9.0, bar: (3, 0.0), tile: true, look: 0, pill: 1, pal: 0 },
-    Preset { name: "preset.tint", note: "preset.tint.note", style: LIQUID, alpha: 0.14, blur: 1.0, radius: 0.40, margin: 7.0, bar: (3, 0.0), tile: true, look: 2, pill: 0, pal: 0 },
-    Preset { name: "set.mono", note: "preset.mono.note", style: FROST, alpha: 0.70, blur: 1.0, radius: 0.24, margin: 6.0, bar: (1, 0.70), tile: true, look: 1, pill: 0, pal: 0 },
-    Preset { name: "preset.nord", note: "preset.nord.note", style: FROST, alpha: 0.72, blur: 1.0, radius: 0.30, margin: 7.0, bar: (1, 0.72), tile: true, look: 0, pill: 0, pal: 1 },
-    Preset { name: "preset.mocha", note: "Catppuccin", style: SOLID, alpha: 1.0, blur: 0.0, radius: 0.36, margin: 8.0, bar: (4, 1.0), tile: true, look: 0, pill: 0, pal: 2 },
-    Preset { name: "preset.dracula", note: "Dracula", style: SOLID, alpha: 1.0, blur: 0.0, radius: 0.20, margin: 6.0, bar: (4, 1.0), tile: true, look: 0, pill: 0, pal: 3 },
-    Preset { name: "preset.tokyo", note: "preset.tokyo.note", style: FROST, alpha: 0.64, blur: 1.0, radius: 0.46, margin: 9.0, bar: (3, 0.0), tile: true, look: 0, pill: 1, pal: 5 },
-    Preset { name: "preset.sakura", note: "preset.sakura.note", style: LIQUID, alpha: 0.42, blur: 1.0, radius: 0.48, margin: 8.0, bar: (1, 0.50), tile: true, look: 0, pill: 0, pal: 10 },
-    Preset { name: "preset.midnight", note: "preset.midnight.note", style: SOLID, alpha: 1.0, blur: 0.0, radius: 0.28, margin: 5.0, bar: (4, 1.0), tile: true, look: 0, pill: 0, pal: 11 },
+struct Preset { name: &'static str, note: &'static str, style: u8, alpha: f32, blur: f32, radius: f32, margin: f32, bar: (u8, f32), tile: bool, /** 图标配色、顶栏胶囊 */ look: u8, pill: u8, /** 配色 */ pal: u8, /** 底板的画法 */ finish: u8, /** 新风格才有：顶栏的 (悬浮间距, 圆角) */ float: Option<(f32, f32)> }
+/// 前 OLD 套的数值不要改：有人正用着。后面几套各有各的轮廓，不带配色
+#[cfg(test)]
+const OLD: usize = 15;
+const fn fresh(name: &'static str, note: &'static str, (style, alpha): (u8, f32), radius: f32, bar: (u8, f32), float: (f32, f32), finish: u8) -> Preset {
+    Preset { name, note, style, alpha, blur: 1.0, radius, margin: 0.0, bar, tile: true, look: 0, pill: 0, pal: 0, finish, float: Some(float) }
+}
+const PRESETS: [Preset; 23] = [
+    Preset { name: "set.liquid", note: "macOS 27", style: LIQUID, alpha: 0.24, blur: 1.0, radius: 0.38, margin: 7.0, bar: (3, 0.0), tile: true, look: 0, pill: 0, pal: 0, finish: 0, float: None },
+    Preset { name: "preset.clear_glass", note: "macOS 26", style: LIQUID, alpha: 0.06, blur: 0.55, radius: 0.42, margin: 7.0, bar: (3, 0.0), tile: true, look: 0, pill: 0, pal: 0, finish: 0, float: None },
+    Preset { name: "set.frost", note: "macOS 11–15", style: FROST, alpha: 0.42, blur: 1.0, radius: 0.30, margin: 6.0, bar: (1, 0.35), tile: true, look: 0, pill: 0, pal: 0, finish: 0, float: None },
+    Preset { name: "preset.classic", note: "OS X 10.10", style: FROST, alpha: 0.62, blur: 1.0, radius: 0.07, margin: 0.0, bar: (1, 0.80), tile: false, look: 0, pill: 0, pal: 0, finish: 0, float: None },
+    Preset { name: "set.clear", note: "preset.clear.note", style: CLEAR, alpha: 0.0, blur: 0.0, radius: 0.3, margin: 6.0, bar: (3, 0.0), tile: true, look: 0, pill: 0, pal: 0, finish: 0, float: None },
+    Preset { name: "set.solid", note: "preset.solid.note", style: SOLID, alpha: 1.0, blur: 0.0, radius: 0.3, margin: 6.0, bar: (4, 1.0), tile: true, look: 0, pill: 0, pal: 0, finish: 0, float: None },
+    Preset { name: "preset.pill", note: "preset.pill.note", style: FROST, alpha: 0.50, blur: 1.0, radius: 0.50, margin: 9.0, bar: (3, 0.0), tile: true, look: 0, pill: 1, pal: 0, finish: 0, float: None },
+    Preset { name: "preset.tint", note: "preset.tint.note", style: LIQUID, alpha: 0.14, blur: 1.0, radius: 0.40, margin: 7.0, bar: (3, 0.0), tile: true, look: 2, pill: 0, pal: 0, finish: 0, float: None },
+    Preset { name: "set.mono", note: "preset.mono.note", style: FROST, alpha: 0.70, blur: 1.0, radius: 0.24, margin: 6.0, bar: (1, 0.70), tile: true, look: 1, pill: 0, pal: 0, finish: 0, float: None },
+    Preset { name: "preset.nord", note: "preset.nord.note", style: FROST, alpha: 0.72, blur: 1.0, radius: 0.30, margin: 7.0, bar: (1, 0.72), tile: true, look: 0, pill: 0, pal: 1, finish: 0, float: None },
+    Preset { name: "preset.mocha", note: "Catppuccin", style: SOLID, alpha: 1.0, blur: 0.0, radius: 0.36, margin: 8.0, bar: (4, 1.0), tile: true, look: 0, pill: 0, pal: 2, finish: 0, float: None },
+    Preset { name: "preset.dracula", note: "Dracula", style: SOLID, alpha: 1.0, blur: 0.0, radius: 0.20, margin: 6.0, bar: (4, 1.0), tile: true, look: 0, pill: 0, pal: 3, finish: 0, float: None },
+    Preset { name: "preset.tokyo", note: "preset.tokyo.note", style: FROST, alpha: 0.64, blur: 1.0, radius: 0.46, margin: 9.0, bar: (3, 0.0), tile: true, look: 0, pill: 1, pal: 5, finish: 0, float: None },
+    Preset { name: "preset.sakura", note: "preset.sakura.note", style: LIQUID, alpha: 0.42, blur: 1.0, radius: 0.48, margin: 8.0, bar: (1, 0.50), tile: true, look: 0, pill: 0, pal: 10, finish: 0, float: None },
+    Preset { name: "preset.midnight", note: "preset.midnight.note", style: SOLID, alpha: 1.0, blur: 0.0, radius: 0.28, margin: 5.0, bar: (4, 1.0), tile: true, look: 0, pill: 0, pal: 11, finish: 0, float: None },
+    fresh("preset.isle", "preset.isle.note", (FROST, 0.62), 0.50, (1, 0.62), (6.0, 15.0), LIFT),
+    Preset { pill: 2, ..fresh("preset.tiles", "preset.tiles.note", (SOLID, 0.92), 0.30, (3, 0.0), (3.0, 0.0), TILES) },
+    fresh("preset.shelf", "preset.shelf.note", (LIQUID, 0.30), 0.18, (3, 0.0), (0.0, 0.0), STAND),
+    fresh("preset.bold", "preset.bold.note", (SOLID, 1.0), 0.18, (4, 1.0), (6.0, 9.0), BOLD),
+    fresh("preset.neon", "preset.neon.note", (SOLID, 0.94), 0.26, (4, 0.94), (6.0, 10.0), NEON),
+    fresh("preset.blend", "preset.blend.note", (FROST, 0.50), 0.38, (1, 0.50), (0.0, 0.0), BLEND),
+    fresh("preset.wire", "preset.wire.note", (FROST, 0.30), 0.0, (1, 0.30), (0.0, 0.0), WIRE),
+    fresh("preset.flat", "preset.flat.note", (SOLID, 1.0), 0.0, (4, 1.0), (0.0, 0.0), FLAT),
 ];
 impl Preset {
-    /// 顶栏始终贴边、满宽，与 macOS 一致
+    /// 经典风格：顶栏始终贴边、满宽，与 macOS 一致。
+    /// 新风格只管长相：配色、Dock 离屏幕边缘多远、顶栏多宽都不碰
     fn put(&self, o: &mut Opts) {
+        o.finish = self.finish;
+        if let Some((gap, rad)) = self.float {
+            (o.style, o.alpha, o.blur, o.tile, o.icon_look, o.bar_pill) = (self.style, self.alpha, self.blur, self.tile, self.look, self.pill);
+            // 贴着屏幕边的 Dock 保持直角
+            o.radius = if o.margin > 0.0 { self.radius } else { 0.0 };
+            ((o.bar_style, o.bar_alpha), o.bar_gap, o.bar_radius) = (self.bar, gap, rad);
+            return;
+        }
         (o.style, o.alpha, o.blur, o.radius, o.margin, o.tile) = (self.style, self.alpha, self.blur, self.radius, self.margin, self.tile);
         (o.icon_look, o.bar_pill) = (self.look, self.pill);
         if o.palette != self.pal { o.set_pal(self.pal); }
         ((o.bar_style, o.bar_alpha), o.bar_gap, o.bar_radius, o.bar_w) = (self.bar, 0.0, 0.0, 100.0);
-        if self.style == LIQUID { o.mac_icons = true; o.logo = 6; }
     }
-    fn on(&self, o: &Opts) -> bool { let mut n = *o; self.put(&mut n); n == *o }
+    /// 换布局会动 Dock 的边距，不算换了风格
+    fn on(&self, o: &Opts) -> bool { let mut n = *o; self.put(&mut n); n.margin = o.margin; n == *o }
+}
+/// 正用着的风格原本的 Dock 圆角
+pub fn style_radius(o: &Opts) -> Option<f32> { PRESETS.iter().find(|p| p.on(o)).map(|p| p.radius) }
+/// 把风格会改的那些项从 a 换回来，别的不动
+fn relook(o: &mut Opts, a: &Opts) {
+    (o.style, o.alpha, o.blur, o.radius, o.margin, o.tile, o.icon_look, o.bar_pill, o.finish) = (a.style, a.alpha, a.blur, a.radius, a.margin, a.tile, a.icon_look, a.bar_pill, a.finish);
+    (o.palette, o.accent, o.accent_auto) = (a.palette, a.accent, a.accent_auto);
+    (o.bar_style, o.bar_alpha, o.bar_gap, o.bar_radius, o.bar_w) = (a.bar_style, a.bar_alpha, a.bar_gap, a.bar_radius, a.bar_w);
+}
+
+/// 风格、布局的卡片：小样多高、上下两张隔多远
+const CARD_H: f32 = 104.0;
+const CARD_STEP: f32 = 154.0;
+/// 小样后面的壁纸：模糊过的那张和它铺在哪里，底板用它冒充毛玻璃
+pub struct Back(Option<(windows::Win32::Graphics::Direct2D::ID2D1Bitmap, R)>);
+impl Back {
+    /// 在 r 里露出模糊的壁纸，op 是模糊的强弱
+    pub fn frost(&self, g: &Gfx, r: R, rad: f32, op: f32) { if let Some((b, at)) = &self.0 { g.image_part(b, *at, r, rad, op); } }
+}
+pub type Pics = Vec<Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>>;
+/// 小样里的第 i 个图标：第一个是应用按钮，后面是 Dock 上的应用，不够就用设置图标补一个
+pub fn card_icon(g: &Gfx, pics: &Pics, i: usize, q: R, op: f32) {
+    match (i, i.checked_sub(1).and_then(|k| pics.get(k))) {
+        (0, _) => crate::dock::apps_icon(g, q),
+        (_, Some(Some(b))) => g.image(b, q, op),
+        (_, None) if i == pics.len() + 1 => crate::dock::prefs_icon(g, q),
+        _ => g.fill(q.inset(q.w * 0.06), q.w * 0.22, rgba(0x8E8E93, 0.55 * op)),
+    }
 }
 
 /// 设置里的卡片、按钮：比面板的更实，加一圈细边，分组才看得清
@@ -561,12 +612,12 @@ impl App {
     /// 一页分成哪几小节，没有就是不分
     fn secs(&self, tab: usize) -> Vec<&'static str> {
         match tab {
-            0 => vec![t!("set.sec.styles"), t!("set.sec.colors"), t!("set.sec.edge"), t!("tab.icons")],
-            2 if self.cfg.dock => vec![t!("set.dock.size"), t!("set.behavior"), t!("set.show")],
-            3 if self.cfg.bar => vec![t!("set.sec.main"), t!("set.look"), t!("set.sec.items"), t!("set.time"), t!("set.sec.tray")],
+            0 => vec![t!("set.sec.styles"), t!("tab.layout"), t!("set.sec.colors"), t!("set.sec.edge"), t!("tab.icons")],
+            1 if self.cfg.dock => vec![t!("set.dock.size"), t!("set.behavior"), t!("set.show")],
+            2 if self.cfg.bar => vec![t!("set.sec.main"), t!("set.look"), t!("set.sec.items"), t!("set.time"), t!("set.sec.tray")],
             APPS => vec![t!("set.sec.main"), t!("set.sec.content")],
-            6 => vec![t!("set.icons.builtin"), t!("set.icons.dock"), t!("set.icons.folder")],
-            10 => {
+            5 => vec![t!("set.icons.builtin"), t!("set.icons.dock"), t!("set.icons.folder")],
+            9 => {
                 let mut v = vec![t!("set.sec.main"), t!("set.update"), t!("set.anim"), t!("bug.title")];
                 if crate::view::displays().len() > 1 { v.push(t!("set.screens")); }
                 v
@@ -577,16 +628,15 @@ impl App {
     fn page(&self, r: &mut Rows) {
         match r.tab {
             0 => self.tab_style(r),
-            1 => self.tab_layout(r),
-            2 => self.tab_dock(r),
-            3 => self.tab_bar(r),
+            1 => self.tab_dock(r),
+            2 => self.tab_bar(r),
             APPS => self.tab_apps(r),
-            5 => self.tab_panel(r),
-            6 => self.tab_icons(r),
+            4 => self.tab_panel(r),
+            5 => self.tab_icons(r),
             CONTROL => self.tab_control(r),
-            8 => self.tab_note(r),
-            9 => self.tab_keys(r),
-            10 => self.tab_sys(r),
+            7 => self.tab_note(r),
+            8 => self.tab_keys(r),
+            9 => self.tab_sys(r),
             ABOUT => self.tab_about(r),
             _ => self.tab_plug(r),
         }
@@ -873,18 +923,11 @@ impl App {
         if r.sec == 0 {
             let (n, cw) = r.cells(160.0, 3, 5);
             for (i, p) in PRESETS.iter().enumerate() {
-                let q = R::new(r.cx + 18.0 + (i % n) as f32 * (cw + 12.0), r.y + 4.0 + (i / n) as f32 * 142.0, cw, 132.0);
-                let b = R::new(q.x, q.y, cw, 92.0);
-                r.seen_in(R { h: 132.0, ..q }, tr(p.name), tr(p.note));
-                self.sample(g, b, p);
-                let on = p.on(&self.cfg.o);
-                g.text(tr(p.name), R::new(q.x, q.y + 97.0, cw, 18.0), 12.5, on, Al::C, g.fg());
-                g.text(tr(p.note), R::new(q.x, q.y + 114.0, cw, 16.0), 10.5, false, Al::C, g.fg2());
-                g.stroke(b.inset(0.4), 11.6, rgba(0, 0.12), 0.8);
-                r.ring(b, 12.0, on, q);
-                r.hit(q, Act::Preset(i));
+                self.card(r, (i, n, cw), (tr(p.name), tr(p.note)), p.on(&self.cfg.o), Act::Preset(i), |b, k| self.sample(g, b, p, k));
             }
-            r.y += 4.0 + PRESETS.len().div_ceil(n) as f32 * 142.0;
+            r.y += 4.0 + PRESETS.len().div_ceil(n) as f32 * CARD_STEP;
+            if self.undo_look.is_some() { r.btns(vec![(t!("set.style.undo"), g.accent, Act::Preset(usize::MAX))]); }
+            r.note(t!("set.style.note"));
             r.head(t!("set.slots"));
             for i in 1..=3u8 {
                 let have = slot_time(i).map(|t| t.elapsed().map(|d| d.as_secs()).unwrap_or(0));
@@ -901,7 +944,8 @@ impl App {
             r.note(t!("set.slot.note"));
             return;
         }
-        if r.sec == 1 {
+        if r.sec == 1 { return self.tab_layout(r); }
+        if r.sec == 2 {
             r.head(t!("set.palette"));
             let sw = (r.w - 36.0 - 30.0) / 4.0;
             for (i, p) in crate::config::PALS.iter().enumerate() {
@@ -929,7 +973,7 @@ impl App {
             r.note(t!("set.ui.note"));
             return;
         }
-        if r.sec == 3 {
+        if r.sec == 4 {
             r.flip(t!("set.tile"), "tile");
             r.pick(t!("set.icon.look"), "icon_look", &[t!("set.icon.original"), t!("set.mono"), t!("set.icon.accent"), t!("set.icon.soft")]);
             r.pick(t!("set.dot"), "dot_style", &[t!("set.dot.default"), t!("set.dot.dot"), t!("set.dot.dash"), t!("set.dot.bar"), t!("set.dot.square"), t!("set.none")]);
@@ -945,6 +989,7 @@ impl App {
         if self.cfg.needs_glass() { r.slide(t!("set.blur"), "blur", pc); }
         if !sys::transparency() { r.note(t!("set.transparency")); }
         r.head(t!("set.edge"));
+        r.dropdown(t!("set.finish"), "finish", &crate::config::FINISHES);
         r.slide(t!("set.border"), "edge", pc);
         r.slide(t!("set.shadow"), "shadow", pc);
         r.pick(t!("set.pills"), "bar_pill", &[t!("set.pills.off"), t!("set.pills.zone"), t!("set.pills.module")]);
@@ -955,19 +1000,12 @@ impl App {
         let g = r.g;
         let (n, cw) = r.cells(160.0, 3, 5);
         for (i, p) in LAYOUTS.iter().enumerate() {
-            let q = R::new(r.cx + 18.0 + (i % n) as f32 * (cw + 12.0), r.y + 4.0 + (i / n) as f32 * 142.0, cw, 132.0);
-            let b = R::new(q.x, q.y, cw, 92.0);
-            r.seen_in(q, tr(p.name), tr(p.note));
-            if !g.dry.get() && q.y < r.bot && q.y + q.h > r.top { p.sample(g, b); }
-            // 裁剪区被小样改过，恢复
-            let on = p.on(&self.cfg);
-            g.text(tr(p.name), R::new(q.x, q.y + 97.0, cw, 18.0), 12.5, on, Al::C, g.fg());
-            g.text(tr(p.note), R::new(q.x, q.y + 114.0, cw, 16.0), 10.5, false, Al::C, g.fg2());
-            g.stroke(b.inset(0.4), 11.6, rgba(0, 0.12), 0.8);
-            r.ring(b, 12.0, on, q);
-            r.hit(q, Act::Layout(i));
+            self.card(r, (i, n, cw), (tr(p.name), tr(p.note)), p.on(&self.cfg), Act::Layout(i), |b, k| {
+                let back = self.backdrop(g, b, k);
+                p.sample(g, b, k, &back, &self.card_icons(self.cfg.icon_look, self.cfg.tile));
+            });
         }
-        r.y += LAYOUTS.len().div_ceil(n) as f32 * 142.0 + 6.0;
+        r.y += LAYOUTS.len().div_ceil(n) as f32 * CARD_STEP + 6.0;
         if self.undo.is_some() { r.btns(vec![(t!("set.layout.undo"), g.accent, Act::Layout(usize::MAX))]); }
         r.note(t!("set.layout.note1"));
         r.note(t!("set.layout.note2"));
@@ -1073,34 +1111,126 @@ impl App {
         r.note(t!("set.ctl.note"));
     }
 
-    /// 风格小样：一小块带顶栏和 Dock 的桌面
-    fn sample(&self, g: &Gfx, b: R, p: &Preset) {
-        g.wash(b, 12.0, &[0x1D3B8B, 0x2F5FBA, 0x5B92DD, 0xA9CCF2].map(|c| rgba(c, 1.0)));
-        g.clip(Some(b));
-        g.circle(b.x + b.w * 0.30, b.y + 66.0, 22.0, rgba(0xFF8FB5, 0.62));
-        g.circle(b.x + b.w * 0.74, b.y + 58.0, 17.0, rgba(0xFFD27A, 0.70));
+    /// 一张卡片：小样、名字、说明。指着它时整张浮起来，f 按进度 k（0..1）画小样
+    fn card(&self, r: &mut Rows, (i, n, w): (usize, usize, f32), (name, note): (&str, &str), on: bool, a: Act, f: impl Fn(R, f32)) {
+        let g = r.g;
+        let q = R::new(r.cx + 18.0 + (i % n) as f32 * (w + 12.0), r.y + 4.0 + (i / n) as f32 * CARD_STEP, w, CARD_STEP - 10.0);
+        let b = R::new(q.x, q.y, w, CARD_H);
+        r.seen_in(q, name, note);
+        if !g.dry.get() {
+            let area = q.inset(-9.0);
+            let k = self.glide.slow_in(&format!("卡片{i}"), r.over(q) as u8 as f32, 0.55, area);
+            if !g.out(area, 0.0) {
+                g.zoom((b.x + b.w / 2.0, b.y + b.h / 2.0), 1.0 + 0.035 * k, || {
+                    // 浮起来的影子
+                    if k > 0.01 { for d in 1..=6 { let d = d as f32 * 1.4; g.stroke(R::new(b.x - d, b.y - d + 2.0, b.w + 2.0 * d, b.h + 2.0 * d), 12.0 + d, rgba(0, 0.07 * k * (1.0 - d / 10.0)), 1.6); } }
+                    if let Some(p) = g.round(b, 12.0) { g.layer(b, &p, 1.0); f(b, k); g.unlayer(); }
+                    g.stroke(b.inset(0.4), 11.6, rgba(0, 0.14), 0.8);
+                    if on { g.stroke(b.inset(-2.5), 14.5, g.accent, 2.4); } else if k > 0.01 { g.stroke(b.inset(-1.5), 13.5, C { a: 0.55 * k, ..g.accent }, 1.6); }
+                });
+                g.text(name, R::new(q.x, q.y + CARD_H + 5.0, w, 18.0), 12.5, on, Al::C, g.fg());
+                g.text(note, R::new(q.x, q.y + CARD_H + 22.0, w, 16.0), 10.5, false, Al::C, g.fg2());
+            }
+        }
+        r.hit(q, a);
+    }
+    /// 小样的桌面：主人自己的壁纸，指着时慢慢推近
+    fn backdrop(&self, g: &Gfx, b: R, k: f32) -> Back {
+        let Some((pic, fog)) = self.icons.card_wall(g) else {
+            g.wash(b, 0.0, &[0x24406F, 0x4E7FB8, 0xB9D3EA].map(|c| rgba(c, 1.0)));
+            return Back(None);
+        };
+        let z = unsafe { pic.GetSize() };
+        let s = (b.w / z.width).max(b.h / z.height) * (1.0 + 0.07 * k);
+        let (w, h) = (z.width * s, z.height * s);
+        let at = R::new(b.x + (b.w - w) / 2.0, b.y + (b.h - h) / 2.0, w, h);
+        g.image_part(&pic, at, b, 0.0, 1.0);
+        Back(Some((fog, at)))
+    }
+    /// 小样里的应用图标：Dock 上的前几个，读不到图标的跳过
+    fn card_icons(&self, look: u8, tile: bool) -> Pics {
+        let a = self.g.accent;
+        let c = |v: f32| (v * 255.0).round() as u32;
+        let accent = c(a.r) << 16 | c(a.g) << 8 | c(a.b);
+        crate::dock::flat(&self.dock.items).filter(|i| i.k == crate::dock::K::App).take(8)
+            .map(|i| self.icons.card(look, tile, accent, &i.icon_key(), if i.icon.is_empty() { &i.target } else { &i.icon }, i.wins.first().copied().unwrap_or(0))).filter(|b| b.is_some()).take(5).collect()
+    }
+
+    /// 风格小样：主人的壁纸和应用，加上这套风格的顶栏和 Dock
+    fn sample(&self, g: &Gfx, b: R, p: &Preset, k: f32) {
+        let back = self.backdrop(g, b, k);
+        let pics = self.card_icons(p.look, p.tile);
+        // 经典风格自带配色；新的用正在用的配色
         let (bg, fg) = { let p = &crate::config::PALS[p.pal as usize]; if g.dark { p.dark } else { p.light } };
-        let base = |a: f32| rgba(bg, a);
+        let (was, ink) = (g.finish.replace(p.finish), g.ink.get());
+        // 底板：玻璃的先露出模糊的壁纸
+        let board = |r: R, rad: f32, s: u8, a: f32| {
+            if s < CLEAR { back.frost(g, r, rad, p.blur); }
+            // 借用「透明」的底色，正用着哪种材质都画得一样
+            if p.float.is_some() { g.plate(r, rad, (if s == SOLID { SOLID } else { CLEAR }, a)); }
+            else if s != CLEAR {
+                for d in 1..=4 { let d = d as f32; g.stroke(R::new(r.x - d, r.y - d + 0.6, r.w + 2.0 * d, r.h + 2.0 * d), rad + d, rgba(0, 0.045 * (1.0 - d / 5.0)), 1.1); }
+                g.fill(r, rad, rgba(bg, if s == SOLID { 1.0 } else { a }));
+                if s == FROST { g.stroke(r.inset(0.4), rad, rgba(0xFFFFFF, if g.dark { 0.2 } else { 0.5 }), 0.7); }
+            }
+            if s == LIQUID { g.liquid(r, rad); }
+        };
         // 顶栏
-        if p.bar.0 != 3 {
-            g.clip(Some(R::new(b.x, b.y, b.w, 11.0)));
-            g.fill(b, 12.0, base(if p.bar.0 == 4 { 1.0 } else { p.bar.1 + 0.15 }));
-            g.clip(None);
+        let (gap, brad) = p.float.unwrap_or_default();
+        let (m, h) = (gap * 0.75, 14.0);
+        let bar = R::new(b.x + m, b.y + m, b.w - 2.0 * m, h);
+        let (bs, ba) = (p.bar.0 - 1, p.bar.1);
+        // 看得见壁纸的顶栏，文字按壁纸明暗挑颜色，与真的一样
+        let see = bs != SOLID && ba <= 0.5;
+        let lit = if see { crate::wall::get().is_none_or(|w| w.top <= 0.62) } else { g.dark };
+        if see { g.ink.set(if lit { 1 } else { 2 }); }
+        if bs != CLEAR {
+            if gap > 0.0 { board(bar, brad.min(h / 2.0), bs, ba); } else {
+                if bs < CLEAR { back.frost(g, bar, 0.0, p.blur); }
+                let t = if p.float.is_none() && p.pal > 0 { rgba(bg, ba) } else if see { rgba(if lit { 0x1E1E20 } else { 0xF6F6F8 }, ba) } else if p.float.is_none() { rgba(bg, ba) } else { g.wear(bar, g.tint(SOLID, ba)) };
+                g.fill(bar, 0.0, t);
+                g.trim(bar, false, t.a);
+            }
         }
-        if p.pill > 0 { for (x, w) in [(5.0, 52.0), (b.w - 45.0, 40.0)] { g.fill(R::new(b.x + x, b.y + 2.0, w, 8.0), 4.0, rgba(0x1E1E20, 0.55)); } }
-        let ink = if p.pal > 0 && p.bar.0 != 3 { rgba(fg, 0.95) } else if p.bar.0 == 3 || g.dark { rgba(0xFFFFFF, 0.95) } else { rgba(0, 0.75) };
-        for (x, w) in [(9.0, 4.0), (17.0, 12.0), (33.0, 8.0), (45.0, 8.0), (b.w - 41.0, 5.0), (b.w - 32.0, 5.0), (b.w - 23.0, 14.0)] { g.fill(R::new(b.x + x, b.y + 4.2, w, 3.0), 1.5, ink); }
+        let c = if p.pill > 0 || see { if p.pill > 0 || lit { rgba(0xFFFFFF, 0.95) } else { rgba(0x101012, 0.9) } } else if p.float.is_none() { rgba(fg, 0.95) } else { g.fg() };
+        let app = crate::dock::flat(&self.dock.items).find(|i| i.k == crate::dock::K::App).map(|i| i.name.as_str()).unwrap_or("DeskGlaze");
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let (app, time) = (app.chars().take(8).collect::<String>(), format!("{:02}:{:02}", t.wHour, t.wMinute));
+        let (aw, tw) = (g.width(&app, 7.0, true).ceil() + 1.0, g.width(&time, 7.0, false).ceil() + 1.0);
+        let (l, e) = (bar.x + 7.0, bar.x + bar.w - 7.0);
+        if p.pill > 0 {
+            let pill = |x: f32, w: f32| g.fill(R::new(x, bar.y + 1.0, w, h - 2.0), h / 2.0 - 1.0, rgba(0x1E1E20, 0.55));
+            if p.pill == 1 { pill(l - 4.0, 13.0 + aw + 6.0); pill(e - tw - 27.0, tw + 31.0); } else { pill(l - 4.0, 13.0); pill(l + 11.0, aw + 6.0); pill(e - tw - 28.0, 23.0); pill(e - tw - 3.0, tw + 6.0); }
+        }
+        let shift = if p.pill == 2 { 14.0 } else { 12.0 };
+        crate::bar::logo(g, self.cfg.logo, l + 2.5, bar.y + h / 2.0, c, 0.42);
+        g.text(&app, R::new(l + shift, bar.y, aw, h), 7.0, true, Al::L, c);
+        g.text(&time, R::new(e - tw, bar.y, tw, h), 7.0, false, Al::R, c);
+        for (i, ic) in [0xE701, 0xE767].into_iter().enumerate() { g.glyph(ic, R::new(e - tw - 25.0 + i as f32 * 10.0, bar.y, 9.0, h), 6.5, c); }
+        g.ink.set(ink);
         // Dock
-        let d = R::new(b.x + 18.0, b.y + b.h - 30.0 - p.margin * 0.6, b.w - 36.0, 25.0 + if p.margin == 0.0 { 5.0 } else { 0.0 });
-        let rad = 25.0 * p.radius;
-        if p.style != CLEAR { g.fill(d, rad, base(if p.style == SOLID { 1.0 } else { p.alpha + 0.12 })); }
-        match p.style { LIQUID => g.liquid(d, rad), FROST => g.stroke(d.inset(0.4), rad, rgba(0xFFFFFF, if g.dark { 0.2 } else { 0.5 }), 0.7), _ => {} }
-        for (k, c) in [0x0A84FF, 0x30D158, 0xFF9F0A, 0xBF5AF2, 0xFF453A].into_iter().enumerate() {
-            let q = R::new(d.x + d.w / 2.0 - 47.0 + k as f32 * 19.5, d.y + 4.5, 16.0, 16.0);
-            let c = match p.look { 1 => [0x5A5A5C, 0x8E8E90, 0xB4B4B6, 0x6E6E70, 0x9A9A9C][k], 2 => [0x0A84FF, 0x4AA5FF, 0x0866C6, 0x7CBEFF, 0x0A74E0][k], _ => c };
-            if p.tile || k % 2 == 0 { g.fill(q, 4.6, rgba(c, 1.0)); } else { g.circle(q.x + 8.0, q.y + 8.0, 8.0, rgba(c, 1.0)); }
+        let tiles = p.finish == TILES;
+        let (n, s) = (if tiles { 5 } else { 6 }, 20.0);
+        let step = if tiles { 31.0 } else { 24.0 };
+        let w = n as f32 * step + if tiles { 0.0 } else { 7.0 };
+        // 经典风格里贴着底边的那套
+        let edge = p.float.is_none() && p.margin == 0.0;
+        let d = R::new(b.x + (b.w - w) / 2.0, b.y + b.h - 31.0 - if edge { 0.0 } else { 7.0 }, w, 31.0);
+        let face = if p.finish == STAND { R::new(d.x, d.y + 14.0, d.w, d.h - 14.0) } else { d };
+        if !tiles { board(face, (d.h * p.radius).min(face.h / 2.0), p.style, p.alpha); }
+        for i in 0..n {
+            let x = d.x + (w - n as f32 * step) / 2.0 + i as f32 * step + (step - s) / 2.0;
+            let up = 8.0 * hop(k, i);
+            if tiles { board(R::new(x - 4.0, d.y - up * 0.6, s + 8.0, d.h), (s + 8.0) * p.radius, p.style, p.alpha); }
+            card_icon(g, &pics, i, R::new(x, d.y + 4.0 - up, s, s), 1.0);
+            // 开着的应用
+            if i == 1 || i == 3 {
+                let c = if matches!(p.finish, BOLD | NEON | FLAT | TILES) { g.accent } else if p.float.is_none() && p.style != CLEAR { rgba(fg, 0.9) } else if p.style == CLEAR { rgba(0xFFFFFF, 0.9) } else { g.fg() };
+                let w = match p.finish { FLAT => 12.0, NEON => 6.0, _ => 2.0 };
+                g.fill(R::new(x + (s - w) / 2.0, d.y + d.h - 4.2, w, 2.0), if p.finish == BOLD { 0.3 } else { 1.0 }, c);
+            }
         }
-        g.clip(None);
+        g.finish.set(was);
     }
 
     fn tab_dock(&self, r: &mut Rows) {
@@ -1819,8 +1949,7 @@ impl App {
         r.y += c.h + 12.0;
         for (id, why) in &crate::store::SHOP.lock().unwrap().banned { r.note(&t!("set.store.banned", self.plug_name(id), why)); }
         // 分类和商店的是同一套
-        let kinds: Vec<String> = self.plugins.list.iter().map(|p| crate::store::kind(&p.tag)).collect();
-        let kinds = crate::store::SHOP.lock().unwrap().kinds(&kinds.iter().map(String::as_str).collect::<Vec<_>>());
+        let (kind, kinds) = { let s = crate::store::SHOP.lock().unwrap(); let m: std::collections::HashMap<&str, String> = self.plugins.list.iter().map(|p| (p.id.as_str(), s.kind_of(&p.id, &p.tag))).collect(); let v = s.kinds(&m.values().map(String::as_str).collect::<Vec<_>>()); (m, v) };
         let tips: std::collections::HashMap<&str, Tip> = { let s = crate::store::SHOP.lock().unwrap(); self.plugins.list.iter().map(|p| (p.id.as_str(), self.plug_tip(&s, p))).collect() };
         let ups = tips.values().filter(|t| t.up.is_some()).count();
         let oops = crate::store::SHOP.lock().unwrap().oops.clone();
@@ -1833,8 +1962,8 @@ impl App {
             r.chips(&v, pick, Act::PlugKind);
         }
         let mut none = true;
-        for (w, t) in [(plugin::Place::Bar, if pick.is_empty() { t!("set.plugins.bar") } else { tr(TABS[3].0) }), (plugin::Place::Dock, "Dock"), (plugin::Place::Island, t!("set.plugins.island"))] {
-            let v: Vec<_> = self.plugins.lineup(&self.cfg.plug_line(), w).into_iter().map(|i| &self.plugins.list[i]).filter(|p| match pick { "" => true, HAVE => p.on, UP => tips[p.id.as_str()].up.is_some(), k => crate::store::kind(&p.tag) == k }).collect();
+        for (w, t) in [(plugin::Place::Bar, if pick.is_empty() { t!("set.plugins.bar") } else { tr(TABS[2].0) }), (plugin::Place::Dock, "Dock"), (plugin::Place::Island, t!("set.plugins.island"))] {
+            let v: Vec<_> = self.plugins.lineup(&self.cfg.plug_line(), w).into_iter().map(|i| &self.plugins.list[i]).filter(|p| match pick { "" => true, HAVE => p.on, UP => tips[p.id.as_str()].up.is_some(), k => kind[p.id.as_str()] == k }).collect();
             if v.is_empty() { continue; }
             none = false;
             r.head(t);
@@ -2696,7 +2825,7 @@ impl App {
             Act::Home(id) => self.cfg.home = id,
             Act::CtlReset => self.cfg.ctl_reset(),
             Act::Layout(usize::MAX) => if let Some(u) = self.undo.take() { self.cfg = u; self.cfg.win = old.win; },
-            Act::Layout(i) => { if self.undo.is_none() { self.undo = Some(old.clone()); } crate::layout::LAYOUTS[i.min(crate::layout::LAYOUTS.len() - 1)].put(&mut self.cfg); }
+            Act::Layout(i) => { self.undo_look = None; if self.undo.is_none() { self.undo = Some(old.clone()); } crate::layout::LAYOUTS[i.min(crate::layout::LAYOUTS.len() - 1)].put(&mut self.cfg); }
             Act::IconReset => { self.cfg.icons.clear(); self.cfg.pins.iter_mut().for_each(|p| p.icon.clear()); }
             Act::AppsUnhide => self.cfg.hidden.clear(),
             Act::Accent(u32::MAX) => self.cfg.accent_auto = true,
@@ -2704,6 +2833,7 @@ impl App {
             Act::Slot(i, true) => { let _ = std::fs::write(slot(i), self.cfg.text()); slot_touch(); return self.draw_pop(); }
             Act::Slot(i, false) => {
                 let Ok(s) = std::fs::read_to_string(slot(i)) else { return };
+                self.undo_look = None;
                 if self.undo.is_none() { self.undo = Some(old.clone()); }
                 self.cfg = Config::parse(&s);
                 // 显示器的安排跟着电脑走，不跟方案走
@@ -2714,7 +2844,8 @@ impl App {
                 self.cfg.groups = old.groups.clone();
                 self.cfg.win = old.win;
             }
-            Act::Preset(i) => PRESETS[i.min(PRESETS.len() - 1)].put(&mut self.cfg.o),
+            Act::Preset(usize::MAX) => if let Some(u) = self.undo_look.take() { relook(&mut self.cfg.o, &u); },
+            Act::Preset(i) => { if self.undo_look.is_none() { self.undo_look = Some(old.o); } PRESETS[i.min(PRESETS.len() - 1)].put(&mut self.cfg.o) }
             Act::ClockFmt(f) => { let (s, l) = (self.cfg.secs(), self.cfg.clock_lunar()); self.cfg.clock = f.into(); self.cfg.set_secs(s); self.cfg.set_clock_lunar(l); }
             Act::AppsKey(k) => {
                 self.cfg.hotkeys.retain(|h| h.target != ":apps");
@@ -2835,11 +2966,63 @@ mod tests {
     #[test]
     fn presets() {
         for (i, p) in PRESETS.iter().enumerate() {
-            // 之前调成悬浮的顶栏，换预设后必须回到贴边满宽
-            let mut o = Opts { bar_gap: 9.0, bar_w: 60.0, bar_radius: 12.0, ..Default::default() };
+            // 之前调成悬浮的顶栏，换经典风格后必须回到贴边满宽
+            let was = Opts { bar_gap: 9.0, bar_w: 60.0, bar_radius: 12.0, palette: 3, margin: 11.0, ..Default::default() };
+            let mut o = was;
             p.put(&mut o);
-            assert_eq!((o.bar_gap, o.bar_w, o.bar_radius), (0.0, 100.0, 0.0), "{}", p.name);
+            if i >= OLD { assert_eq!((o.bar_w, o.palette, o.margin, o.accent), (60.0, 3, 11.0, was.accent), "{}", p.name); }
+            else { assert_eq!((o.bar_gap, o.bar_w, o.bar_radius, o.finish), (0.0, 100.0, 0.0, 0), "{}", p.name); }
             assert_eq!(PRESETS.iter().position(|q| q.on(&o)), Some(i));
+            // 换来换去再撤销，一项不差
+            for q in &PRESETS { q.put(&mut o); }
+            relook(&mut o, &was);
+            assert_eq!(o, was);
         }
+    }
+    /// 经典风格写进配置的数值不能变：老用户要能点回原来的样子
+    #[test]
+    fn classics_frozen() {
+        let v: Vec<String> = PRESETS[..OLD].iter().map(|p| format!("{} {} {} {} {} {} {:?} {} {} {} {}", p.name, p.style, p.alpha, p.blur, p.radius, p.margin, p.bar, p.tile as u8, p.look, p.pill, p.pal)).collect();
+        assert_eq!(v, [
+            "set.liquid 1 0.24 1 0.38 7 (3, 0.0) 1 0 0 0",
+            "preset.clear_glass 1 0.06 0.55 0.42 7 (3, 0.0) 1 0 0 0",
+            "set.frost 0 0.42 1 0.3 6 (1, 0.35) 1 0 0 0",
+            "preset.classic 0 0.62 1 0.07 0 (1, 0.8) 0 0 0 0",
+            "set.clear 2 0 0 0.3 6 (3, 0.0) 1 0 0 0",
+            "set.solid 3 1 0 0.3 6 (4, 1.0) 1 0 0 0",
+            "preset.pill 0 0.5 1 0.5 9 (3, 0.0) 1 0 1 0",
+            "preset.tint 1 0.14 1 0.4 7 (3, 0.0) 1 2 0 0",
+            "set.mono 0 0.7 1 0.24 6 (1, 0.7) 1 1 0 0",
+            "preset.nord 0 0.72 1 0.3 7 (1, 0.72) 1 0 0 1",
+            "preset.mocha 3 1 0 0.36 8 (4, 1.0) 1 0 0 2",
+            "preset.dracula 3 1 0 0.2 6 (4, 1.0) 1 0 0 3",
+            "preset.tokyo 0 0.64 1 0.46 9 (3, 0.0) 1 0 1 5",
+            "preset.sakura 1 0.42 1 0.48 8 (1, 0.5) 1 0 0 10",
+            "preset.midnight 3 1 0 0.28 5 (4, 1.0) 1 0 0 11",
+        ]);
+    }
+    /// 风格和布局各管各的：谁先谁后结果都一样，也都还认得自己
+    #[test]
+    fn style_and_layout() {
+        use crate::layout::LAYOUTS;
+        for (i, p) in PRESETS.iter().enumerate().skip(OLD) {
+            for l in &LAYOUTS {
+                let (mut a, mut b) = (Config::default(), Config::default());
+                l.put(&mut a); p.put(&mut a.o);
+                p.put(&mut b.o); l.put(&mut b);
+                assert_eq!(a, b, "{} {}", p.name, l.name);
+                assert!(p.on(&a.o) && l.on(&a), "{} {}", p.name, l.name);
+                // 绕一圈贴边的布局再回来，圆角还在
+                LAYOUTS[4].put(&mut a);
+                assert_eq!((a.margin, a.radius), (0.0, 0.0));
+                LAYOUTS[0].put(&mut a);
+                assert_eq!((PRESETS.iter().position(|q| q.on(&a.o)), a.radius), (Some(i), p.radius), "{} {}", p.name, l.name);
+            }
+        }
+        // 自己调过的圆角、悬浮的顶栏，换布局时留着
+        let mut c = Config::default();
+        (c.radius, c.bar_gap, c.bar_radius) = (0.44, 7.0, 13.0);
+        LAYOUTS[1].put(&mut c);
+        assert_eq!((c.radius, c.bar_gap, c.bar_radius), (0.44, 7.0, 13.0));
     }
 }

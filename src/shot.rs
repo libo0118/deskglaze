@@ -1727,6 +1727,21 @@ pub fn run() {
                 with(|a| a.draw_prefs());
                 shot(99);
             }
+            // 鼠标真的移到设置窗口的某处再移开：记下每一帧多慢，停稳后和整个重画的比，应该一模一样。hover:横,竖
+            "hover" => {
+                let (x, y) = v.split_once(',').map(|(x, y)| (x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0))).unwrap_or((0.0f32, 0.0f32));
+                let shot = |n: &str| with(|a| if let Some(p) = &a.prefs { p.surf.save(&out.join(format!("hover-{n}.bmp"))); });
+                let same = |n: &str| { shot("1"); with(|a| a.draw_prefs()); shot("2"); let f = |k: &str| std::fs::read(out.join(format!("hover-{k}.bmp"))).unwrap_or_default(); let (a, b) = (f("1"), f("2")); say(format!("{n}：与整个重画{}", if a == b { "一致".to_string() } else { format!("差 {} 字节", a.iter().zip(&b).filter(|(a, b)| a != b).count()) })); };
+                let run = |n: &str| {
+                    let (mut ms, t) = (vec![], Instant::now());
+                    while t.elapsed().as_millis() < 900 { let t = Instant::now(); let mut go = false; with(|a| { go = a.prefs_moving(); if go { a.tick(); } }); if !go { break; } ms.push(t.elapsed().as_secs_f32() * 1000.0); std::thread::sleep(Duration::from_millis(6)); }
+                    say(format!("{n}：{} 帧，平均 {:.1} ms，最慢 {:.1} ms", ms.len(), ms.iter().sum::<f32>() / ms.len().max(1) as f32, ms.iter().copied().fold(0.0, f32::max)));
+                };
+                let to = |x: f32, y: f32| { let mut e = None; with(|a| e = a.prefs.as_ref().map(|p| (p.surf.hwnd.0 as isize, a.scale))); if let Some((h, s)) = e { emit(Ev::Move(h, (x * s) as i32, (y * s) as i32)); } };
+                to(x, y); run("移上去"); same("移上去");
+                to(x + 220.0, y); run("移到旁边"); same("移到旁边");
+                to(300.0, 60.0); run("移开"); same("移开");
+            }
             "tab" => { with(|a| if a.prefs.is_none() { a.open_prefs(); }); with(|a| a.in_prefs(|a| a.setting(popup::Act::Tab(v.parse().unwrap_or(0))))); pump(200); }
             "find" => { with(|a| a.in_prefs(|a| { a.setting(popup::Act::PlugFocus(settings::FIND.into())); a.edit(|s| *s = v.into()); })); pump(200); with(|a| say(format!("搜索 {v} → {:?}", a.prefs.as_ref().map(|p| p.found.iter().map(|f| f.name.clone()).collect::<Vec<_>>())))); }
             // 拖设置窗口：pull:边,横,竖（边 0 是标题栏）。鼠标不动，改起点来模拟
