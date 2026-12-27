@@ -418,6 +418,90 @@ fn cpu_sym(g: &Gfx, r: R, c: C) {
     }
 }
 
+fn globe_sym(g: &Gfx, r: R, c: C) {
+    let s = r.w.min(r.h).max(10.0);
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let rad = s * 0.39;
+    let sw = (s * 0.078).max(1.0);
+    g.stroke(R::new(cx - rad, cy - rad, rad * 2.0, rad * 2.0), rad, c, sw);
+    g.stroke(R::new(cx - rad * 0.48, cy - rad, rad * 0.96, rad * 2.0), rad * 0.48, c, sw * 0.9);
+    g.line_round(cx - rad * 0.94, cy, cx + rad * 0.94, cy, c, sw * 0.9);
+}
+
+fn gear_sym(g: &Gfx, r: R, c: C) {
+    let s = r.w.min(r.h).max(10.0);
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let sw = (s * 0.088).max(1.1);
+    let ro = s * 0.28;
+    let ri = s * 0.13;
+    g.stroke(R::new(cx - ro, cy - ro, ro * 2.0, ro * 2.0), ro, c, sw);
+    g.stroke(R::new(cx - ri, cy - ri, ri * 2.0, ri * 2.0), ri, c, sw * 0.85);
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::FRAC_PI_4;
+        g.line_round(cx + s * 0.30 * a.cos(), cy + s * 0.30 * a.sin(), cx + s * 0.41 * a.cos(), cy + s * 0.41 * a.sin(), c, sw * 1.15);
+    }
+}
+
+fn task_sym(g: &Gfx, r: R, c: C) {
+    let s = r.w.min(r.h).max(10.0);
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let sw = (s * 0.082).max(1.0);
+    g.stroke(R::new(cx - s * 0.39, cy - s * 0.31, s * 0.78, s * 0.62), s * 0.13, c, sw);
+    for dy in [-0.12f32, 0.02, 0.16] {
+        let y = cy + dy * s;
+        g.circle(cx - s * 0.21, y, (s * 0.045).max(0.9), c);
+        g.line_round(cx - s * 0.08, y, cx + s * 0.22, y, c, sw * 0.95);
+    }
+}
+
+fn desk_sym(g: &Gfx, r: R, c: C) {
+    let s = r.w.min(r.h).max(10.0);
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let sw = (s * 0.082).max(1.0);
+    g.stroke(R::new(cx - s * 0.40, cy - s * 0.29, s * 0.80, s * 0.58), s * 0.11, c, sw);
+    g.line_round(cx - s * 0.38, cy - s * 0.12, cx + s * 0.38, cy - s * 0.12, c, sw * 0.85);
+}
+
+fn record_sym(g: &Gfx, r: R, c: C) {
+    let s = r.w.min(r.h).max(10.0);
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let sw = (s * 0.085).max(1.0);
+    let ro = s * 0.36;
+    g.stroke(R::new(cx - ro, cy - ro, ro * 2.0, ro * 2.0), ro, c, sw);
+    g.circle(cx, cy, s * 0.18, c);
+}
+
+fn cast_sym(g: &Gfx, r: R, c: C) {
+    let s = r.w.min(r.h).max(10.0);
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let sw = (s * 0.082).max(1.0);
+    g.stroke(R::new(cx - s * 0.38, cy - s * 0.30, s * 0.76, s * 0.48), s * 0.10, c, sw);
+    fill_poly(g, &[(cx, cy + s * 0.14), (cx - s * 0.20, cy + s * 0.36), (cx + s * 0.20, cy + s * 0.36)], c);
+}
+
+fn clip_sym(g: &Gfx, r: R, c: C) {
+    let s = r.w.min(r.h).max(10.0);
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let sw = (s * 0.082).max(1.0);
+    g.stroke(R::new(cx - s * 0.29, cy - s * 0.28, s * 0.58, s * 0.66), s * 0.10, c, sw);
+    g.fill(R::new(cx - s * 0.14, cy - s * 0.36, s * 0.28, s * 0.13), s * 0.05, c);
+}
+
+fn calc_sym(g: &Gfx, r: R, c: C) {
+    let s = r.w.min(r.h).max(10.0);
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let sw = (s * 0.082).max(1.0);
+    g.stroke(R::new(cx - s * 0.30, cy - s * 0.36, s * 0.60, s * 0.72), s * 0.10, c, sw);
+    g.fill(R::new(cx - s * 0.18, cy - s * 0.24, s * 0.36, s * 0.13), s * 0.03, c);
+    for row in 0..2 {
+        for col in 0..3 {
+            let x = cx - s * 0.14 + col as f32 * s * 0.14;
+            let y = cy + s * 0.03 + row as f32 * s * 0.15;
+            g.circle(x, y, (s * 0.045).max(0.9), c);
+        }
+    }
+}
+
 /// 供插件 `icon=mac:<name>` 使用
 pub fn draw_named(g: &Gfx, name: &str, r: R, c: C) -> bool {
     if g.dry.get() { return true; }
@@ -445,10 +529,10 @@ pub fn draw_ctl(g: &Gfx, id: &str, r: R, c: C) -> bool {
     let (cx, cy, s) = (r.x + r.w / 2.0, r.y + r.h / 2.0, r.w.min(r.h));
     match id {
         "wifi" => wifi(g, r, Net::Wifi, c),
-        "net" => wifi(g, r, Net::Wired, c),
+        "net" => globe_sym(g, r, c),
         "bt" => bluetooth(g, r, c),
-        "dark" | "dnd" => moon(g, cx, cy, s * 0.72, c),
-        "bright" => sun(g, r, c),
+        "dark" | "dnd" | "sleep" => moon(g, cx, cy, s * 0.72, c),
+        "bright" | "night" => sun(g, r, c),
         "sound" => volume(g, r, Some((0.8, false)), c),
         "battery" => battery(g, cx - 14.0, cy, 80, false),
         "stats" => pulse(g, r, c),
@@ -456,6 +540,13 @@ pub fn draw_ctl(g: &Gfx, id: &str, r: R, c: C) -> bool {
         "shot" => camera_sym(g, r, c),
         "lock" => lock_sym(g, r, c),
         "power" | "shut" => power_sym(g, r, c),
+        "sys" => gear_sym(g, r, c),
+        "task" => task_sym(g, r, c),
+        "desk" => desk_sym(g, r, c),
+        "record" => record_sym(g, r, c),
+        "cast" => cast_sym(g, r, c),
+        "clip" => clip_sym(g, r, c),
+        "calc" => calc_sym(g, r, c),
         "term" => terminal_sym(g, r, c),
         "files" => folder_sym(g, r, c),
         "cpu" => cpu_sym(g, r, c),

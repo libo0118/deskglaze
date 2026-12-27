@@ -355,7 +355,7 @@ impl app::App {
     pub fn battery_card(&self, g: &Gfx, r: R) -> f32 {
         let Some(b) = sys::battery_info() else { return 0.0 };
         let r = R { h: 56.0, ..r };
-        g.fill(r, g.soft(14.0), g.card());
+        if self.cfg.mac_icons { crate::popup::mac_card(g, r, g.soft(14.0)); } else { g.fill(r, g.soft(14.0), g.card()); }
         let c = if b.pct <= 20 && !b.ac { rgba(0xFF453A, 1.0) } else if b.ac { rgba(0x30D158, 1.0) } else { g.accent };
         g.ring(r.x + 28.0, r.y + 28.0, 15.0, 4.0, 1.0, g.track());
         g.ring(r.x + 28.0, r.y + 28.0, 15.0, 4.0, b.pct as f32 / 100.0, c);

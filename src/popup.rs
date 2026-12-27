@@ -37,6 +37,60 @@ fn plug_card(g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, q: &crate::plugin::Pl
     hits.push((r, a.clone()));
     60.0
 }
+/// macOS 15 控制中心内层卡片：柔和投影 + 洁净半透白/暗玻璃填充 + 1px 高光细描边
+fn tile_act(id: &str) -> Act {
+    let win = |k: &[VIRTUAL_KEY]| Act::Keys(std::iter::once(VK_LWIN).chain(k.iter().copied()).collect());
+    match id {
+        "shot" => l(":shot"), "record" => l(":record"), "cast" => l(":cast"), "clip" => win(&[VK_V]), "desk" => l(":desktop"), "emoji" => win(&[VK_OEM_PERIOD]),
+        "night" => l("ms-settings:nightlight"), "power" => l("ms-settings:powersleep"), "calc" => l("calc.exe"), "task" => l("taskmgr.exe"), "term" => l(tasks::terminal()), "files" => l("explorer.exe"),
+        "monitor" => Act::Monitor, "lock" => Act::Lock, "sleep" => Act::Sleep, "shut" => Act::Confirm(t!("ask.shutdown").into(), Box::new(Act::Shut("/s"))), _ => l("ms-settings:"),
+    }
+}
+
+pub fn mac_card(g: &Gfx, r: R, rad: f32) {
+    let thin = matches!(match g.look.get() { 255 => g.style, k => k }, crate::config::LIQUID | crate::config::CLEAR);
+    g.fill(R::new(r.x, r.y + 0.8, r.w, r.h), rad, rgba(0x000000, if g.dark { 0.20 } else { 0.055 }));
+    let fill = if g.dark { rgba(0xFFFFFF, if thin { 0.13 } else { 0.11 }) } else { rgba(0xFFFFFF, if thin { 0.44 } else { 0.64 }) };
+    let rim = if g.dark { rgba(0xFFFFFF, 0.17) } else { rgba(0xFFFFFF, 0.78) };
+    g.fill(r, rad, fill);
+    g.stroke(r.inset(0.5), (rad - 0.5).max(1.0), rim, 1.0);
+}
+
+/// macOS 15 粗胶囊内嵌图标滑块（24px 高全白填充 + 左侧内嵌太阳/喇叭 + 右端圆润微阴影滑钮）
+pub fn mac_slider(g: &Gfx, hits: &mut Vec<(R, Act)>, x: f32, y: f32, w: f32, v: f32, kind: &str, vol: Option<(f32, bool)>, a: Act) {
+    let h = 24.0;
+    let rad = h / 2.0;
+    let r = R::new(x, y, w, h);
+    let track_fill = if g.dark { rgba(0xFFFFFF, 0.14) } else { rgba(0x000000, 0.085) };
+    let track_rim = if g.dark { rgba(0xFFFFFF, 0.09) } else { rgba(0x000000, 0.07) };
+    g.fill(r, rad, track_fill);
+    g.stroke(r.inset(0.5), rad - 0.5, track_rim, 0.8);
+
+    let v = v.clamp(0.0, 1.0);
+    let fill_w = h + (w - h).max(0.0) * v;
+    let filled = R::new(x, y, fill_w, h);
+    g.fill(R::new(filled.x, filled.y + 0.6, filled.w, filled.h), rad, rgba(0x000000, 0.07));
+    g.fill(filled, rad, rgba(0xFFFFFF, 0.96));
+    g.stroke(filled.inset(0.4), rad - 0.4, rgba(0x000000, 0.06), 0.7);
+
+    // 右端柔和圆形滑钮层次（模拟 macOS 胶囊滑块端头微投影）
+    let cx = x + fill_w - rad;
+    let cy = y + rad;
+    g.circle(cx, cy + 0.5, rad - 0.8, rgba(0x000000, 0.10));
+    g.circle(cx, cy, rad - 1.3, rgba(0xFFFFFF, 1.0));
+    g.stroke(R::new(cx - (rad - 1.3), cy - (rad - 1.3), (rad - 1.3) * 2.0, (rad - 1.3) * 2.0), rad - 1.3, rgba(0x000000, 0.07), 0.65);
+
+    // 图标直接嵌在胶囊左端白底内
+    let ir = R::new(x + 5.5, y + 5.5, 13.0, 13.0);
+    let ic = rgba(0x3A3A3C, 0.88);
+    if kind == "sound" {
+        crate::mac_icons::volume(g, ir, vol, ic);
+    } else {
+        crate::mac_icons::draw_ctl(g, kind, ir, ic);
+    }
+    hits.push((r, a));
+}
+
 pub fn slider(g: &Gfx, hits: &mut Vec<(R, Act)>, x: f32, y: f32, w: f32, v: f32, icon: u32, a: Act) {
     // 细轨道 + 胶囊滑块；icon 为 0 时不画左侧图标
     let lead = if icon == 0 { 0.0 } else { 28.0 };
@@ -1354,8 +1408,9 @@ impl App {
         }
     }
 
-    /// 控制中心：按设置里的顺序自上而下排，同形状的相邻模块共用一行
+    /// 控制中心：开启 mac_icons 时采用 macOS 15 Sequoia Bento 布局与粗胶囊滑块；否则保持原版
     fn control(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
+        if self.cfg.mac_icons { return self.control_mac(g, p, hits); }
         let (mx, my) = p.mouse;
         let w = 330.0;
         let (x0, cw) = (M + 12.0, w - 24.0);
@@ -1371,7 +1426,6 @@ impl App {
         for &c in &self.cfg.control {
             let Some((id, name, ic, k)) = crate::config::ctl(c) else { continue };
             let name = name.as_str();
-            // 插件：内容由它自己给，没给就用顶栏上的文字
             let plug = id.strip_prefix('@').and_then(|id| self.plugins.list.iter().find(|p| p.id == id));
             let own = plug.map(|p| {
                 let ic = p.ctl.as_ref().map(|c| c.icon).filter(|i| *i != 0).unwrap_or(ic);
@@ -1399,7 +1453,6 @@ impl App {
                         "lens" => (oo(self.cfg.lens), ic, self.cfg.lens, Act::Toggle("lens")),
                         _ => (net.into(), ic, false, l("ms-availablenetworks:")),
                     } };
-                    // 有列表可看的：点图标是开关，点其他地方打开列表；没有硬件时只剩后者
                     let more = match id { _ if own.is_some() => own.as_ref().filter(|o| o.0.panel == "custom" && matches!(o.2, Act::PlugCtl(_))).map(|o| Act::Launch(format!(":plugin:{}", o.0.id), String::new())), "wifi" if inf.wifi.is_some() => Some(Act::Wlan(crate::wifi::Do::Open)), "wifi" => Some(l("ms-availablenetworks:")), "bt" => Some(l("ms-settings:bluetooth")), _ => None };
                     let dot = R::new(r.x + 7.0, r.y + 7.0, 38.0, 38.0);
                     let at = more.is_some() && dot.has(mx, my);
@@ -1409,10 +1462,7 @@ impl App {
                     if more.is_some() { g.glyph(0xE76C, R::new(r.x + r.w - 18.0, r.y, 12.0, r.h), 8.0, g.fg2()); }
                     g.circle(r.x + 26.0, r.y + 26.0, 15.0, if on { g.accent } else { g.hover() });
                     let ic_c = if on { rgba(0xFFFFFF, 1.0) } else { g.fg() };
-                    let ir = R::new(r.x + 18.0, r.y + 18.0, 16.0, 16.0);
-                    if !(self.cfg.mac_icons && crate::mac_icons::draw_ctl(g, id, ir, ic_c)) {
-                        g.glyph(ic, R::new(r.x + 11.0, r.y + 11.0, 30.0, 30.0), 14.0, ic_c);
-                    }
+                    g.glyph(ic, R::new(r.x + 11.0, r.y + 11.0, 30.0, 30.0), 14.0, ic_c);
                     g.text(name, R::new(r.x + 49.0, r.y + 8.0, r.w - 54.0, 18.0), 12.5, true, Al::L, g.fg());
                     g.text(&s, R::new(r.x + 49.0, r.y + 26.0, label_w, 16.0), 11.0, false, Al::L, g.fg2());
                     match more { Some(m) => { hits.push((r, m)); hits.push((dot, a)); } None => hits.push((r, a)) }
@@ -1421,20 +1471,11 @@ impl App {
                     let bw = (cw - 32.0) / 5.0;
                     let b = R::new(x0 + (n % 5) as f32 * (bw + 8.0), y + (n / 5) as f32 * 60.0, bw, 52.0);
                     n += 1;
-                    let win = |k: &[VIRTUAL_KEY]| Act::Keys(std::iter::once(VK_LWIN).chain(k.iter().copied()).collect());
                     let ic = own.as_ref().map_or(ic, |o| o.1);
-                    let a = match id {
-                        _ if own.is_some() => own.as_ref().unwrap().2.clone(),
-                        "shot" => l(":shot"), "record" => l(":record"), "cast" => l(":cast"), "clip" => win(&[VK_V]), "desk" => l(":desktop"), "emoji" => win(&[VK_OEM_PERIOD]),
-                        "night" => l("ms-settings:nightlight"), "power" => l("ms-settings:powersleep"), "calc" => l("calc.exe"), "task" => l("taskmgr.exe"), "term" => l(tasks::terminal()), "files" => l("explorer.exe"),
-                        "monitor" => Act::Monitor, "lock" => Act::Lock, "sleep" => Act::Sleep, "shut" => Act::Confirm(t!("ask.shutdown").into(), Box::new(Act::Shut("/s"))), _ => l("ms-settings:"),
-                    };
+                    let a = own.as_ref().map_or_else(|| tile_act(id), |o| o.2.clone());
                     g.fill(b, g.soft(13.0), g.card());
                     if b.has(mx, my) { g.fill(b, g.soft(13.0), g.hover()); }
-                    let ir = R::new(b.x + (bw - 18.0) / 2.0, b.y + 9.0, 18.0, 18.0);
-                    if !(self.cfg.mac_icons && crate::mac_icons::draw_ctl(g, id, ir, g.fg())) {
-                        g.glyph(ic, R::new(b.x, b.y + 5.0, bw, 26.0), 16.0, g.fg());
-                    }
+                    g.glyph(ic, R::new(b.x, b.y + 5.0, bw, 26.0), 16.0, g.fg());
                     g.text(name, R::new(b.x, b.y + 31.0, bw, 16.0), 10.5, false, Al::C, g.fg2());
                     hits.push((b, a));
                 }
@@ -1450,15 +1491,289 @@ impl App {
         (w, y + 30.0 - M, 0.0)
     }
 
+    /// macOS 15 Sequoia 风格控制中心：严格 4 列等宽网格（71px × 4 + 8px × 3 = 308px）
+    fn control_mac(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
+        let (mx, my) = p.mouse;
+        let w = 332.0;
+        let (x0, cw, gap) = (M + 12.0, w - 24.0, 8.0);
+        let half_w = (cw - gap) / 2.0; // 150.0
+        let inf = app::INFO.lock().unwrap().clone().unwrap_or_default();
+        let st = |b: Option<bool>| match b { None => t!("state.none"), Some(true) => t!("state.on"), Some(false) => t!("state.off") };
+        let oo = |b: bool| st(Some(b)).to_string();
+        let net = match self.st.net { sys::Net::Off => t!("state.net.off"), sys::Net::Wifi => t!("state.net.on"), sys::Net::Wired => t!("state.net.wired") };
+
+        let items: Vec<(&'static str, String, u32, u8)> = self.cfg.control.iter().filter_map(|&c| crate::config::ctl(c)).collect();
+        let mut used = vec![false; items.len()];
+        let mut y = M + 12.0;
+        let off_circle = if g.dark { rgba(0xFFFFFF, 0.14) } else { rgba(0x000000, 0.08) };
+        let rad = g.soft(14.0);
+
+        let resolve_toggle = |id: &'static str, ic: u32, label_w: f32| -> (String, u32, bool, Act, Option<Act>) {
+            let plug = id.strip_prefix('@').and_then(|pid| self.plugins.list.iter().find(|pl| pl.id == pid));
+            if let Some(pl) = plug {
+                let pic = pl.ctl.as_ref().map(|c| c.icon).filter(|i| *i != 0).unwrap_or(ic);
+                let open = pl.panel == "custom" && pl.ctl.as_ref().is_none_or(|c| c.act.is_empty() && c.on.is_none());
+                let act = if open { Act::Launch(format!(":plugin:{}", pl.id), String::new()) } else { Act::PlugCtl(pl.id.clone()) };
+                let more = (pl.panel == "custom" && matches!(act, Act::PlugCtl(_))).then(|| Act::Launch(format!(":plugin:{}", pl.id), String::new()));
+                let txt = pl.ctl.as_ref().map_or(&pl.bar.text, |c| &c.text).clone();
+                let on = pl.ctl.as_ref().is_some_and(|c| c.on == Some(true));
+                return (txt, pic, on, act, more);
+            }
+            let (s, g_ic, on, a) = match id {
+                "wifi" => {
+                    let on = inf.wifi == Some(true);
+                    let label = inf.ssid.as_deref().unwrap_or_else(|| if on { net } else { st(inf.wifi) });
+                    let text = wifi_label(label, |v| g.width(v, 10.5, false) <= label_w);
+                    (text, if inf.wifi.is_some() { ic } else { wifi_glyph(self.st.net) }, on, Act::Wifi)
+                }
+                "bt" => (st(inf.bt).into(), ic, inf.bt == Some(true), Act::Bt),
+                "dark" => (oo(sys::dark()), ic, sys::dark(), Act::Dark),
+                "dnd" => (oo(self.cfg.dnd), ic, self.cfg.dnd, Act::Toggle("dnd")),
+                "hide" => (oo(self.cfg.autohide), ic, self.cfg.autohide, Act::Toggle("autohide")),
+                "genie" => (oo(self.cfg.genie), ic, self.cfg.genie, Act::Toggle("genie")),
+                "lens" => (oo(self.cfg.lens), ic, self.cfg.lens, Act::Toggle("lens")),
+                _ => (net.into(), ic, matches!(self.st.net, sys::Net::Wifi | sys::Net::Wired), l("ms-availablenetworks:")),
+            };
+            let more = match id {
+                "wifi" if inf.wifi.is_some() => Some(Act::Wlan(crate::wifi::Do::Open)),
+                "wifi" => Some(l("ms-availablenetworks:")),
+                "bt" => Some(l("ms-settings:bluetooth")),
+                _ => None,
+            };
+            (s, g_ic, on, a, more)
+        };
+
+        let draw_square_tile = |hits: &mut Vec<(R, Act)>, b: R, id: &'static str, name: &str, ic: u32| {
+            let plug = id.strip_prefix('@').and_then(|pid| self.plugins.list.iter().find(|pl| pl.id == pid));
+            let (ic, a) = if let Some(pl) = plug {
+                let pic = pl.ctl.as_ref().map(|c| c.icon).filter(|i| *i != 0).unwrap_or(ic);
+                let open = pl.panel == "custom" && pl.ctl.as_ref().is_none_or(|c| c.act.is_empty() && c.on.is_none());
+                (pic, if open { Act::Launch(format!(":plugin:{}", pl.id), String::new()) } else { Act::PlugCtl(pl.id.clone()) })
+            } else {
+                (ic, tile_act(id))
+            };
+            mac_card(g, b, rad);
+            if b.has(mx, my) { g.fill(b, rad, g.hover()); }
+            let ir = R::new(b.x + (b.w - 19.0) / 2.0, b.y + (b.h - 36.0) / 2.0, 19.0, 19.0);
+            if !crate::mac_icons::draw_ctl(g, id, ir, g.fg()) {
+                g.glyph(ic, R::new(b.x, ir.y - 2.0, b.w, 23.0), 16.0, g.fg());
+            }
+            g.text(name, R::new(b.x + 2.0, ir.y + 23.0, b.w - 4.0, 15.0), 10.5, false, Al::C, g.fg2());
+            hits.push((b, a));
+        };
+
+        // 1. 顶部 Bento 区：当开头有 >= 3 个开关模块时，左侧竖叠连接大卡（最多 3 项），右侧配宽卡 + 2 个小方格
+        let lead_k0: Vec<usize> = items.iter().take_while(|x| x.3 == 0).enumerate().map(|(i, _)| i).collect();
+        if lead_k0.len() >= 3 {
+            let mut left_idx: Vec<usize> = lead_k0.iter().copied().filter(|&i| matches!(items[i].0, "wifi" | "bt" | "net")).take(3).collect();
+            if left_idx.len() < 2 {
+                left_idx = lead_k0.iter().copied().take(lead_k0.len().min(3).min(lead_k0.len() - 1)).collect();
+            }
+            let right_k0: Vec<usize> = lead_k0.iter().copied().filter(|i| !left_idx.contains(i)).collect();
+            for &i in &left_idx { used[i] = true; }
+
+            let bento_h = if left_idx.len() == 3 { 138.0 } else { 96.0 };
+            let left_r = R::new(x0, y, half_w, bento_h);
+            mac_card(g, left_r, rad);
+            let row_h = (bento_h - 12.0) / left_idx.len() as f32;
+            for (k, &idx) in left_idx.iter().enumerate() {
+                let (id, ref name, ic, _) = items[idx];
+                let rr = R::new(left_r.x + 5.0, left_r.y + 6.0 + k as f32 * row_h, left_r.w - 10.0, row_h);
+                let dot = R::new(rr.x + 3.0, rr.y + (row_h - 32.0) / 2.0, 32.0, 32.0);
+                let label_w = rr.w - if id == "wifi" || id == "bt" { 54.0 } else { 44.0 };
+                let (s, g_ic, on, a, more) = resolve_toggle(id, ic, label_w);
+                let at = more.is_some() && dot.has(mx, my);
+                if rr.has(mx, my) && !at { g.fill(rr, 10.0, g.hover()); }
+                let (cx, cy) = (dot.x + 16.0, dot.y + 16.0);
+                if at { g.circle(cx, cy, 16.5, g.hover()); }
+                g.circle(cx, cy, 13.5, if on { g.accent } else { off_circle });
+                let ic_c = if on { rgba(0xFFFFFF, 1.0) } else { g.fg() };
+                let ir = R::new(cx - 7.0, cy - 7.0, 14.0, 14.0);
+                if !crate::mac_icons::draw_ctl(g, id, ir, ic_c) {
+                    g.glyph(g_ic, R::new(cx - 13.0, cy - 13.0, 26.0, 26.0), 13.0, ic_c);
+                }
+                g.text(name, R::new(rr.x + 40.0, rr.y + row_h / 2.0 - 15.5, label_w, 16.0), 12.0, true, Al::L, g.fg());
+                g.text(&s, R::new(rr.x + 40.0, rr.y + row_h / 2.0 + 0.5, label_w, 14.0), 10.5, false, Al::L, g.fg2());
+                if more.is_some() { g.glyph(0xE76C, R::new(rr.x + rr.w - 13.0, rr.y, 11.0, row_h), 8.0, g.fg2()); }
+                match more { Some(m) => { hits.push((rr, m)); hits.push((dot, a)); } None => hits.push((rr, a)) }
+            }
+
+            // 右半区：与左卡同高（138px = 65 + 8 + 65，或 96px）
+            let rx = x0 + half_w + gap;
+            if left_idx.len() == 3 {
+                // 上半格：宽开关卡（如深色模式）
+                if let Some(&r0) = right_k0.first() {
+                    used[r0] = true;
+                    let (id, ref name, ic, _) = items[r0];
+                    let r = R::new(rx, y, half_w, 65.0);
+                    let dot = R::new(r.x + 9.0, r.y + 14.5, 36.0, 36.0);
+                    let label_w = r.w - 56.0;
+                    let (s, g_ic, on, a, more) = resolve_toggle(id, ic, label_w);
+                    let at = more.is_some() && dot.has(mx, my);
+                    mac_card(g, r, rad);
+                    if r.has(mx, my) && !at { g.fill(r, rad, g.hover()); }
+                    let (cx, cy) = (r.x + 27.0, r.y + 32.5);
+                    if at { g.circle(cx, cy, 17.5, g.hover()); }
+                    g.circle(cx, cy, 14.5, if on { g.accent } else { off_circle });
+                    let ic_c = if on { rgba(0xFFFFFF, 1.0) } else { g.fg() };
+                    let ir = R::new(cx - 7.5, cy - 7.5, 15.0, 15.0);
+                    if !crate::mac_icons::draw_ctl(g, id, ir, ic_c) {
+                        g.glyph(g_ic, R::new(cx - 14.0, cy - 14.0, 28.0, 28.0), 14.0, ic_c);
+                    }
+                    g.text(name, R::new(r.x + 50.0, r.y + 15.0, label_w, 18.0), 12.5, true, Al::L, g.fg());
+                    g.text(&s, R::new(r.x + 50.0, r.y + 34.0, label_w, 16.0), 11.0, false, Al::L, g.fg2());
+                    if more.is_some() { g.glyph(0xE76C, R::new(r.x + r.w - 16.0, r.y, 12.0, r.h), 8.0, g.fg2()); }
+                    match more { Some(m) => { hits.push((r, m)); hits.push((dot, a)); } None => hits.push((r, a)) }
+                }
+                // 下半格：两个 71×65 正方格（优先放多余的 k==0 开关，否则顺借底部快捷磁贴避免孤儿行）
+                let y2 = y + 65.0 + gap;
+                let sq_w = (half_w - gap) / 2.0; // 71.0
+                let mut sq_slots: Vec<(usize, bool)> = right_k0.iter().skip(1).take(2).map(|&i| (i, true)).collect();
+                if sq_slots.len() < 2 {
+                    let need = 2 - sq_slots.len();
+                    for (idx, item) in items.iter().enumerate() {
+                        if !used[idx] && item.3 == 2 {
+                            sq_slots.push((idx, false));
+                            if sq_slots.len() == 2 || sq_slots.len() >= need + right_k0.len().saturating_sub(1) {
+                                if sq_slots.len() == 2 { break; }
+                            }
+                        }
+                    }
+                }
+                for (k, &(idx, is_k0)) in sq_slots.iter().enumerate() {
+                    used[idx] = true;
+                    let (id, ref name, ic, _) = items[idx];
+                    let b = R::new(rx + k as f32 * (sq_w + gap), y2, if sq_slots.len() == 1 { half_w } else { sq_w }, 65.0);
+                    if is_k0 {
+                        let (_, g_ic, on, a, _) = resolve_toggle(id, ic, b.w - 8.0);
+                        mac_card(g, b, rad);
+                        if b.has(mx, my) { g.fill(b, rad, g.hover()); }
+                        let (cx, cy) = (b.x + b.w / 2.0, b.y + 24.0);
+                        g.circle(cx, cy, 13.5, if on { g.accent } else { off_circle });
+                        let ic_c = if on { rgba(0xFFFFFF, 1.0) } else { g.fg() };
+                        if !crate::mac_icons::draw_ctl(g, id, R::new(cx - 7.0, cy - 7.0, 14.0, 14.0), ic_c) {
+                            g.glyph(g_ic, R::new(cx - 12.0, cy - 12.0, 24.0, 24.0), 13.0, ic_c);
+                        }
+                        g.text(name, R::new(b.x + 2.0, b.y + 43.0, b.w - 4.0, 15.0), 10.5, false, Al::C, g.fg2());
+                        hits.push((b, a));
+                    } else {
+                        draw_square_tile(hits, b, id, name, ic);
+                    }
+                }
+            } else if let Some(&r0) = right_k0.first() {
+                used[r0] = true;
+                let (id, ref name, ic, _) = items[r0];
+                let r = R::new(rx, y, half_w, bento_h);
+                let label_w = r.w - 56.0;
+                let (s, g_ic, on, a, _) = resolve_toggle(id, ic, label_w);
+                mac_card(g, r, rad);
+                if r.has(mx, my) { g.fill(r, rad, g.hover()); }
+                let (cx, cy) = (r.x + 27.0, r.y + bento_h / 2.0);
+                g.circle(cx, cy, 15.0, if on { g.accent } else { off_circle });
+                let ic_c = if on { rgba(0xFFFFFF, 1.0) } else { g.fg() };
+                if !crate::mac_icons::draw_ctl(g, id, R::new(cx - 8.0, cy - 8.0, 16.0, 16.0), ic_c) {
+                    g.glyph(g_ic, R::new(cx - 14.0, cy - 14.0, 28.0, 28.0), 14.0, ic_c);
+                }
+                g.text(name, R::new(r.x + 50.0, cy - 16.0, label_w, 18.0), 12.5, true, Al::L, g.fg());
+                g.text(&s, R::new(r.x + 50.0, cy + 2.0, label_w, 16.0), 11.0, false, Al::L, g.fg2());
+                hits.push((r, a));
+            }
+            y += bento_h + gap;
+        }
+
+        // 2. 其余模块按原顺序渲染；连续的 k==2 磁贴自动按 1/2/3/4/5/3/4 列均分铺满，杜绝孤儿格
+        let mut i = 0usize;
+        while i < items.len() {
+            if used[i] { i += 1; continue; }
+            let (id, ref name, ic, k) = items[i];
+            match k {
+                0 => {
+                    let mut group = vec![i];
+                    let mut j = i + 1;
+                    while j < items.len() && (used[j] || items[j].3 == 0) {
+                        if !used[j] { group.push(j); }
+                        j += 1;
+                    }
+                    for (pos, &idx) in group.iter().enumerate() {
+                        used[idx] = true;
+                        let (gid, ref gname, gic, _) = items[idx];
+                        let single_last = group.len() % 2 == 1 && pos == group.len() - 1;
+                        let rw = if single_last { cw } else { half_w };
+                        let r = R::new(x0 + (pos % 2) as f32 * (half_w + gap), y + (pos / 2) as f32 * 60.0, rw, 52.0);
+                        let label_w = r.w - 58.0;
+                        let (s, d_ic, on, a, more) = resolve_toggle(gid, gic, label_w);
+                        let dot = R::new(r.x + 7.0, r.y + 7.0, 38.0, 38.0);
+                        let at = more.is_some() && dot.has(mx, my);
+                        mac_card(g, r, rad);
+                        if r.has(mx, my) && !at { g.fill(r, rad, g.hover()); }
+                        let (cx, cy) = (r.x + 26.0, r.y + 26.0);
+                        if at { g.circle(cx, cy, 17.5, g.hover()); }
+                        g.circle(cx, cy, 14.5, if on { g.accent } else { off_circle });
+                        let ic_c = if on { rgba(0xFFFFFF, 1.0) } else { g.fg() };
+                        if !crate::mac_icons::draw_ctl(g, gid, R::new(cx - 7.5, cy - 7.5, 15.0, 15.0), ic_c) {
+                            g.glyph(d_ic, R::new(cx - 14.0, cy - 14.0, 28.0, 28.0), 14.0, ic_c);
+                        }
+                        g.text(gname, R::new(r.x + 49.0, r.y + 8.0, label_w, 18.0), 12.5, true, Al::L, g.fg());
+                        g.text(&s, R::new(r.x + 49.0, r.y + 26.0, label_w, 16.0), 11.0, false, Al::L, g.fg2());
+                        if more.is_some() { g.glyph(0xE76C, R::new(r.x + r.w - 18.0, r.y, 12.0, r.h), 8.0, g.fg2()); }
+                        match more { Some(m) => { hits.push((r, m)); hits.push((dot, a)); } None => hits.push((r, a)) }
+                    }
+                    y += group.len().div_ceil(2) as f32 * 60.0;
+                    i = j;
+                }
+                2 => {
+                    let mut group = vec![i];
+                    let mut j = i + 1;
+                    while j < items.len() && (used[j] || items[j].3 == 2) {
+                        if !used[j] { group.push(j); }
+                        j += 1;
+                    }
+                    let cols = match group.len() { 1 => 1, 2 => 2, 3 => 3, 4 => 4, 5 => 5, 6 => 3, _ => 4 };
+                    let bw = (cw - gap * (cols as f32 - 1.0)) / cols as f32;
+                    for (pos, &idx) in group.iter().enumerate() {
+                        used[idx] = true;
+                        let (gid, ref gname, gic, _) = items[idx];
+                        let b = R::new(x0 + (pos % cols) as f32 * (bw + gap), y + (pos / cols) as f32 * 62.0, bw, 54.0);
+                        draw_square_tile(hits, b, gid, gname, gic);
+                    }
+                    y += group.len().div_ceil(cols) as f32 * 62.0;
+                    i = j;
+                }
+                _ => {
+                    used[i] = true;
+                    let plug = id.strip_prefix('@').and_then(|pid| self.plugins.list.iter().find(|pl| pl.id == pid));
+                    let own = plug.map(|pl| {
+                        let pic = pl.ctl.as_ref().map(|c| c.icon).filter(|x| *x != 0).unwrap_or(ic);
+                        let open = pl.panel == "custom" && pl.ctl.as_ref().is_none_or(|c| c.act.is_empty() && c.on.is_none());
+                        (pl, pic, if open { Act::Launch(format!(":plugin:{}", pl.id), String::new()) } else { Act::PlugCtl(pl.id.clone()) })
+                    });
+                    y += match &own {
+                        Some((q, pic, a)) => plug_card(g, p, hits, q, (name.as_str(), *pic, a), R::new(x0, y, cw, 0.0)),
+                        None => self.control_row(g, p, hits, id, &inf, R::new(x0, y, cw, 0.0)),
+                    };
+                    i += 1;
+                }
+            }
+        }
+        if items.is_empty() { g.text(t!("control.empty"), R::new(x0, y, cw, 40.0), 12.5, false, Al::C, g.fg2()); y += 44.0; }
+        let e = R::new(M + w / 2.0 - 44.0, y - 1.0, 88.0, 24.0);
+        if e.has(mx, my) { g.fill(e, 12.0, g.hover()); }
+        g.text(t!("control.edit"), e, 11.5, false, Al::C, g.fg2());
+        hits.push((e, Act::Goto(crate::settings::CONTROL)));
+        (w, y + 31.0 - M, 0.0)
+    }
+
     /// 占整行的模块；返回占用高度，0 表示当前没有内容
     fn control_row(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, id: &str, inf: &app::Info, r: R) -> f32 {
         let (mx, my) = p.mouse;
         let (y, cw) = (r.y, r.w);
+        let mac = self.cfg.mac_icons;
+        let draw_card = |box_r: R| if mac { mac_card(g, box_r, g.soft(14.0)); } else { g.fill(box_r, g.soft(14.0), g.card()); };
         match id {
             "media" => {
                 let Some(m) = &inf.media else { return 0.0 };
                 let r = R { h: 58.0, ..r };
-                g.fill(r, g.soft(14.0), g.card());
+                draw_card(r);
                 g.text(&m.title, R::new(r.x + 14.0, y + 10.0, cw - 130.0, 20.0), 13.0, true, Al::L, g.fg());
                 g.text(&m.artist, R::new(r.x + 14.0, y + 30.0, cw - 130.0, 18.0), 11.5, false, Al::L, g.fg2());
                 for (k, c) in [0xE892, if m.playing { 0xE769 } else { 0xE768 }, 0xE893].into_iter().enumerate() {
@@ -1471,17 +1786,22 @@ impl App {
             }
             "bright" => {
                 let Some(b) = inf.bright else { return 0.0 };
-                g.fill(R { h: 62.0, ..r }, g.soft(14.0), g.card());
-                g.text(t!("control.display"), R::new(r.x + 14.0, y + 6.0, 200.0, 18.0), 12.0, true, Al::L, g.fg());
-                if self.cfg.mac_icons { crate::mac_icons::draw_ctl(g, "bright", R::new(r.x + 14.0, y + 32.0, 18.0, 18.0), g.fg()); slider(g, hits, r.x + 40.0, y + 28.0, cw - 52.0, b, 0, Act::Bright); } else { slider(g, hits, r.x + 12.0, y + 28.0, cw - 24.0, b, 0xE706, Act::Bright); }
-                70.0
+                let ch = if mac { 64.0 } else { 62.0 };
+                draw_card(R { h: ch, ..r });
+                g.text(t!("control.display"), R::new(r.x + 14.0, y + 7.0, 200.0, 18.0), 12.0, true, Al::L, g.fg());
+                if mac {
+                    mac_slider(g, hits, r.x + 12.0, y + 30.0, cw - 24.0, b, "bright", None, Act::Bright);
+                } else {
+                    slider(g, hits, r.x + 12.0, y + 28.0, cw - 24.0, b, 0xE706, Act::Bright);
+                }
+                ch + 8.0
             }
             "battery" => {
                 let h = self.battery_card(g, r);
                 if inf.gear.is_empty() { return h; }
                 // 外设各占一行，放在同一张卡片里
                 let c = R::new(r.x, y + h, cw, 12.0 + 28.0 * inf.gear.len() as f32);
-                g.fill(c, g.soft(14.0), g.card());
+                draw_card(c);
                 for (i, d) in inf.gear.iter().enumerate() {
                     let t = c.y + 6.0 + i as f32 * 28.0;
                     g.glyph(crate::gear::icon_of(d), R::new(c.x + 14.0, t, 28.0, 28.0), 15.0, g.fg());
@@ -1497,7 +1817,7 @@ impl App {
             "stats" => {
                 let (cpu, mem) = crate::monitor::SNAP.lock().unwrap().as_ref().and_then(|s| Some((s.cpu.back()?.round() as u32, s.mem.back()?.round() as u32))).unwrap_or_else(crate::plugin::load);
                 let r = R { h: 52.0, ..r };
-                g.fill(r, g.soft(14.0), g.card());
+                draw_card(r);
                 if r.has(mx, my) { g.fill(r, g.soft(14.0), g.hover()); }
                 g.glyph(0xE76C, R::new(r.x + cw - 26.0, y, 16.0, 52.0), 9.0, g.fg2());
                 hits.push((r, Act::Monitor));
@@ -1514,23 +1834,28 @@ impl App {
             _ => {
                 let outs = self.audio.as_ref().map(|a| a.outputs()).unwrap_or_default();
                 let extra = if outs.len() > 1 { outs.len().min(6) as f32 * 26.0 + 6.0 } else { 0.0 };
-                g.fill(R { h: 62.0 + extra, ..r }, g.soft(14.0), g.card());
+                let ch = if mac { 64.0 } else { 62.0 };
+                draw_card(R { h: ch + extra, ..r });
                 let (v, m) = self.st.vol.unwrap_or((0.0, true));
-                g.text(t!("control.sound"), R::new(r.x + 14.0, y + 6.0, 200.0, 18.0), 12.0, true, Al::L, g.fg());
-                let mr = R::new(r.x + cw - 60.0, y + 5.0, 48.0, 19.0);
+                g.text(t!("control.sound"), R::new(r.x + 14.0, y + 7.0, 200.0, 18.0), 12.0, true, Al::L, g.fg());
+                let mr = R::new(r.x + cw - 60.0, y + 6.0, 48.0, 19.0);
                 g.text(if m { t!("control.unmute") } else { t!("island.mute") }, mr, 11.0, false, Al::R, g.accent);
                 hits.push((mr, Act::Mute));
-                if self.cfg.mac_icons { crate::mac_icons::volume(g, R::new(r.x + 14.0, y + 32.0, 18.0, 18.0), self.st.vol, g.fg()); slider(g, hits, r.x + 40.0, y + 28.0, cw - 52.0, v, 0, Act::Vol); } else { slider(g, hits, r.x + 12.0, y + 28.0, cw - 24.0, v, vol_glyph(self.st.vol), Act::Vol); }
+                if mac {
+                    mac_slider(g, hits, r.x + 12.0, y + 30.0, cw - 24.0, if m { 0.0 } else { v }, "sound", self.st.vol, Act::Vol);
+                } else {
+                    slider(g, hits, r.x + 12.0, y + 28.0, cw - 24.0, v, vol_glyph(self.st.vol), Act::Vol);
+                }
                 if extra > 0.0 {
                     for (k, (id, n, on)) in outs.iter().take(6).enumerate() {
-                        let q = R::new(r.x + 8.0, y + 60.0 + k as f32 * 26.0, cw - 16.0, 25.0);
+                        let q = R::new(r.x + 8.0, y + ch - 2.0 + k as f32 * 26.0, cw - 16.0, 25.0);
                         if q.has(mx, my) { g.fill(q, 7.0, g.hover()); }
                         if *on { g.glyph(0xE73E, R::new(q.x + 4.0, q.y, 16.0, 25.0), 11.0, g.accent); }
                         g.text(n, R::new(q.x + 24.0, q.y, q.w - 28.0, 25.0), 12.0, false, Al::L, g.fg());
                         hits.push((q, Act::Output(id.clone())));
                     }
                 }
-                70.0 + extra
+                ch + 8.0 + extra
             }
         }
     }
