@@ -421,13 +421,13 @@ impl Gfx {
         unsafe { self.rt.GetFactory().ok()?.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }).ok()?.cast().ok() }
     }
     pub fn d2d(&self) -> &ID2D1Factory { &self.d2d }
-    pub fn path(&self, p: &ID2D1Geometry, c: C) { unsafe { self.rt.FillGeometry(p, self.br(c), None) } }
-    pub fn line_path(&self, p: &ID2D1Geometry, c: C, w: f32) { unsafe { self.rt.DrawGeometry(p, self.br(c), w, None) } }
+    pub fn path(&self, p: &ID2D1Geometry, c: C) { if self.dry.get() { return; } unsafe { self.rt.FillGeometry(p, self.br(c), None) } }
+    pub fn line_path(&self, p: &ID2D1Geometry, c: C, w: f32) { if self.dry.get() { return; } unsafe { self.rt.DrawGeometry(p, self.br(c), w, None) } }
     pub fn line_round(&self, x0: f32, y0: f32, x1: f32, y1: f32, c: C, w: f32) {
         if self.dry.get() { return; }
         unsafe { self.rt.DrawLine(Vector2 { X: x0, Y: y0 }, Vector2 { X: x1, Y: y1 }, self.br(c), w, self.round_stroke.as_ref()); }
     }
-    pub fn stroke_path_round(&self, p: &ID2D1Geometry, c: C, w: f32) {
+    pub fn stroke_path_round(&self, p: &ID2D1Geometry, c: C, w: f32) { if self.dry.get() { return; }
         if self.dry.get() { return; }
         unsafe { self.rt.DrawGeometry(p, self.br(c), w, self.round_stroke.as_ref()); }
     }

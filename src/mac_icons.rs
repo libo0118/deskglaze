@@ -231,6 +231,7 @@ pub fn moon(g: &Gfx, cx: f32, cy: f32, size: f32, c: C) {
 
 /// 闪电矢量路径
 pub fn bolt(g: &Gfx, cx: f32, cy: f32, h: f32, c: C) {
+    if g.dry.get() { return; }
     let k = h / 14.0;
     let pts = [
         (cx + 1.1 * k, cy - 6.6 * k),
