@@ -1,12 +1,13 @@
-// Win顺 聚焦搜索（DeskGlaze api=7）：居中悬浮面板 + 顶栏入口 + 启动台搜索集成
+// 聚焦搜索（DeskGlaze api=7）：居中悬浮面板 + 顶栏入口 + 启动台搜索联动
 const WS = '"D:\\software\\WinShun\\bin\\ws.exe"';
 const MODES = [
   { id: 'find', label: '文件名' },
-  { id: 'grep', label: '全文内容' },
-  { id: 'recent', label: '最近文件' },
+  { id: 'grep', label: '全文' },
+  { id: 'recent', label: '最近' },
   { id: 'clip', label: '剪贴板' },
 ];
 const NOISE_RE = /(\\User Data\\|\\IndexedDB\\|\\EBWebView\\|\\db_storage\\|Cache\\|\\AppData\\Local\\Temp\\|\\\.git\\|\.(tmp|ldb|wal|shm|log|db|db-wal|db-shm|material|journal)$)/i;
+const DOC_EXTS = 'pdf,docx,xlsx,pptx,doc,xls,ppt,md,txt,png,jpg,jpeg,zip,7z,exe,rs,py,ts,js';
 
 let mode = desk.settings.mode || 'find';
 let query = '';
@@ -79,7 +80,6 @@ async function runWs(args, timeout = 5) {
     return parseJsonArray(out);
   } catch (e) {
     const msg = String(e && e.message ? e.message : e);
-    // ws 退出码 1 表示无命中结果，不算错误
     if (/exit\s*1\b|code\s*1\b|退出.*1\b/i.test(msg)) return [];
     throw e;
   }
@@ -87,7 +87,7 @@ async function runWs(args, timeout = 5) {
 
 function updateBar() {
   if (desk.settings.style === 'box') {
-    desk.bar({ text: '搜索文件…', icon: 'E721', box: 144 });
+    desk.bar({ text: '聚焦搜索…', icon: 'E721', box: 144 });
   } else {
     desk.bar({ text: '', icon: 'E721' });
   }
@@ -96,12 +96,12 @@ function updateBar() {
 function renderPanel() {
   const ph =
     mode === 'grep'
-      ? '输入关键词搜索文档 / 代码全文（支持 Word / Excel / PPT / PDF）…'
+      ? '输入关键词检索文档与代码全文（Word / Excel / PPT / PDF）…'
       : mode === 'recent'
         ? '过滤最近修改的文件（支持拼音）…'
         : mode === 'clip'
-          ? '过滤 Win顺 剪贴板历史…'
-          : 'Win顺搜索：文件名 / 拼音 / ext:pdf（/ 开头搜全文，>clip 看剪贴板）…';
+          ? '过滤剪贴板历史…'
+          : '搜索文件名、拼音或 ext:pdf（/ 开头搜全文，>clip 看剪贴板）…';
 
   const ui = [
     { tag: 'input', text: ph, act: 'q', live: true },
@@ -110,10 +110,7 @@ function renderPanel() {
       options: MODES.map(m => m.label),
       value: modeLabel(mode),
       act: 'mode',
-      drop: true,
     },
-    { tag: 'button', text: '刷新', icon: 'E72C', act: 'refresh' },
-    { tag: 'button', text: 'Win顺主窗', icon: 'E8A7', open: 'D:\\software\\WinShun\\WinShun.exe' },
   ];
 
   if (status) {
@@ -122,8 +119,8 @@ function renderPanel() {
   if (rows.length === 0) {
     ui.push({
       tag: 'row',
-      text: busy ? 'Win顺正在检索…' : query ? '没有找到匹配项' : '暂无可显示的条目',
-      sub: query ? '可尝试切换「全文内容」或使用拼音 / ext:扩展名 筛选' : '直接输入文件名、拼音或 /关键词 搜文档全文',
+      text: busy ? '正在检索…' : query ? '没有找到匹配项' : '暂无最近文件',
+      sub: query ? '可切换「全文」或使用拼音 / ext:扩展名 筛选' : '直接输入文件名、拼音或 /关键词 搜文档全文',
       icon: 'E721',
       dim: true,
     });
@@ -202,39 +199,49 @@ async function doQuery() {
       }
       if (seq !== reqSeq) return;
       rows = data.slice(0, n).map(toClipRow);
-      status = `Win顺 剪贴板 · ${rows.length} 条（回车直接复制）`;
+      status = rows.length ? `剪贴板 · ${rows.length} 条（回车复制）` : '';
     } else if (effMode === 'recent' || (!q && effMode === 'find')) {
-      data = await runWs(`-l -n ${Math.max(40, n * 3)} recent`, 4);
+      data = await runWs(`-l -n 150 recent`, 4);
       data = data.filter(x => x.path && !NOISE_RE.test(x.path));
+      if (data.length < 6) {
+        const docs = await runWs(`-l -n ${n * 2} --ext ${DOC_EXTS} recent`, 4);
+        const seen = new Set(data.map(x => x.path));
+        for (const d of docs) {
+          if (d.path && !NOISE_RE.test(d.path) && !seen.has(d.path)) {
+            seen.add(d.path);
+            data.push(d);
+          }
+        }
+      }
       if (q) {
         const low = q.toLowerCase();
         data = data.filter(x => x.path.toLowerCase().includes(low));
       }
       if (seq !== reqSeq) return;
       rows = data.slice(0, n).map(toFileRow);
-      status = `Win顺 最近文件 · ${rows.length} 项（回车打开 · Shift+回车定位目录）`;
+      status = rows.length ? `最近文件 · ${rows.length} 项（回车打开 · Shift+回车定位）` : '';
     } else if (effMode === 'grep') {
       if (!q) {
         rows = [];
-        status = '输入关键词以检索文档与代码全文（支持 docx / xlsx / pptx / pdf）';
+        status = '输入关键词检索文档与代码正文';
       } else {
         const safe = cleanArg(q);
         data = await runWs(`-n ${n} grep -- "${safe}"`, 8);
         if (seq !== reqSeq) return;
         rows = data.slice(0, n).map(toFileRow);
-        status = `Win顺 全文检索「${q}」· ${rows.length} 条（回车打开 · Shift+回车定位）`;
+        status = rows.length ? `全文命中 · ${rows.length} 条（回车打开 · Shift+回车定位）` : '';
       }
     } else {
       const safe = cleanArg(q);
       data = await runWs(`-l -n ${n} find -- "${safe}"`, 5);
       if (seq !== reqSeq) return;
       rows = data.slice(0, n).map(toFileRow);
-      status = `Win顺 文件检索「${q}」· ${rows.length} 项（回车打开 · Shift+回车定位）`;
+      status = rows.length ? `${rows.length} 项（回车打开 · Shift+回车定位）` : '';
     }
   } catch (e) {
     if (seq !== reqSeq) return;
     rows = [];
-    status = `Win顺查询失败（请确认 Win顺 正在运行）：${String(e && e.message ? e.message : e).slice(0, 50)}`;
+    status = `索引服务暂不可用：${String(e && e.message ? e.message : e).slice(0, 50)}`;
   } finally {
     if (seq === reqSeq) {
       busy = false;
@@ -243,7 +250,7 @@ async function doQuery() {
   }
 }
 
-// 启动台 / 应用面板搜索框同步接入 Win顺 文件搜索
+// 启动台 / 应用面板搜索框联动文件检索
 desk.on('search', async ({ q }) => {
   const s = cleanArg(q);
   if (s.length < 2) return [];
@@ -251,7 +258,7 @@ desk.on('search', async ({ q }) => {
     const items = await runWs(`-l -n 6 find -- "${s}"`, 3);
     return items.slice(0, 6).map(it => ({
       text: baseName(it.path),
-      sub: `Win顺 · ${dirName(it.path)}`,
+      sub: dirName(it.path),
       icon: fileIcon(it.path, it.type === 'folder'),
       open: it.path,
     }));

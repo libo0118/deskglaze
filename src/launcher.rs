@@ -1549,7 +1549,7 @@ impl App {
             self.apps_pick(g, p, hits, &mut geo, n)
         } else {
             match self.cfg.apps_view {
-                2 => self.apps_launchpad(g, p, hits),
+                2 => self.apps_launchpad(g, p, hits, &mut geo),
                 3 => self.apps_start(g, p, hits, &mut geo),
                 4 => self.apps_split(g, p, hits, &mut geo),
                 6 => self.apps_spot(g, p, hits, &mut geo),
@@ -1934,7 +1934,7 @@ impl App {
     }
 
     /// macOS 15 启动台（Launchpad）：全屏模糊深色磨砂 + 顶部居中极简搜索框 + 7列大图标分页 + 底部圆点指示器
-    fn apps_launchpad(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>) -> (f32, f32, f32) {
+    fn apps_launchpad(&self, g: &Gfx, p: &Popup, hits: &mut Vec<(R, Act)>, geo: &mut AppsGeo) -> (f32, f32, f32) {
         let (mx, my) = p.mouse;
         let c = self.cfg.o;
         let (sw, sh) = ((self.screen.right - self.screen.left) as f32 / self.scale, (self.screen.bottom - self.screen.top) as f32 / self.scale);
@@ -1995,6 +1995,22 @@ impl App {
         let vh = (bot - top).max(200.0);
 
         if ids.is_empty() {
+            if !p.query.is_empty() && self.seek_quiet() {
+                let bw = 580.0f32.min(gw);
+                let bx = (sw - bw) / 2.0;
+                let mut sy = top + 12.0;
+                let est = self.plugins.seek.height();
+                if est > 0.0 {
+                    let panel_r = R::new(bx, top, bw, (est + 20.0).min(vh));
+                    g.fill(panel_r, 16.0, rgba(0xFFFFFF, 0.12));
+                    g.stroke(panel_r.inset(0.5), 15.5, rgba(0xFFFFFF, 0.24), 1.0);
+                    self.seek_rows(g, p, hits, geo, (bx + 10.0, bw - 20.0), &mut sy, (top + 6.0, bot));
+                } else {
+                    g.text("正在检索…", R::new(0.0, top, sw, 48.0), 13.5, false, Al::C, rgba(0xFFFFFF, 0.72));
+                }
+                geo.viewport = R::new(bx, top, bw, vh);
+                return (sw - 2.0 * M, sh - 2.0 * M, 0.0);
+            }
             let msg = if all.is_empty() { "正在载入…" } else if !p.query.is_empty() { "没有找到应用" } else { "没有应用" };
             g.text(msg, R::new(0.0, top, sw, vh * 0.6), 14.0, false, Al::C, rgba(0xFFFFFF, 0.72));
             return (sw - 2.0 * M, sh - 2.0 * M, 0.0);
@@ -2045,8 +2061,28 @@ impl App {
                 g.text(&a.name, R::new(lr.x, lr.y + 1.0, lr.w, lr.h), 12.5, false, Al::C, rgba(0x000000, 0.55));
                 g.text(&a.name, lr, 12.5, false, Al::C, rgba(0xFFFFFF, 0.96));
             }
-            hits.push((r, Act::App(a.target.clone())));
+            let act = Act::App(a.target.clone());
+            if !p.query.is_empty() {
+                geo.nav.push(NavItem { x: r.x + r.w * 0.5, y_top: r.y - top, y_bot: r.y + r.h - top, act: act.clone() });
+            }
+            hits.push((r, act));
         }
+
+        let est = self.plugins.seek.height();
+        if !p.query.is_empty() && est > 0.0 {
+            let used_rows = slice.len().div_ceil(cols);
+            let sy0 = top + used_rows as f32 * ch + 12.0;
+            if sy0 + 70.0 < bot {
+                let bw = 580.0f32.min(gw);
+                let bx = (sw - bw) / 2.0;
+                let panel_r = R::new(bx, sy0, bw, (est + 18.0).min(bot - sy0));
+                g.fill(panel_r, 16.0, rgba(0xFFFFFF, 0.12));
+                g.stroke(panel_r.inset(0.5), 15.5, rgba(0xFFFFFF, 0.24), 1.0);
+                let mut sy = sy0 + 10.0;
+                self.seek_rows(g, p, hits, geo, (bx + 10.0, bw - 20.0), &mut sy, (sy0 + 4.0, bot));
+            }
+        }
+        geo.viewport = R::new(pad_x, top, gw, vh);
 
         // 底部居中 macOS 分页圆点（点圆点直达，滚轮/左右方向键翻页）
         if p.query.is_empty() && pages >= 1 {

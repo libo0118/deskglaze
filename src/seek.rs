@@ -38,6 +38,7 @@ impl Seek {
         true
     }
     /// n 不能倒退，否则迟到的会被当成新的
+    pub fn height(&self) -> f32 { self.got.iter().map(|s| HEAD + ROW * s.list.len() as f32 + 6.0).sum() }
     pub fn clear(&mut self) { if !self.q.is_empty() || !self.got.is_empty() { *self = Seek { n: self.n.wrapping_add(1), ..Default::default() }; } }
     /// 收到一个插件的结果；过时的不要
     pub fn put(&mut self, n: u32, at: usize, p: &crate::plugin::Plugin, list: Vec<Found>) {
