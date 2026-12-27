@@ -6,7 +6,7 @@ const MODES = [
   { id: 'recent', label: '最近' },
   { id: 'clip', label: '剪贴板' },
 ];
-const NOISE_RE = /(\\User Data\\|\\IndexedDB\\|\\EBWebView\\|\\db_storage\\|Cache\\|\\AppData\\Local\\Temp\\|\\\.git\\|\.(tmp|ldb|wal|shm|log|db|db-wal|db-shm|material|journal)$)/i;
+const NOISE_RE = /(\\User Data\\|\\IndexedDB\\|\\EBWebView\\|\\db_storage\\|\\msg\\attach\\|Cache\\|\\AppData\\Local\\Temp\\|\\\.git\\|\.(tmp|ldb|wal|shm|log|db|db-wal|db-shm|material|journal|dat|rfidx)$)/i;
 const DOC_EXTS = 'pdf,docx,xlsx,pptx,doc,xls,ppt,md,txt,png,jpg,jpeg,zip,7z,exe,rs,py,ts,js';
 
 let mode = desk.settings.mode || 'find';
