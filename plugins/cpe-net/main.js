@@ -284,15 +284,16 @@ function renderBar() {
 }
 
 function buildDailyChart() {
-  const W = 348, H = 74;
+  const W = 348, H = 78;
   if (!maofan || !Array.isArray(maofan.daily) || maofan.daily.length === 0) return null;
   const vals = maofan.daily.map(p => (Number(p[0]) || 0) + (Number(p[1]) || 0));
   const dates = Array.isArray(maofan.dates) ? maofan.dates : [];
   const maxV = Math.max(1, ...vals);
   const n = vals.length;
   const step = W / n;
-  const barW = Math.min(28, Math.max(14, step * 0.52));
-  const topY = 16, botY = 56, span = botY - topY;
+  const barW = Math.min(26, Math.max(14, step * 0.5));
+  const topY = 18, botY = 60, span = botY - topY;
+  const labelW = Math.floor(step);
   const draw = [];
   draw.push(`line 0 ${botY} ${W} ${botY} 1 track`);
   for (let i = 0; i < n; i++) {
@@ -301,11 +302,9 @@ function buildDailyChart() {
     const y = botY - bh;
     const isLast = i === n - 1;
     draw.push(`rect ${Math.round(cx - barW / 2)} ${y} ${Math.round(barW)} ${bh} 4 ${isLast ? 'accent' : 'fg2'}`);
-    if (isLast || vals[i] === maxV) {
-      draw.push(`text ${Math.round(cx - 24)} ${Math.max(0, y - 14)} 48 13 9.5 c ${isLast ? 'accent' : 'fg2'} ${fmtBytes(vals[i], true)}`);
-    }
+    draw.push(`text ${Math.round(cx - labelW / 2)} ${Math.max(0, y - 15)} ${labelW} 13 9.5 c ${isLast ? 'accent' : 'fg2'} ${fmtBytes(vals[i], true)}`);
     const d = dates[i] ? String(dates[i]).slice(5).replace('-', '/') : '';
-    if (d) draw.push(`text ${Math.round(cx - 20)} ${botY + 3} 40 13 9.5 c fg2 ${d}`);
+    if (d) draw.push(`text ${Math.round(cx - labelW / 2)} ${botY + 3} ${labelW} 13 9.5 c fg2 ${d}`);
   }
   return { tag: 'canvas', size: H, w: W, draw };
 }
@@ -398,7 +397,7 @@ function renderPanel() {
     const rCol = maofan
       ? [
           { tag: 'text', text: `6.1 主机  ${maofan.online} 台在线`, bold: true },
-          { tag: 'text', text: `${maofan.conns} 连接 · ${Math.round(maofan.temp || 0)}°C · CPU ${Number(maofan.cpu || 0).toFixed(0)}%`, dim: true },
+          { tag: 'text', text: `${maofan.conns} 连接 · ${Math.round(maofan.temp || 0)}°C · ${Number(maofan.cpu || 0).toFixed(0)}%`, dim: true },
         ]
       : [
           { tag: 'text', text: '6.1 主机', bold: true },
