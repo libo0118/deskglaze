@@ -22,10 +22,10 @@ pub fn group_name(s: &str) -> String { s.replace(['|', '\n', '\r'], " ").trim().
 pub struct Hotkey { pub keys: String, pub target: String, pub args: String }
 
 /// 顶栏模块：(标识, 显示名)
-pub const MODS: [(&str, &str); 13] = [
+pub const MODS: [(&str, &str); 14] = [
     ("logo", "mod.logo"), ("app", "mod.app"), ("menu", "mod.menu"), ("plugins", "mod.plugins"), ("tray", "mod.tray"),
     ("desks", "mod.desks"), ("ime", "mod.ime"), ("status", "mod.status"), ("notif", "mod.notif"), ("clock", "mod.clock"),
-    ("start", "mod.start"), ("tasks", "mod.tasks"), ("user", "mod.user"),
+    ("start", "mod.start"), ("tasks", "mod.tasks"), ("user", "mod.user"), ("control", "mod.control"),
 ];
 
 /// 控制中心的模块：(标识, 显示名, 图标, 形状)。形状：0 方块（一行两个）1 整行 2 小按钮（一行五个）

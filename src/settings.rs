@@ -2915,10 +2915,10 @@ mod tests {
     }
     #[test]
     fn board() {
-        let ws = [50.0; 13];
+        let ws = [42.0; crate::config::MODS.len()];
         let z = [vec![0, 1, 2], vec![], vec![3, 4, 5]];
         let b = Board::new(&z, &ws, 400.0, None);
-        assert_eq!((b.at.len(), b.rows.iter().filter(|r| r.h == 46.0).count()), (13, 4));
+        assert_eq!((b.at.len(), b.rows.iter().filter(|r| r.h == 46.0).count()), (crate::config::MODS.len(), 4));
         // 窄到放不下就折行，不超出右边
         let n = Board::new(&z, &ws, 120.0, None);
         assert!(n.h > b.h && n.at.iter().all(|a| a.2.x + a.2.w <= 120.0));

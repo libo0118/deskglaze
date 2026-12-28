@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Hit { Logo, User, App, File, Edit, View, Window, Help, Native(usize), Tray(isize, u32), More, Ime, Desk, Control, Clock, Bell, Plug(usize), Gap, Start, /** Dock 条目的键 */ Task(String), /** 单个窗口 */ Win(isize) }
+pub enum Hit { Logo, User, App, File, Edit, View, Window, Help, Native(usize), Tray(isize, u32), More, Ime, Desk, Status, Control, Clock, Bell, Plug(usize), Gap, Start, /** Dock 条目的键 */ Task(String), /** 单个窗口 */ Win(isize) }
 
 /// 正按着的任务按钮、插件或托盘图标：松开才算点击，移动超过几像素算拖动
 pub struct Hold { hit: Hit, b: u8, x: f32, pub on: bool }
@@ -180,7 +180,7 @@ fn name(h: &Hit) -> String { format!("{h:?}") }
 
 /// 顶栏上的一小块：宽度、点击目标、画法
 struct Piece { w: f32, hit: Hit, d: D }
-enum D { Logo, User, Start, Task(usize), Win(usize, isize), Line, Clock(String, String), Text(String, bool, Al), Status, Desks, Tray(usize), More, Plug(usize), Bell(usize), Ime, Gap, Slot }
+enum D { Logo, User, Start, Task(usize), Win(usize, isize), Line, Clock(String, String), Text(String, bool, Al), Status, Control, Desks, Tray(usize), More, Plug(usize), Bell(usize), Ime, Gap, Slot }
 
 /// 第 from 个拖到左边在 x 处时该排第几；rs 是各项从左到右的位置。
 /// 它的前沿过了谁的中点就越过谁。各项有宽有窄，所以按「把它抽走、后面的往前补齐」来比：结果只取决于 x，不会来回跳
@@ -319,7 +319,9 @@ impl App {
             "ime" if !st.ime.is_empty() && self.ime_icon().is_some() => vec![Piece { w: c.bar_icon + 1.0 + 5.0 + g.width(&st.ime, f, c.bar_bold).max(14.0) + 16.0, hit: Hit::Ime, d: D::Ime }],
             "ime" if !st.ime.is_empty() => { let s = self.ime_text(); vec![Piece { w: g.width(&s, f, c.bar_bold).max(14.0) + 16.0, hit: Hit::Ime, d: D::Text(s, c.bar_bold, Al::C) }] }
             "status" => {
-                let n = c.st_net as u8 as f32 + self.show_volume() as u8 as f32 + c.st_control as u8 as f32;
+                let split_ctl = c.in_zones("control");
+                let show_ctl = c.st_control && !split_ctl;
+                let n = c.st_net as u8 as f32 + self.show_volume() as u8 as f32 + show_ctl as u8 as f32;
                 let bat = st.battery.filter(|_| c.st_battery).map(|p| {
                     let bw = if c.mac_icons { 34.0 } else { 40.0 };
                     let pw = if c.st_percent {
@@ -328,7 +330,11 @@ impl App {
                     } else { 0.0 };
                     bw + pw
                 }).unwrap_or(0.0);
-                if n + bat == 0.0 { vec![] } else { vec![Piece { w: n * (c.bar_icon + 11.0) + bat + 6.0, hit: Hit::Control, d: D::Status }] }
+                let hit = if split_ctl { Hit::Status } else { Hit::Control };
+                if n + bat == 0.0 { vec![] } else { vec![Piece { w: n * (c.bar_icon + 11.0) + bat + 6.0, hit, d: D::Status }] }
+            }
+            "control" => {
+                if c.st_control { vec![Piece { w: c.bar_icon + 13.0, hit: Hit::Control, d: D::Control }] } else { vec![] }
             }
             "notif" => vec![Piece { w: c.bar_icon + 13.0, hit: Hit::Bell, d: D::Bell(notify::LIST.lock().unwrap().len()) }],
             "start" => vec![Piece { w: c.bar_h + 2.0, hit: Hit::Start, d: D::Start }],
@@ -378,7 +384,11 @@ impl App {
             return Some(Piece { w: (p.bar.box_w + 8.0).min(328.0), hit: Hit::Plug(i), d: D::Plug(i) });
         }
         let f = c.bar_font;
-        let ic = if p.bar.icon != 0 || !p.bar.mac_icon.is_empty() { c.bar_icon + 5.0 } else { 0.0 };
+        let has_ic = p.bar.icon != 0 || !p.bar.mac_icon.is_empty();
+        if has_ic && p.bar.text.is_empty() && !(p.anim && !self.away()) {
+            return Some(Piece { w: c.bar_icon + 13.0, hit: Hit::Plug(i), d: D::Plug(i) });
+        }
+        let ic = if has_ic { c.bar_icon + 5.0 } else { 0.0 };
         // 叠成两行的按较长的一行算
         let wide = |t: &str| p.rows(t).map_or_else(|| g.width(t, f, false), |(a, b)| { let s = small(f, c.bar_h); g.width(a, s, false).max(g.width(b, s, false)) });
         // 留好了宽度的正好用那么宽；没有留的取整到 8，内容变化时相邻的不跟着抖
@@ -541,6 +551,7 @@ impl App {
         let mut slot_right: Option<i32> = None;
         let away = self.away();
         let show_vol = self.show_volume();
+        let split_ctl = self.cfg.in_zones("control");
         let ws: [Vec<f32>; 3] = std::array::from_fn(|z| zones[z].iter().map(|p| p.w).collect());
         let pos = arrange([&ws[0], &ws[1], &ws[2]], plate.x + pad, plate.x + plate.w - pad, gap > 0.0);
         for i in &mut tray { i.rect = RECT::default(); }
@@ -724,7 +735,8 @@ impl App {
                                 continue;
                             }
                             let col = l.color.map(|k| rgba(k, 1.0)).unwrap_or(fg);
-                            let mut x = x + 7.0;
+                            let icon_only = l.text.is_empty() && !(plugins[*i].anim && !away);
+                            let mut x = if icon_only { x + (p.w - c.bar_icon) / 2.0 } else { x + 7.0 };
                             if !l.mac_icon.is_empty() {
                                 if !crate::mac_icons::draw_named(g, &l.mac_icon, R::new(x, mid - c.bar_icon / 2.0, c.bar_icon, c.bar_icon), col) && l.icon != 0 {
                                     g.glyph(l.icon, R::new(x, y, c.bar_icon, bh), c.bar_icon - 1.0, col);
@@ -790,13 +802,21 @@ impl App {
                                 }
                                 k += slot_w;
                             }
-                            if c.st_control {
+                            if c.st_control && !split_ctl {
                                 let ir = R::new(k + 5.5, mid - c.bar_icon / 2.0, c.bar_icon, c.bar_icon);
                                 match &p_ctrl {
                                     Some(b) => g.image(b, ir, 1.0),
                                     None if c.mac_icons => crate::mac_icons::control(g, ir, fg),
                                     None => g.glyph(0xE9E9, R::new(k, y, slot_w, bh), c.bar_icon, fg),
                                 }
+                            }
+                        }
+                        D::Control => {
+                            let ir = R::new(x + (p.w - c.bar_icon) / 2.0, mid - c.bar_icon / 2.0, c.bar_icon, c.bar_icon);
+                            match &p_ctrl {
+                                Some(b) => g.image(b, ir, 1.0),
+                                None if c.mac_icons => crate::mac_icons::control(g, ir, fg),
+                                None => g.glyph(0xE9E9, r, c.bar_icon, fg),
                             }
                         }
                     }
@@ -991,7 +1011,7 @@ impl App {
             m.push(mi(t!("bar.tray.settings"), Act::Goto(crate::settings::TRAY)));
             return self.toggle(Kind::Menu(m), At::BelowRight(r.x + r.w + 60.0));
         }
-        if btn == 1 && h == Hit::Control {
+        if btn == 1 && matches!(h, Hit::Status | Hit::Control) {
             let f = |t: &str, k: &'static str, on: bool| mi(t, Act::Toggle(k)).check(on);
             let c = &self.cfg;
             let m = vec![f(t!("bar.show.battery"), "st_battery", c.st_battery), f(t!("bar.show.percent"), "st_percent", c.st_percent), f(t!("bar.show.net"), "st_net", c.st_net), f(t!("bar.show.volume"), "st_volume", c.st_volume), f(t!("bar.show.hide_mute"), "hide_mute", c.hide_mute), mi(t!("bar.show.control"), Act::Goto(crate::settings::CONTROL)), mi(t!("menu.settings"), Act::Settings)];
@@ -1011,7 +1031,7 @@ impl App {
             Hit::More => self.toggle(Kind::Tray, At::BelowRight(r.x + r.w + 60.0)),
             Hit::Ime => { self.close_pop(); tasks::keys(&[VK_LWIN, VK_SPACE]); }
             Hit::Desk => { self.close_pop(); tasks::keys(&[VK_LWIN, VK_TAB]); }
-            Hit::Control => self.open_control(At::BelowRight(r.x + r.w)),
+            Hit::Status | Hit::Control => self.open_control(At::BelowRight(r.x + r.w)),
             Hit::Clock => self.toggle(Kind::Clock, At::BelowRight(r.x + r.w)),
             Hit::Bell => self.open_notes(),
             Hit::Plug(i) if btn != 1 && self.plugins.list.get(i).is_some_and(|p| !p.click.is_empty()) => {
