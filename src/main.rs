@@ -7,6 +7,7 @@ mod layer;
 mod about;
 mod admin;
 mod app;
+mod appmenu;
 mod autostart;
 mod backup;
 mod bar;

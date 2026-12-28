@@ -123,7 +123,7 @@ pub enum Act {
     /// 设置窗口：0 关闭 1 最小化 2 最大化；拖边调大小（1 左 2 右 4 上 8 下）；小节；搜索结果
     Win(u8), WinMove, WinSize(u8), Sec(usize), Jump(usize), FindClear, /** 在线更新：0 检查 1 下载 2 安装 */ Update(u8), /** 反馈问题，见 feedback.rs */ Bug(u8),
     /// 打开设置的某一页；控制中心模块开关、排序、恢复；应用面板样式；倒计时等灵动岛操作
-    Goto(usize), Ctl(u8), CtlMove(u8, i32), CtlReset, Monitor, BackControl, About, AboutCopy(String), Spotlight, /** 方案：(第几个, 是否保存) */ Slot(u8, bool), AppsView(u8), AppsViews, AppsSort(u8), AppsSortMenu, Layout(usize), IconDir, IconReset, Isle(crate::island::Do),
+    Goto(usize), Ctl(u8), CtlMove(u8, i32), CtlReset, Monitor, BackControl, About, AboutCopy(String), Spotlight, EditMenus, /** 方案：(第几个, 是否保存) */ Slot(u8, bool), AppsView(u8), AppsViews, AppsSort(u8), AppsSortMenu, Layout(usize), IconDir, IconReset, Isle(crate::island::Do),
     /** 面板里的动作 */ Ui(String), /** 开关、分段：(动作, 新的值) */ UiSet(String, String), /** 紧凑下拉选项菜单：(动作, 选项, 当前值) */ UiDrop(String, Vec<String>, String), /** 滑块 */ UiSlide(String), /** 画布：(动作, 位置, 倍数) */ UiAt(String, R, f32), /** 点了插件的提醒 */ PlugOpen(String), /** 插件前移 / 后移 */ PlugShift(String, i32), /** 按住拖动，给插件排序 */ PlugGrip(String), /** 允许 / 不许上灵动岛 */ IsleAllow(String), /** 这个应用的播放 / 进度不上灵动岛，再点一次恢复：(是进度, 应用, 显示名) */ IsleHush(bool, String, String), /** 岛上的活动前移 / 后移 */ IsleShift(String, i32), PlugPage(String), PlugSet(String, String), PlugSlide(String), PlugFocus(String), PlugReset, StoreGet(String), StoreList, /** 商店里选分类 */ StoreTab(String), /** 插件页只看哪一类 */ PlugKind(String), StoreClear, PlugDrop(String),
     /** 某块屏上的顶栏（假）/ Dock（真） */ Screen(String, bool), /** 托盘、灵动岛、通知放在哪块屏 */ Home(String),
 }
@@ -585,6 +585,7 @@ impl App {
             mi(t!("monitor.taskmgr"), l("taskmgr.exe")).hint("Ctrl+Shift+Esc"),
             mi(t!("menu.system"), l("ms-settings:")),
             sep(),
+            mi(t!("menu.menus_ini"), Act::EditMenus),
             mi(t!("menu.settings"), Act::Settings),
             mi(t!("menu.about"), Act::About),
         ]
@@ -2009,7 +2010,7 @@ impl App {
                 }
                 // 菜单阴影覆盖顶栏边缘时会收到离开再移入；只有换到别的标题才切换。
                 if changed {
-                    if let (Some(hit @ (Hit::Logo | Hit::App | Hit::File | Hit::Edit | Hit::View | Hit::Window | Hit::Help | Hit::Native(_))),
+                    if let (Some(hit @ (Hit::Logo | Hit::App | Hit::File | Hit::Edit | Hit::View | Hit::Window | Hit::Help | Hit::AppMenu(_) | Hit::Native(_))),
                             Some(Popup { kind: Kind::Menu(_), at: At::Below(anchor), .. })) = (&n, &self.pop) {
                         if self.bar.rect(hit).x != *anchor { self.bar_click(0, x, y); }
                     }
@@ -2902,6 +2903,11 @@ impl App {
                 } else {
                     self.toggle(Kind::Apps, At::Center);
                 }
+                return;
+            }
+            Act::EditMenus => {
+                self.close_pop();
+                crate::appmenu::open_menus_ini();
                 return;
             }
             Act::NoteClear => { notify::send(notify::Cmd::Clear); return; }

@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Hit { Logo, User, App, File, Edit, View, Window, Help, Native(usize), Tray(isize, u32), More, Ime, Desk, Status, Control, Clock, Bell, Plug(usize), Gap, Start, /** Dock 条目的键 */ Task(String), /** 单个窗口 */ Win(isize) }
+pub enum Hit { Logo, User, App, File, Edit, View, Window, Help, AppMenu(usize), Native(usize), Tray(isize, u32), More, Ime, Desk, Status, Control, Clock, Bell, Plug(usize), Gap, Start, /** Dock 条目的键 */ Task(String), /** 单个窗口 */ Win(isize) }
 
 /// 正按着的任务按钮、插件或托盘图标：松开才算点击，移动超过几像素算拖动
 pub struct Hold { hit: Hit, b: u8, x: f32, pub on: bool }
@@ -194,7 +194,7 @@ fn balance(l: &mut Vec<Piece>, r: &mut Vec<Piece>, half: f32) {
     let sum = |v: &[Piece]| v.iter().map(|p| p.w).sum::<f32>();
     let plug = |p: &Piece| matches!(p.hit, Hit::Plug(_));
     let movable = |p: &Piece| plug(p) || matches!(p.d, D::Slot);
-    let menu = |p: &Piece| matches!(p.hit, Hit::Native(_) | Hit::File | Hit::Edit | Hit::View | Hit::Window | Hit::Help);
+    let menu = |p: &Piece| matches!(p.hit, Hit::Native(_) | Hit::AppMenu(_) | Hit::File | Hit::Edit | Hit::View | Hit::Window | Hit::Help);
     if sum(r) > half {
         // 菜单可以让位，算空间时不计
         let mut room = half - l.iter().filter(|p| !menu(p)).map(|p| p.w).sum::<f32>();
@@ -277,17 +277,24 @@ impl App {
             }
             "app" => vec![text(self.active().map(|a| self.name_of(a)).unwrap_or(t!("bar.desktop").into()), true, 260.0, Hit::App)],
             "menu" => {
-                if let Some(a) = self.active() {
+                let exe = if let Some(a) = self.active() {
                     let v = native_menu(a.hwnd);
                     if !v.is_empty() { return v.into_iter().map(|(i, s)| text(s, false, 260.0, Hit::Native(i))).collect(); }
-                }
-                vec![
-                    text(t!("bar.file").into(), false, 260.0, Hit::File),
-                    text(t!("bar.edit").into(), false, 260.0, Hit::Edit),
-                    text(t!("bar.view").into(), false, 260.0, Hit::View),
-                    text(t!("bar.window").into(), false, 260.0, Hit::Window),
-                    text(t!("bar.help").into(), false, 260.0, Hit::Help),
-                ]
+                    Some(a.exe.as_str())
+                } else {
+                    None
+                };
+                crate::appmenu::menu_bar(exe).into_iter().map(|m| {
+                    let hit = match m.slot {
+                        crate::appmenu::MenuSlot::App(i) => Hit::AppMenu(i),
+                        crate::appmenu::MenuSlot::File => Hit::File,
+                        crate::appmenu::MenuSlot::Edit => Hit::Edit,
+                        crate::appmenu::MenuSlot::View => Hit::View,
+                        crate::appmenu::MenuSlot::Window => Hit::Window,
+                        crate::appmenu::MenuSlot::Help => Hit::Help,
+                    };
+                    text(m.title, false, 260.0, hit)
+                }).collect()
             }
             "plugins" => {
                 let mut v: Vec<Piece> = self.plugins.lineup(&c.plugins, crate::plugin::Place::Bar).into_iter().filter(|i| !self.stands(&self.plugins.list[*i])).flat_map(|i| self.plug_piece(i)).collect();
@@ -1027,6 +1034,7 @@ impl App {
             Hit::View => self.toggle(Kind::Menu(self.view_menu()), At::Below(r.x)),
             Hit::Window => self.toggle(Kind::Menu(self.window_menu()), At::Below(r.x)),
             Hit::Help => self.toggle(Kind::Menu(self.help_menu()), At::Below(r.x)),
+            Hit::AppMenu(i) => { let m = crate::appmenu::items(self, self.active().map(|a| a.exe.as_str()), i); self.toggle(Kind::Menu(m), At::Below(r.x)) }
             Hit::Native(i) => { let m = self.native_popup(i); self.toggle(Kind::Menu(m), At::Below(r.x)) }
             Hit::More => self.toggle(Kind::Tray, At::BelowRight(r.x + r.w + 60.0)),
             Hit::Ime => { self.close_pop(); tasks::keys(&[VK_LWIN, VK_SPACE]); }
