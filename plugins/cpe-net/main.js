@@ -14,9 +14,12 @@ let summary = null;
 let lastRev = 0;
 let initialized = false;
 let lastOtpId = Number(desk.storage.get('lastOtpId', 0)) || 0;
+let dismissedOtpId = Number(desk.storage.get('dismissedOtpId', 0)) || 0;
 let otpHighlightUntil = 0;
 let otpHighlightCode = '';
+let otpHighlightId = 0;
 let otpTimer = null;
+let dismissTimer = null;
 
 let maofan = null;
 let maofanAt = 0;
@@ -50,6 +53,33 @@ function cfgBarStyle() {
   if (v === '1' || v === '余量+尾号') return 1;
   if (v === '2' || v === '余量+速率') return 2;
   return 0;
+}
+function cfgOtpTtlSec() {
+  const n = Number(cfg.otp_ttl_min);
+  const mins = (Number.isFinite(n) && n >= 1 && n <= 60) ? n : 5;
+  return mins * 60;
+}
+function isOtpActive(otp) {
+  if (!otp || !otp.id || !otp.code) return false;
+  if (Number(otp.id) <= dismissedOtpId) return false;
+  const rxAt = Number(otp.received_at) || 0;
+  if (rxAt <= 0) return false;
+  const ageSec = Math.floor(Date.now() / 1000) - rxAt;
+  return ageSec >= -60 && ageSec <= cfgOtpTtlSec();
+}
+function dismissOtp(otpId) {
+  const id = Number(otpId) || 0;
+  if (id > dismissedOtpId) {
+    dismissedOtpId = id;
+    desk.storage.set('dismissedOtpId', dismissedOtpId);
+  }
+  if (id > 0 && id >= otpHighlightId) {
+    otpHighlightUntil = 0;
+    otpHighlightCode = '';
+    otpHighlightId = 0;
+    if (otpTimer) { clearTimeout(otpTimer); otpTimer = null; }
+    renderBar();
+  }
 }
 function cleanUrl(u, def) {
   const s = cfgStr(u, def).replace(/[\r\n"'`\\|&;<>^$]/g, '').replace(/\/+$/, '');
@@ -219,17 +249,23 @@ function triggerNewOtp(otp) {
   lastOtpId = otp.id;
   desk.storage.set('lastOtpId', lastOtpId);
   otpHighlightCode = String(otp.code || '').trim();
-  otpHighlightUntil = Date.now() + 120000; // 2 min top-bar highlight
+  otpHighlightId = Number(otp.id) || 0;
+  const ttlMs = Math.min(cfgOtpTtlSec(), 300) * 1000;
+  const rxMs = (Number(otp.received_at) || Math.floor(Date.now() / 1000)) * 1000;
+  const remainMs = Math.max(10000, Math.min(ttlMs, (rxMs + cfgOtpTtlSec() * 1000) - Date.now()));
+  otpHighlightUntil = Date.now() + remainMs;
   if (otpTimer) clearTimeout(otpTimer);
   otpTimer = setTimeout(() => {
     otpHighlightUntil = 0;
     otpHighlightCode = '';
+    otpHighlightId = 0;
     renderBar();
-  }, 121000);
+    if (panelOpen) renderPanel();
+  }, remainMs + 500);
 
   const autoCopy = cfgBool('auto_copy_otp', true);
   if (autoCopy && otpHighlightCode) {
-    copyAscii(otpHighlightCode, 'otp:' + otpHighlightCode);
+    copyAscii(otpHighlightCode, '');
   }
   if (cfgBool('otp_notify', true) && otpHighlightCode) {
     const sender = otp.sender || otp.phone || 'CPE 短信';
@@ -350,17 +386,18 @@ function renderPanel() {
   });
 
   if (activeTab === 'overview') {
-    // Latest OTP card row
-    if (s && s.latest_otp && s.latest_otp.code) {
+    // Latest OTP card row: show ONLY while unexpired AND not manually copied/dismissed
+    if (s && s.latest_otp && isOtpActive(s.latest_otp)) {
       const otp = s.latest_otp;
       const fresh = otpHighlightCode === otp.code && Date.now() < otpHighlightUntil;
+      const justCopied = copiedTag === 'otp_ov:' + otp.id;
       ui.push({
         tag: 'row',
         icon: 'E8D7',
         text: `最新验证码  ${otp.code}`,
         sub: `${otp.sender || otp.phone || '短信'} · ${shortTime(otp.time)}`,
-        right: copiedTag === 'otp:' + otp.code ? '✓ 已复制' : '点击复制',
-        act: 'copy_otp:' + otp.code,
+        right: justCopied ? '✓ 已复制' : '点击复制',
+        act: `copy_ov_otp:${otp.id}:${otp.code}`,
         color: fresh ? '34C759' : undefined,
         bold: true,
       });
@@ -503,7 +540,7 @@ function renderPanel() {
           text: hasOtp ? `${code}  ·  ${m.sender || m.phone || '验证码'}` : (m.sender || m.phone || '短信通知'),
           sub: `${shortTime(m.sms_time)} · ${trimText(m.content, 44)}`,
           right: hasOtp ? (copiedTag === 'otp:' + code ? '✓ 已复制' : '复制') : (m.phone || ''),
-          act: hasOtp ? 'copy_otp:' + code : '',
+          act: hasOtp ? `copy_sms_otp:${m.id || 0}:${code}` : '',
           bold: hasOtp,
         });
       }
@@ -723,6 +760,28 @@ desk.on('act', ({ act, text }) => {
   }
   if (act === 'copy_phone' && summary && summary.phone) {
     copyAscii(summary.phone, 'phone');
+    return;
+  }
+  if (act && act.startsWith('copy_ov_otp:')) {
+    const rest = act.slice('copy_ov_otp:'.length);
+    const sep = rest.indexOf(':');
+    const id = sep > 0 ? Number(rest.slice(0, sep)) : 0;
+    const code = sep > 0 ? rest.slice(sep + 1) : rest;
+    copyAscii(code, 'otp_ov:' + id);
+    if (dismissTimer) clearTimeout(dismissTimer);
+    dismissTimer = setTimeout(() => {
+      dismissOtp(id);
+      if (panelOpen) renderPanel();
+    }, 1000);
+    return;
+  }
+  if (act && act.startsWith('copy_sms_otp:')) {
+    const rest = act.slice('copy_sms_otp:'.length);
+    const sep = rest.indexOf(':');
+    const id = sep > 0 ? Number(rest.slice(0, sep)) : 0;
+    const code = sep > 0 ? rest.slice(sep + 1) : rest;
+    copyAscii(code, 'otp:' + code);
+    if (id > 0) dismissOtp(id);
     return;
   }
   if (act && act.startsWith('copy_otp:')) {
